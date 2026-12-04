@@ -118,7 +118,7 @@ class OfflineCourseBridgeService(
     private val executor: Executor,
     private val clock: () -> Instant,
     private val mediaBytesUsed: () -> Long,
-    /** W5b-ii: launches the chunked loopback player on the MAIN thread (app wires a Handler). */
+    /** W5b-ii (F1 recon fix): launches the chunked player activity on the MAIN thread (app wires a Handler). */
     private val playerLauncher: (String) -> Unit = {},
     private val episodeListMax: Int = DEFAULT_EPISODE_LIST_MAX
 ) : OfflineCourseBridgeSurface {
@@ -213,8 +213,9 @@ class OfflineCourseBridgeService(
         val meta = runCatching { chunkStore.readMeta(id) }.getOrNull() ?: return ABSENT
         if (!isUsableOffline(meta)) return DENIED_STALE
         if (runCatching { chunkStore.chunkCount(id) }.getOrDefault(0) == 0) return ABSENT
-        // W5b-ii: the launcher owns main-thread posting + the FLAG_SECURE player
-        // activity; the loopback reassembly channel lives inside that activity.
+        // W5b-ii (F1 recon fix): the launcher owns main-thread posting + the
+        // FLAG_SECURE player activity; its in-process MediaDataSource over the
+        // encrypted chunks lives inside that activity.
         runCatching { playerLauncher(id) }.onFailure { return "$ERROR:player_launch_failed" }
         return OPENING
     }

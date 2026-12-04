@@ -62,4 +62,11 @@
     <string name="media_audio_error">تعذّر تشغيل الملف الصوتي المحفوظ.</string>
     <string name="media_zoom_in">تكبير</string>
     <string name="media_zoom_out">تصغير</string>
+    <!-- F1 (recon fix 2026-12): chunked offline course-episode playback via
+         MediaDataSource (the cleartext loopback server is gone). -->
+    <string name="course_playback_unavailable">لم يعد هذا الملف متاحاً دون اتصال — أعد تحميله من صفحة الكورس.</string>
+    <string name="course_playback_error">تعذر تشغيل الملف دون اتصال — أعد المحاولة.</string>
+    <string name="course_playback_audio_fallback">ملف صوتي دون اتصال</string>
+    <string name="course_playback_audio_note">يعمل التشغيل من النسخة المشفّرة المحلية — أوقف المشغّل عند الانتهاء.</string>
+    <string name="course_playback_overlay">عرض دون اتصال</string>
 </resources>

@@ -2,35 +2,47 @@ package com.cms.student
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaDataSource
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.MediaController
 import android.widget.TextView
-import android.widget.VideoView
 import androidx.appcompat.app.AppCompatActivity
 import com.cms.student.media.ChunkedEpisodeMeta
-import com.cms.student.media.ChunkedMediaLoopbackServer
+import com.cms.student.media.ChunkedMediaDataSource
 
 /**
- * W5b-ii (Phase Q playback) — in-app ONLY player for chunked offline course
- * episodes. Starts a [ChunkedMediaLoopbackServer] (loopback, per-instance
- * token, chunk-at-a-time decrypt — never a complete clear file on disk),
- * points a [VideoView] at it, and tears both down on destroy. FLAG_SECURE on
- * the window like every offline viewer (owner lock 5); no external intents,
- * no shares, no recents thumbnails (noHistory in the manifest).
+ * F1 (recon fix, 2026-12) — in-app ONLY player for chunked offline course
+ * episodes. The platform player is bound to a [ChunkedMediaDataSource] over
+ * the encrypted chunk store: it decrypts ONE 4 MiB chunk at a time in memory
+ * on demand, so playback, seeking, and mid-stream reads all work WITHOUT the
+ * retired HTTP loopback server — the cleartext socket the strict network
+ * security config forbids on API 28+ (the old player could not actually play
+ * on any supported device).
  *
- * Audio episodes reuse the same loopback channel through [VideoView] is not
- * possible — audio falls back to this screen's minimal video surface only
- * when the stream carries audio in a video container; pure audio (audio/mpeg)
- * renders a text player note plus a MediaPlayer fed by the SAME loopback URL.
+ * Everything else keeps the W5b-ii containment contract: FLAG_SECURE on the
+ * window (owner lock 5), no external intents, no shares, no recents
+ * thumbnails (noHistory in the manifest), entitlement gating stays at the
+ * bridge's openOfflineCourseEpisode step (stored server-issued expiry), and
+ * the player is released on destroy.
+ *
+ * Audio episodes render the minimal audio surface (title + note + the same
+ * MediaPlayer pipeline); video episodes render a [SurfaceView] the
+ * MediaPlayer draws into, with the standard [MediaController] for
+ * seek/pause/progress (seeking = arbitrary readAt byte ranges through the
+ * same encrypted chunk walk).
  */
 class OfflineCoursePlayerActivity : AppCompatActivity() {
 
-    private var server: ChunkedMediaLoopbackServer? = null
-    private var audioPlayer: android.media.MediaPlayer? = null
+    private var player: MediaPlayer? = null
+    private var playerPrepared = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,63 +57,91 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
             finish()
             return
         }
-        val meta = app.courseEpisodeStore().readMeta(episodeId)
-        if (meta == null) {
-            showDeniedMessage("لم يعد هذا الملف متاحاً دون اتصال — أعد تحميله من صفحة الكورس.")
+        val store = app.courseEpisodeStore()
+        val meta = store.readMeta(episodeId)
+        if (meta == null || store.chunkCount(episodeId) == 0) {
+            showDeniedMessage(getString(R.string.course_playback_unavailable))
             return
         }
-        val streamContentType = meta.contentType ?: when (meta.type) {
-            "audio" -> "audio/mpeg"
-            else -> "video/mp4"
-        }
-        val loopback = ChunkedMediaLoopbackServer(episodeId, app.courseEpisodeStore(), streamContentType)
-        val port = loopback.start()
-        if (port == null) {
-            showDeniedMessage("تعذر تشغيل الملف دون اتصال — أعد المحاولة.")
+        val dataSource = ChunkedMediaDataSource(store, episodeId)
+        if (dataSource.getSize() <= 0L) {
+            showDeniedMessage(getString(R.string.course_playback_unavailable))
             return
         }
-        server = loopback
-        val url = loopback.streamUrl()!!
         if (meta.type == "audio") {
-            renderAudioPlayer(meta, url)
+            renderAudioPlayer(meta, dataSource)
         } else {
-            renderVideoPlayer(meta, url)
+            renderVideoPlayer(meta, dataSource)
         }
     }
 
-    /** Video surface: [VideoView] + [MediaController], streaming from the loopback URL. */
-    private fun renderVideoPlayer(meta: ChunkedEpisodeMeta, url: String) {
+    // =====================================================================
+    // Player construction — ONE pipeline, two surfaces
+    // =====================================================================
+
+    /** Builds the MediaPlayer bound to the encrypted chunk data source. */
+    private fun createPlayer(meta: ChunkedEpisodeMeta, dataSource: MediaDataSource, onReady: (MediaPlayer) -> Unit): MediaPlayer? =
+        try {
+            MediaPlayer().apply {
+                setDataSource(dataSource)
+                setOnCompletionListener { it.seekTo(0) }
+                setOnErrorListener { player, _, _ ->
+                    runOnUiThread { showDeniedMessage(getString(R.string.course_playback_error)) }
+                    player.release()
+                    playerPrepared = false
+                    true
+                }
+                setOnPreparedListener { prepared ->
+                    playerPrepared = true
+                    onReady(prepared)
+                }
+                prepareAsync()
+            }
+        } catch (_: Exception) {
+            runOnUiThread { showDeniedMessage(getString(R.string.course_playback_error)) }
+            null
+        }
+
+    /** Video surface: [SurfaceView] + [MediaController], fed by the data source. */
+    private fun renderVideoPlayer(meta: ChunkedEpisodeMeta, dataSource: MediaDataSource) {
         val container = FrameLayout(this)
-        val video = VideoView(this)
-        video.setVideoPath(url)
+        val surface = SurfaceView(this)
         val controller = MediaController(this)
-        controller.setMediaPlayer(video)
-        video.setMediaController(controller)
-        controller.setAnchorView(video)
         container.addView(
-            video,
+            surface,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER)
         )
         setContentView(container)
         appendTitleOverlay(meta)
-        video.setOnPreparedListener { player -> player.isLooping = false }
-        video.start()
+        surface.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                val active = createPlayer(meta, dataSource) { player ->
+                    player.setDisplay(surface.holder)
+                    attachController(controller, surface)
+                    player.start()
+                }
+                active?.let { player = it }
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+        })
     }
 
-    /** Audio surface: minimal [android.media.MediaPlayer] on the same loopback channel. */
-    private fun renderAudioPlayer(meta: ChunkedEpisodeMeta, url: String) {
+    /** Audio surface: minimal player on the same encrypted pipeline. */
+    private fun renderAudioPlayer(meta: ChunkedEpisodeMeta, dataSource: MediaDataSource) {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 48, 32, 32)
             gravity = Gravity.CENTER_HORIZONTAL
         }
         val title = TextView(this).apply {
-            text = meta.title ?: "ملف صوتي دون اتصال"
+            text = meta.title ?: getString(R.string.course_playback_audio_fallback)
             textSize = 18f
             gravity = Gravity.CENTER
         }
         val note = TextView(this).apply {
-            text = "يعمل التشغيل من النسخة المشفّرة المحلية — أوقف المشغّل عند الانتهاء."
+            setText(R.string.course_playback_audio_note)
             textSize = 13f
             setPadding(0, 24, 0, 24)
             gravity = Gravity.CENTER
@@ -110,16 +150,28 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
         root.addView(note)
         setContentView(root)
         appendTitleOverlay(meta)
-        runCatching {
-            android.media.MediaPlayer().apply {
-                setDataSource(url)
-                setOnPreparedListener { it.start() }
-                prepareAsync()
-                audioPlayer = this
-            }
-        }.onFailure {
-            showDeniedMessage("تعذر تشغيل الملف دون اتصال — أعد المحاولة.")
+        player = createPlayer(meta, dataSource) { it.start() }
+    }
+
+    /** The standard transport controls, driving the live MediaPlayer. */
+    private fun attachController(controller: MediaController, anchor: android.view.View) {
+        val mediaPlayer = player ?: return
+        val control = object : MediaController.MediaPlayerControl {
+            override fun start() = mediaPlayer.start()
+            override fun pause() = mediaPlayer.pause()
+            override fun getDuration(): Int = if (playerPrepared) mediaPlayer.duration else 0
+            override fun getCurrentPosition(): Int = if (playerPrepared) mediaPlayer.currentPosition else 0
+            override fun seekTo(pos: Int) = mediaPlayer.seekTo(pos)
+            override fun isPlaying(): Boolean = playerPrepared && mediaPlayer.isPlaying
+            override fun getBufferPercentage(): Int = 0
+            override fun canPause(): Boolean = true
+            override fun canSeekBackward(): Boolean = true
+            override fun canSeekForward(): Boolean = true
+            override fun getAudioSessionId(): Int = mediaPlayer.audioSessionId
         }
+        controller.setMediaPlayer(control)
+        controller.setAnchorView(anchor)
+        anchor.post { controller.show(0) }
     }
 
     /** Single honest denial screen (no fake empty players). */
@@ -136,17 +188,17 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
     /** Small non-interactive title overlay so the player stays honest about what plays. */
     private fun appendTitleOverlay(meta: ChunkedEpisodeMeta) {
         val overlay = TextView(this).apply {
-            text = meta.title ?: "عرض دون اتصال"
+            text = meta.title ?: getString(R.string.course_playback_overlay)
             textSize = 12f
             alpha = 0.85f
             setPadding(24, 16, 24, 16)
         }
-        val parent: android.view.ViewGroup? = window.decorView as? android.view.ViewGroup
+        val parent: ViewGroup? = window.decorView as? ViewGroup
         if (parent == null) return
         runCatching {
-            val params = android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             )
             parent.addView(overlay, 0, params)
@@ -154,11 +206,10 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        audioPlayer?.runCatching { stop() }
-        audioPlayer?.runCatching { release() }
-        audioPlayer = null
-        server?.close()
-        server = null
+        player?.runCatching { stop() }
+        player?.runCatching { release() }
+        player = null
+        playerPrepared = false
         super.onDestroy()
     }
 
