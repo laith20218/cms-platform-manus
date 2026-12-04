@@ -2,14 +2,15 @@ package com.cms.student.security
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
-import javax.crypto.CipherOutputStream
 import javax.crypto.SecretKey
 
 /**
@@ -23,38 +24,43 @@ import javax.crypto.SecretKey
  * ABSOLUTE PATH into the AEAD associated data. Every store wrote through a
  * `<name>.tmp` and renamed it to its final name — after the rename the AAD no
  * longer matched, so every read failed GCM verification: the encrypted stores had
- * never round-tripped on ANY device (the connected tests were red since they
- * were introduced; production swallowed the failures behind runCatching).
+ * never round-tripped on ANY device (the connected tests were red since they were
+ * introduced; production swallowed the failures behind runCatching).
  *
- * This engine keeps Android Keystore at-rest encryption but binds an EXPLICIT,
- * path-independent AAD (chosen by each store, e.g.
- * "cms-offline-envelope-v1:<packageId>"), which makes the tmp-then-rename
- * publish discipline sound again:
+ * WHY BLOCK-WISE (second iteration, matrix runs 47438359571 / 47439528610): the
+ * first engine version streamed through CipherOutputStream/CipherInputStream with
+ * ONE AndroidKeyStore AES-GCM cipher instance — but AndroidKeyStore AEAD ciphers
+ * are not reliably streamable across devices/keystore implementations (the write
+ * path failed on the API 29 + 35 emulators with the store's honest persistence
+ * failure). v2 encrypts in INDEPENDENT single-part blocks: every block gets its
+ * own random 12-byte IV and its own doFinal — the only operation mode every
+ * AndroidKeyStore implementation guarantees. Blocks are ≤ 1 MiB plaintext, so
+ * memory stays bounded for any file size.
  *
- *  - [openWriter] stages `file.tmp` (random IV, AES-256-GCM);
- *  - [SecureWriter.commit] fsyncs the file + parent directory, then atomically
- *    renames — a crash mid-write leaves only a leftover tmp; the previous good
- *    object survives until the rename lands;
- *  - [SecureWriter.abort] deletes the staged tmp and the previous object stays;
- *  - [openRead]/[readAll] decrypt with the same AAD; any tamper or mismatch
- *    fails closed (null), never a throw.
+ * On-disk format (v2):
+ * ```
+ * "CMSSECF2"                     8-byte magic
+ * per block:  12-byte random IV | 4-byte big-endian ciphertext length |
+ *             AES-256-GCM ciphertext+tag (block plaintext ≤ 1 MiB)
+ * ```
+ * The AAD (path-independent, e.g. "cms-offline-envelope-v1:<packageId>") binds
+ * each block; the Android Keystore AES-256 key (alias cms.secure.files.aes256,
+ * never exported) encrypts all blocks.
  *
- * On-disk format (v1): 16-byte magic `CMSSECF1` + 12-byte IV + AES-256-GCM
- * ciphertext+tag. The AES-256 key lives in the Android Keystore (never
- * exported); per-file independence comes from the random IV + the caller's AAD.
- *
- * Migration note: there is no legacy data to migrate — the previous
- * path-bound-AAD stores could never be read back at all (read-after-rename
- * always failed GCM verification), so no deployed device holds readable records
- * in that format.
+ * Durability (F10): writes stage `file.tmp`, fsync the file + parent directory,
+ * then atomically rename — a crash mid-write leaves only a leftover tmp; the
+ * previous good object survives until the rename lands. commit()/abort() are
+ * EXPLICIT (never publish on failure closes).
  */
 object KeystoreSecureFile {
 
     private const val KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "cms.secure.files.aes256"
-    private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x31) // "CMSSECF1"
+    private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x32) // "CMSSECF2"
     private const val IV_BYTES = 12
+    private const val LENGTH_BYTES = 4
     private const val TAG_BITS = 128
+    private const val MAX_BLOCK_PLAINTEXT = 1024 * 1024
 
     @Volatile private var cachedKey: SecretKey? = null
 
@@ -77,29 +83,78 @@ object KeystoreSecureFile {
         }
     }
 
-    private fun cipher(mode: Int, iv: ByteArray): Cipher =
-        Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(mode, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+    private fun encryptBlock(plaintext: ByteArray, aad: String): ByteArray {
+        val iv = ByteArray(IV_BYTES).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(plaintext) // single-part — keystore-safe
+        return iv + intToBigEndianLength(ciphertext.size) + ciphertext
+    }
+
+    private fun decryptBlock(iv: ByteArray, ciphertext: ByteArray, aad: String): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        return cipher.doFinal(ciphertext) // single-part — keystore-safe
+    }
+
+    /** The staging stream: buffers up to one block, then writes an encrypted block. */
+    class StagingStream(private val raw: FileOutputStream, private val aad: String) : OutputStream() {
+        private val buffer = java.io.ByteArrayOutputStream()
+
+        override fun write(b: Int) {
+            buffer.write(b)
+            if (buffer.size() >= MAX_BLOCK_PLAINTEXT) flushBlock()
         }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            var offset = off
+            var remaining = len
+            while (remaining > 0) {
+                val room = MAX_BLOCK_PLAINTEXT - buffer.size()
+                val take = minOf(room, remaining)
+                if (take > 0) {
+                    buffer.write(b, offset, take)
+                    offset += take
+                    remaining -= take
+                }
+                if (buffer.size() >= MAX_BLOCK_PLAINTEXT) flushBlock()
+            }
+        }
+
+        private fun flushBlock() {
+            if (buffer.size() == 0) return
+            raw.write(encryptBlock(buffer.toByteArray(), aad))
+            buffer.reset()
+        }
+
+        /** Flushes the final partial block (idempotent). */
+        fun finish() {
+            flushBlock()
+        }
+    }
 
     /**
      * A staged secure write into `file.tmp` — EXPLICIT commit/abort semantics:
      * the caller streams into [stream] and decides. [commit] is the only way the
      * object becomes visible at [file]; [abort] (or a crash) leaves the previous
-     * object untouched.
+     * object untouched. The staging stream encrypts block-by-block (each an
+     * independent single-part AEAD operation) so arbitrarily large transfers stay
+     * memory-bounded and keystore-compatible.
      */
     class SecureWriter internal constructor(
         private val file: File,
         private val temporary: File,
-        stream: OutputStream
+        private val raw: FileOutputStream,
+        val stream: StagingStream
     ) {
-        val stream: OutputStream = stream
-        private var finished = false
-
         /** fsync + atomic publish; true only when the new object landed durably. */
         fun commit(): Boolean = try {
-            stream.flush()
-            stream.close()
+            stream.finish()
+            raw.flush()
+            raw.fd.sync()
+            runCatching { raw.close() }
             fsync(temporary)
             syncDirectory(file.parentFile)
             if (file.exists() && !file.delete()) {
@@ -109,21 +164,18 @@ object KeystoreSecureFile {
                 temporary.delete()
                 false
             } else {
-                finished = true
                 true
             }
         } catch (_: Exception) {
-            runCatching { stream.close() }
+            runCatching { raw.close() }
             runCatching { temporary.delete() }
             false
         }
 
         /** Discard the staged partial object; the previous object (if any) survives. */
         fun abort() {
-            if (finished) return
-            runCatching { stream.close() }
+            runCatching { raw.close() }
             runCatching { temporary.delete() }
-            finished = true
         }
     }
 
@@ -134,13 +186,10 @@ object KeystoreSecureFile {
     fun openWriter(file: File, aad: String): SecureWriter? = try {
         val temporary = File(file.parentFile, "${file.name}.tmp")
         temporary.delete()
-        val iv = ByteArray(IV_BYTES).also { java.security.SecureRandom().nextBytes(it) }
-        val encryptor = cipher(Cipher.ENCRYPT_MODE, iv).apply { updateAAD(aad.toByteArray(Charsets.UTF_8)) }
         val raw = FileOutputStream(temporary)
         raw.write(MAGIC)
-        raw.write(iv)
         raw.flush()
-        SecureWriter(file, temporary, CipherOutputStream(raw, encryptor))
+        SecureWriter(file, temporary, raw, StagingStream(raw, aad))
     } catch (_: Exception) {
         runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
         null
@@ -161,12 +210,16 @@ object KeystoreSecureFile {
         }
     }
 
-    /** Opens a decrypting stream over [file] (AAD-bound), or null when absent/tampered/legacy-garbage. */
+    /**
+     * Opens a decrypting stream over [file] (AAD-bound). The stream decodes
+     * block-by-block (each an independent single-part AEAD operation). Null when
+     * absent/tampered/legacy-garbage — never throws.
+     */
     fun openRead(file: File, aad: String): InputStream? {
         return try {
             if (!file.exists()) return null
             val raw = FileInputStream(file)
-            val header = ByteArray(MAGIC.size + IV_BYTES)
+            val header = ByteArray(MAGIC.size)
             var read = 0
             while (read < header.size) {
                 val got = raw.read(header, read, header.size - read)
@@ -176,13 +229,12 @@ object KeystoreSecureFile {
                 }
                 read += got
             }
-            if (!MAGIC.contentEquals(header.copyOfRange(0, MAGIC.size))) {
+            if (!MAGIC.contentEquals(header)) {
                 raw.close()
                 return null
             }
-            val iv = header.copyOfRange(MAGIC.size, header.size)
-            val decryptor = cipher(Cipher.DECRYPT_MODE, iv).apply { updateAAD(aad.toByteArray(Charsets.UTF_8)) }
-            CipherInputStream(raw, decryptor)
+            raw.close()
+            BlockDecryptingInputStream(file, aad)
         } catch (_: Exception) {
             null
         }
@@ -210,6 +262,89 @@ object KeystoreSecureFile {
     } catch (_: Exception) {
         null
     }
+
+    /** Streaming decoder over the v2 block format. */
+    private class BlockDecryptingInputStream(private val file: File, private val aad: String) : InputStream() {
+        private val raw = FileInputStream(file)
+        private var magicSkipped = false
+        private var current: ByteArrayInputStream? = null
+        private var exhausted = false
+
+        private fun nextBlock(): ByteArray? {
+            val iv = ByteArray(IV_BYTES)
+            if (readFully(raw, iv) == null) return null
+            val lengthBytes = ByteArray(LENGTH_BYTES)
+            if (readFully(raw, lengthBytes) == null) return null
+            val length = bigEndianLength(lengthBytes)
+            if (length < 16 || length > MAX_BLOCK_PLAINTEXT + 16 + 1024) return null // tag ≥ 16; sanity cap
+            val ciphertext = ByteArray(length)
+            if (readFully(raw, ciphertext) == null) return null
+            return try {
+                decryptBlock(iv, ciphertext, aad)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun ensureOpen(): Boolean {
+            if (!magicSkipped) {
+                val header = ByteArray(MAGIC.size)
+                if (readFully(raw, header) == null || !MAGIC.contentEquals(header)) return false
+                magicSkipped = true
+            }
+            return true
+        }
+
+        override fun read(): Int {
+            val block = ensureBlock() ?: return -1
+            return block.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len <= 0) return 0
+            val block = ensureBlock() ?: return -1
+            return block.read(b, off, len)
+        }
+
+        override fun close() {
+            runCatching { raw.close() }
+        }
+
+        private fun ensureBlock(): ByteArrayInputStream? {
+            current?.let { if (it.available() > 0) return it }
+            if (exhausted || !ensureOpen()) return null
+            val block = nextBlock() ?: run {
+                exhausted = true
+                return null
+            }
+            val stream = ByteArrayInputStream(block)
+            current = stream
+            return stream
+        }
+    }
+
+    private fun readFully(input: InputStream, target: ByteArray): ByteArray? {
+        var read = 0
+        while (read < target.size) {
+            val got = input.read(target, read, target.size - read)
+            if (got < 0) return null
+            read += got
+        }
+        return target
+    }
+
+    private fun intToBigEndianLength(value: Int): ByteArray = byteArrayOf(
+        (value ushr 24).toByte(),
+        (value ushr 16).toByte(),
+        (value ushr 8).toByte(),
+        value.toByte()
+    )
+
+    private fun bigEndianLength(bytes: ByteArray): Int =
+        ((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF)
 
     /** Best-effort durability sync of one staged file. */
     private fun fsync(file: File) {
