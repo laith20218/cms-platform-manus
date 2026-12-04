@@ -463,7 +463,6 @@ class OfflineCourseBridgeService(
 
         // openOfflineCourseEpisode(episodeId) →
         const val OPENING = "opening"    // player activity launched (W5b-ii)
-        const val PLAYBACK_PENDING = "error:playback_pending"    // legacy interim — retained for version-skew defense (old web + new shell)
 
         /** Empty JSON array — the safe listing answer without stored episodes. */
         const val EMPTY_LIST_JSON = "[]"
