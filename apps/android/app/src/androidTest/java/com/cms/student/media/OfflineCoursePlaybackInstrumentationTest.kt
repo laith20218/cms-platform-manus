@@ -75,8 +75,11 @@ class OfflineCoursePlaybackInstrumentationTest {
      * pre-built asset tests the PLAYER, not the emulator's codec inventory.
      */
     private fun synthesizeAacM4a(): ByteArray {
-        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
-        return context.assets.open("offline-playback-probe.m4a").use { it.readBytes() }
+        // The asset lives in the INSTRUMENTATION (test) APK — the target app's
+        // context.assets does NOT contain it (observed on the matrix run
+        // 47439528610: FileNotFoundException via the target context).
+        val instrumentationContext = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
+        return instrumentationContext.assets.open("offline-playback-probe.m4a").use { it.readBytes() }
     }
 
     /** Seeds the production encrypted chunk store with a real synthesized episode. */
