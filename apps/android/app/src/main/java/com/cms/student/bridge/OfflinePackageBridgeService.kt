@@ -102,6 +102,15 @@ class OfflinePackageBridgeService(
     /** Last student bound by a successful web-session download (memory only, never persisted). */
     @Volatile private var lastWebStudentId: UUID? = null
 
+    /**
+     * F7 (recon fix, 2026-12): session-death generation guard, bumped by [reset]
+     * and [onWebSessionEnded]. A download captures its generation at start and
+     * re-checks after the facade returns — a wipe mid-download must never let
+     * the in-flight task publish READY, rebind a dead web session, or leave the
+     * envelope it just persisted behind after the wipe.
+     */
+    @Volatile private var generation = 0L
+
     // =====================================================================
     // Bridge-facing API (string codes — see companion constants)
     // =====================================================================
@@ -246,6 +255,7 @@ class OfflinePackageBridgeService(
             states.clear()
             packageIdToKey.clear()
             lastWebStudentId = null
+            generation++ // F7: any in-flight download belongs to the dead session
             onFullWipe()
             return WIPED
         }
@@ -260,6 +270,7 @@ class OfflinePackageBridgeService(
         states.clear()
         packageIdToKey.clear()
         lastWebStudentId = null
+        generation++ // F7: same containment semantics for the web binding death
         return KEPT_NATIVE_SESSION
     }
 
@@ -270,11 +281,15 @@ class OfflinePackageBridgeService(
      * native session-death path owns the full store wipe
      * ([IOfflinePackageStore.wipeAll]) and the media-cache wipe. Pure state
      * reset, safe to call from any thread.
+     *
+     * F7 (recon fix): also bumps the generation guard so an in-flight download
+     * cannot publish READY or rebind a dead web session after this reset.
      */
     fun reset() {
         states.clear()
         packageIdToKey.clear()
         lastWebStudentId = null
+        generation++
     }
 
     // =====================================================================
@@ -288,10 +303,19 @@ class OfflinePackageBridgeService(
         fromWebSession: Boolean
     ) {
         if (states[state.key] !== state) return // removed while queued — abandon silently
+        val runGeneration = generation // F7: the wipe-generation this run belongs to
         state.phase = PackageDownloadState.Phase.DOWNLOADING
         try {
             val packageId = facade.download(session, state.key.subjectId, state.key.examId)
                 ?: return fail(state, ERROR_DOWNLOAD_FAILED)
+            // F7: a session death during the facade download must not publish READY,
+            // rebind the dead web session, or keep the envelope that just landed —
+            // the coordinator persisted it inside the facade, so the envelope is
+            // invalidated here (the store was already wiped at reset time).
+            if (generation != runGeneration || states[state.key] !== state) {
+                runCatching { packageStore.invalidate(packageId, session.studentId, session.installationId) }
+                return
+            }
             state.packageId = packageId
             packageIdToKey[packageId] = state.key
             state.phase = PackageDownloadState.Phase.READY

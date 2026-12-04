@@ -586,6 +586,71 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, service.listOfflinePackages())
     }
 
+    // ------------------------------------------------------------------
+    // F7 (recon fix) — session death during in-flight package downloads
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a session death during an in-flight web download never publishes ready or rebinds the dead session`() {
+        val token = webJwt(userId.toString())
+        val store = FakeStore()
+        lateinit var serviceRef: OfflinePackageBridgeService
+        val facade = RecordingFacade { session, _, _ ->
+            // The coordinator persists the envelope mid-facade (production behavior)…
+            store.saveEnvelope(envelope(), session.studentId, session.installationId)
+            // …then the full web-session wipe lands BEFORE the facade returns.
+            serviceRef.onWebSessionEnded()
+            packageId
+        }
+        var webBindings = 0
+        val service = OfflinePackageBridgeService(
+            runtime = { facade },
+            packageStore = store,
+            sessionProvider = { null },
+            installationId = { installation },
+            executor = Executor { it.run() },
+            clock = { now },
+            onWebStudentBound = { webBindings++ }
+        )
+        serviceRef = service
+
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId, accessToken = token)))
+
+        // The envelope that landed during the dead download must be INVALIDATED
+        // (never restored after the wipe), no state may answer ready, and the dead
+        // web session must not be re-bound.
+        assertEquals("the dead download's envelope must be invalidated after the wipe", 0, store.size)
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
+        assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, service.listOfflinePackages())
+        assertEquals("a wiped session must never be re-bound", 0, webBindings)
+    }
+
+    @Test
+    fun `a native logout reset during an in-flight download abandons the state instead of publishing ready`() {
+        val store = FakeStore()
+        lateinit var serviceRef: OfflinePackageBridgeService
+        val facade = RecordingFacade { session, _, _ ->
+            store.saveEnvelope(envelope(), session.studentId, session.installationId)
+            serviceRef.reset() // native session death mid-download (logout/401)
+            packageId
+        }
+        val service = OfflinePackageBridgeService(
+            runtime = { facade },
+            packageStore = store,
+            sessionProvider = { null },
+            installationId = { installation },
+            executor = Executor { it.run() },
+            clock = { now }
+        )
+        serviceRef = service
+
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId, accessToken = webJwt(userId.toString()))))
+        // reset() cleared the state map mid-run: the run must abandon (invalidate the
+        // freshly persisted envelope) instead of flipping the orphaned state to READY.
+        assertEquals(0, store.size)
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
+    }
+
     @Test
     fun `web session end with no native session and nothing bound still runs the full wipe`() {
         val store = FakeStore(listOf(storedPackage()))
