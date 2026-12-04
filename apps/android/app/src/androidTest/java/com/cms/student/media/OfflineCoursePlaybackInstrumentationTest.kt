@@ -1,10 +1,6 @@
 package com.cms.student.media
 
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.media.MediaPlayer
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -69,79 +65,18 @@ class OfflineCoursePlaybackInstrumentationTest {
         workDir.deleteRecursively()
     }
 
-    /** Synthesizes roughly 1s of AAC-in-M4A via MediaCodec + MediaMuxer (no network, no assets). */
+    /**
+     * Loads the PRE-BUILT ~1s AAC-in-M4A probe (androidTest assets,
+     * offline-playback-probe.m4a — generated once with ffmpeg, 5 KiB). The first
+     * iteration of this test synthesized media on-device through MediaCodec +
+     * MediaMuxer, but the aosp_atd CI emulators are stripped images WITHOUT media
+     * codec support — MediaMuxer.start() failed with 'Failed to start the muxer'
+     * before any player code ran (observed on API 35 run 47427008675). A
+     * pre-built asset tests the PLAYER, not the emulator's codec inventory.
+     */
     private fun synthesizeAacM4a(): ByteArray {
-        val sampleRate = 44_100
-        val totalSamples = 44_100 // ~1s
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 32_000)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
-        }
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoder.start()
-        val output = File(workDir, "probe-${System.nanoTime()}.m4a")
-        try {
-            val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxer.start()
-            var trackIndex = -1
-            var fed = 0
-            var drained = 0
-            val targetFrames = (totalSamples + 1023) / 1024
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
-            var inputDone = false
-            while ((drained < targetFrames || trackIndex == -1) && System.nanoTime() < deadline) {
-                if (!inputDone) {
-                    val inputIndex = encoder.dequeueInputBuffer(10_000)
-                    if (inputIndex >= 0) {
-                        val input = encoder.getInputBuffer(inputIndex)!!
-                        input.clear()
-                        val samples = minOf(1024, totalSamples - fed)
-                        for (sample in 0 until samples) {
-                            val t = (fed + sample).toDouble() / sampleRate
-                            input.putShort((Math.sin(2.0 * Math.PI * 440.0 * t) * 6000).toInt().toShort())
-                        }
-                        val presentationUs = fed * 1_000_000L / sampleRate
-                        encoder.queueInputBuffer(inputIndex, 0, samples * 2, presentationUs, 0)
-                        fed += samples
-                        inputDone = fed >= totalSamples
-                    }
-                }
-                val info = MediaCodec.BufferInfo()
-                var outputIndex = encoder.dequeueOutputBuffer(info, 10_000)
-                while (outputIndex >= 0 || outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && trackIndex == -1) {
-                        trackIndex = muxer.addTrack(encoder.outputFormat)
-                    } else if (outputIndex >= 0 && trackIndex >= 0) {
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                            val encoded = encoder.getOutputBuffer(outputIndex)!!
-                            val copy = ByteArray(info.size)
-                            encoded.position(info.offset)
-                            encoded.get(copy)
-                            val adjusted = MediaCodec.BufferInfo()
-                            adjusted.set(0, info.size, info.presentationTimeUs, info.flags)
-                            muxer.writeSampleData(trackIndex, java.nio.ByteBuffer.wrap(copy), adjusted)
-                            drained++
-                        }
-                        encoder.releaseOutputBuffer(outputIndex, false)
-                    } else if (outputIndex >= 0) {
-                        encoder.releaseOutputBuffer(outputIndex, false)
-                    }
-                    if (drained >= targetFrames && trackIndex >= 0) break
-                    outputIndex = encoder.dequeueOutputBuffer(info, 10_000)
-                }
-            }
-            muxer.stop()
-            muxer.release()
-            val bytes = output.readBytes()
-            assertTrue("synthesized episode must be non-trivial (${bytes.size} bytes)", bytes.size > 1024)
-            return bytes
-        } finally {
-            encoder.stop()
-            encoder.release()
-            output.delete()
-        }
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        return context.assets.open("offline-playback-probe.m4a").use { it.readBytes() }
     }
 
     /** Seeds the production encrypted chunk store with a real synthesized episode. */
