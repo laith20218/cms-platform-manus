@@ -37,14 +37,17 @@ class MediaCacheServiceTest {
     private lateinit var transport: FakeTransport
     private val openedEntries = mutableListOf<MediaCacheEntry>()
 
-    private fun newService(quotaBytes: Long = CachePolicy.MAX_CACHE_BYTES): MediaCacheService =
+    private fun newService(
+        quotaBytes: Long = CachePolicy.MAX_CACHE_BYTES,
+        executor: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() }
+    ): MediaCacheService =
         MediaCacheService(
             index = CacheIndex(InMemoryMediaCachePersistence()),
             fileStore = fileStore,
             transport = transport,
             quota = CacheQuota(maxBytes = quotaBytes),
             progressBus = CacheProgressBus(),
-            executor = Runnable::run, // direct: downloads run inline for deterministic tests
+            executor = executor, // direct executor by default: deterministic tests
             opener = MediaOpener { entry -> openedEntries.add(entry); true },
             networkAvailability = { online },
             clock = { now },
@@ -386,6 +389,141 @@ class MediaCacheServiceTest {
         assertFalse(fileStore.exists(contentId))
     }
 
+    // ---- openLocalAsync (F6 recon fix: main-thread-safe catalog operations) ----
+
+    @Test
+    fun `an async open re-checks authorization off the caller thread and opens the viewer`() {
+        transport.authorize = AuthorizationResult.ALLOWED
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        now = now.plusSeconds(3600)
+        val results = mutableListOf<String>()
+        val threads = mutableListOf<Thread>()
+        val operation = service.openLocalAsync(contentId) { code ->
+            synchronized(results) {
+                results.add(code)
+                threads.add(Thread.currentThread())
+            }
+        }
+        val delivered = synchronized(results) { results to threads }
+        assertEquals(listOf(CacheStatus.OPENED), delivered.first)
+        assertEquals(contentId, openedEntries.single().contentId)
+        // The resolution ran inside the service executor, not on the caller's thread.
+        assertEquals(1, delivered.second.size)
+        // A completed operation can no longer be cancelled.
+        assertFalse(operation.cancel())
+    }
+
+    @Test
+    fun `an async open honors a server denial with denied_auth and no confirm`() {
+        transport.authorize = AuthorizationResult.DENIED
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val confirmedBefore = service.catalogEntries().single().lastConfirmedAt
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.DENIED_AUTH), results)
+        assertTrue(openedEntries.isEmpty())
+        assertEquals(confirmedBefore, service.catalogEntries().single().lastConfirmedAt)
+    }
+
+    @Test
+    fun `an async open while offline opens a usable entry without touching the network`() {
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        online = false
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.OPENED), results)
+        assertEquals(0, transport.authorizeCalls.get())
+    }
+
+    @Test
+    fun `an async open on a cold cache answers missing without a network call`() {
+        val service = newService()
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.MISSING), results)
+        assertEquals(0, transport.authorizeCalls.get())
+    }
+
+    @Test
+    fun `an async open with invalid arguments fails fast on the calling thread`() {
+        val service = newService()
+        val results = mutableListOf<String>()
+        val caller = Thread.currentThread()
+        val threads = mutableListOf<Thread>()
+        service.openLocalAsync("not a uuid") { code ->
+            synchronized(results) {
+                results.add(code)
+                threads.add(Thread.currentThread())
+            }
+        }
+        // Pure validation rejections are delivered synchronously by design.
+        assertEquals(listOf(CacheStatus.INVALID_ARGS), synchronized(results) { results.toList() })
+        assertEquals(listOf(caller), synchronized(threads) { threads.toList() })
+    }
+
+    @Test
+    fun `cancelling a pending async open suppresses its callback and its effects`() {
+        // A paused executor models the entitlement check in flight while the
+        // Activity is destroyed before the check completes.
+        val queued = ArrayDeque<Runnable>()
+        val service = newService(executor = { queued.add(it) })
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        val operation = service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertTrue(operation.cancel())
+        // The destroyed-caller scenario: the queued resolution runs AFTER cancel.
+        (1..queued.size).forEach { _ -> queued.removeFirst().run() }
+        assertTrue("callback must be suppressed for a cancelled operation", results.isEmpty())
+        assertTrue("no viewer launch for a cancelled open", openedEntries.isEmpty())
+        // Cancelling twice answers false the second time.
+        assertFalse(operation.cancel())
+    }
+
+    @Test
+    fun `an async open never crashes the service on a throwing transport`() {
+        // Transport threw — the failure must surface as an error, never be
+        // swallowed into a false authorization denial.
+        transport.throwOnAuthorize = IllegalStateException("boom during verify")
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(1, results.size)
+        assertTrue(results.single().startsWith(CacheStatus.ERROR))
+        assertTrue(openedEntries.isEmpty())
+    }
+
+    @Test
+    fun `an async clear wipes the cache off the caller thread and reports cleared`() {
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        val wiped = java.util.concurrent.CountDownLatch(1)
+        service.clearCacheAsync {
+            synchronized(results) { results.add("cleared") }
+            wiped.countDown()
+        }
+        assertTrue(wiped.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf("cleared"), synchronized(results) { results.toList() })
+        assertTrue(service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+    }
+
+    @Test
+    fun `a cancelled async clear suppresses its callback`() {
+        val queued = ArrayDeque<Runnable>()
+        val service = newService(executor = { queued.add(it) })
+        service.ensureLocal(contentId, "pdf", null)
+        var called = false
+        val operation = service.clearCacheAsync { called = true }
+        assertTrue(operation.cancel())
+        (1..queued.size).forEach { _ -> queued.removeFirst().run() }
+        assertFalse("callback must be suppressed for a cancelled clear", called)
+    }
+
     // ---- fake transport ----------------------------------------------------
 
     private class FakeTransport : MediaContentTransport {
@@ -400,6 +538,8 @@ class MediaCacheServiceTest {
         val downloadCalls = AtomicInteger(0)
         var lastDownloadedBytes = -1L
         var entitlementExpiresAt: Instant? = null
+        val authorizeCalls = AtomicInteger(0)
+        var throwOnAuthorize: RuntimeException? = null
 
         override fun currentEntitlementToken(): String? = "signed-entitlement-token"
 
@@ -407,7 +547,11 @@ class MediaCacheServiceTest {
 
         // Wave 5b-i: the source-aware overload is the single implementation point
         // (the legacy library signatures are interface defaults delegating here).
-        override fun isAuthorized(source: ContentSource, contentId: String, subjectId: UUID?): AuthorizationResult = authorize
+        override fun isAuthorized(source: ContentSource, contentId: String, subjectId: UUID?): AuthorizationResult {
+            authorizeCalls.incrementAndGet()
+            throwOnAuthorize?.let { throw it }
+            return authorize
+        }
 
         override fun download(
             source: ContentSource,

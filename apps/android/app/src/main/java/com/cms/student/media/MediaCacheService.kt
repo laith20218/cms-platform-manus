@@ -14,6 +14,42 @@ fun interface MediaOpener {
 }
 
 /**
+ * F6 (recon fix, 2026-12) — cancellation handle for an async cache operation.
+ * [cancel] answers true when the operation had NOT completed yet and its
+ * result callback was suppressed (the caller — e.g. a destroyed Activity —
+ * will never be called back); false when the operation already ran to
+ * completion. Cancellation is best-effort cooperative: an entitlement check
+ * already in flight is not interrupted mid-HTTP (the transport is bounded at
+ * [CachePolicy.VERIFY_TIMEOUT_MILLIS]), but its callback is dropped when the
+ * cancel wins the race.
+ */
+fun interface CacheOperation {
+    fun cancel(): Boolean
+}
+
+/**
+ * Bookkeeping of one async operation's cancellation state — the flag doubles
+ * as the "already decided" marker: whoever sets it first (cancel or the
+ * completing task) wins, exactly once.
+ */
+internal class AsyncCancelFlag {
+    private val decided = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** True exactly once — for the first caller (the operation may proceed). */
+    fun tryClaim(): Boolean = !decided.getAndSet(true)
+
+    /** True once cancel() claimed the decision (the callback is suppressed). */
+    fun isCanceled(): Boolean = decided.get() && !completed
+
+    @Volatile private var completed = false
+
+    /** Marks the completing task as the winner (callback delivery allowed). */
+    fun markCompleted() {
+        completed = true
+    }
+}
+
+/**
  * Mutable download bookkeeping for one contentId. Guarded by [MediaCacheService.states]
  * (a ConcurrentHashMap keyed by contentId; terminal error rows stay observable via
  * `cacheStatus` until the next ensureLocal/openLocal clears them).
@@ -116,6 +152,73 @@ class MediaCacheService(
 
     override fun openLocal(contentId: String): String {
         val id = validatedContentId(contentId) ?: return CacheStatus.INVALID_ARGS
+        return openLocalResolved(id)
+    }
+
+    /**
+     * F6 (recon fix, 2026-12) — the OFF-CALLER-THREAD open for main-thread
+     * callers (the offline catalog). Before this, the catalog called
+     * [openLocal] directly on the UI thread: with the device online the
+     * entitlement re-check is a real network call, which Android forbids on
+     * the main thread — the framework-thrown NetworkOnMainThreadException was
+     * swallowed by the transport's defensive runCatching and silently degraded
+     * into UNAVAILABLE, so an online open NEVER confirmed entitlement and
+     * could surface a false `denied_stale` after the stored expiry passed.
+     *
+     * The resolution now runs on [executor] (the same single-threaded executor
+     * downloads use): the bounded re-check actually executes, its verdict is
+     * honored (ALLOWED → confirm + open; DENIED → denied_auth; UNAVAILABLE →
+     * the offline-usable rule), and the result code is delivered to
+     * [onResult] on the EXECUTOR'S thread — callers marshal to the main
+     * thread themselves (the catalog uses runOnUiThread).
+     *
+     * Cancellation/lifecycle: the returned [CacheOperation.cancel] suppresses
+     * the callback for a caller that goes away (Activity destroyed while the
+     * check is pending). A cancel that wins the race also skips the
+     * confirmation write; an operation that already completed answers false.
+     * A throwing transport surfaces [CacheStatus.ERROR] instead of a crash —
+ * an exceptional failure is never converted into an authorization verdict.
+     */
+    fun openLocalAsync(contentId: String, onResult: (String) -> Unit): CacheOperation {
+        val id = validatedContentId(contentId)
+        if (id == null) {
+            // Pure validation rejection — no executor hop needed, no side effects.
+            onResult(CacheStatus.INVALID_ARGS)
+            return CacheOperation { false }
+        }
+        val flag = AsyncCancelFlag()
+        executor.execute {
+            if (flag.isCanceled()) return@execute
+            val code = try {
+                openLocalResolved(id)
+            } catch (error: Exception) {
+                // Honest transport/storage failure — never a fake denial verdict.
+                "${CacheStatus.ERROR}:${error.javaClass.simpleName}"
+            }
+            flag.markCompleted()
+            if (flag.tryClaim()) onResult(code)
+        }
+        return CacheOperation { flag.tryClaim() }
+    }
+
+    /**
+     * F6 (recon fix) — the offline catalog's clear-all runs its full file wipe
+     * (encrypted store + index) on [executor] instead of the UI thread; the
+     * result is delivered to [onResult] on the executor's thread.
+     */
+    fun clearCacheAsync(onResult: () -> Unit): CacheOperation {
+        val flag = AsyncCancelFlag()
+        executor.execute {
+            if (flag.isCanceled()) return@execute
+            wipe()
+            flag.markCompleted()
+            if (flag.tryClaim()) onResult()
+        }
+        return CacheOperation { flag.tryClaim() }
+    }
+
+    /** The shared open resolution (entitlement verdict + confirm + opener). */
+    private fun openLocalResolved(id: String): String {
         states.remove(id) // terminal bookkeeping from a previous attempt does not block an open
         val entry = index.get(id) ?: return CacheStatus.MISSING
         val now = clock()
