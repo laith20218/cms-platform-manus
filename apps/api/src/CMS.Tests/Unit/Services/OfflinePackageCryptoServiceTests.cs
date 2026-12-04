@@ -48,9 +48,28 @@ public sealed class OfflinePackageCryptoServiceTests
             Encoding.UTF8.GetBytes("device-bound medical content"), Convert.ToBase64String(deviceKey.ExportSubjectPublicKeyInfo()));
 
         FromB64(package.WrappedKeyBase64Url).Length.Should().BeGreaterThan(128);
-        var packageKey = deviceKey.Decrypt(FromB64(package.WrappedKeyBase64Url), RSAEncryptionPadding.OaepSHA256);
+        // F11: the wrap is RSA-OAEP main SHA-256 + MGF1 SHA-1 — the cross-version
+        // AndroidKeyStore contract (legacy API 29/30 keymaster supports MGF1
+        // SHA-1 ONLY).
+        var wrappedBytes = FromB64(package.WrappedKeyBase64Url);
+        var oaep = new Org.BouncyCastle.Crypto.Encodings.OaepEncoding(
+            new Org.BouncyCastle.Crypto.Engines.RsaBlindedEngine(),
+            new Org.BouncyCastle.Crypto.Digests.Sha256Digest(),
+            new Org.BouncyCastle.Crypto.Digests.Sha1Digest(), null);
+        oaep.Init(false, Org.BouncyCastle.Security.DotNetUtilities.GetRsaKeyPair(deviceKey).Private);
+        var packageKey = oaep.ProcessBlock(wrappedBytes, 0, wrappedBytes.Length);
         packageKey.Length.Should().Be(32);
         service.Decrypt(package, packageKey).Should().Equal(Encoding.UTF8.GetBytes("device-bound medical content"));
+
+        // Negative contract: MGF1-SHA-256 (what .NET's OaepSHA256 produces) must NOT
+        // decrypt this envelope — that combination was undecryptable on API 29/30.
+        var mgf1Sha256 = new Org.BouncyCastle.Crypto.Encodings.OaepEncoding(
+            new Org.BouncyCastle.Crypto.Engines.RsaBlindedEngine(),
+            new Org.BouncyCastle.Crypto.Digests.Sha256Digest(),
+            new Org.BouncyCastle.Crypto.Digests.Sha256Digest(), null);
+        mgf1Sha256.Init(false, Org.BouncyCastle.Security.DotNetUtilities.GetRsaKeyPair(deviceKey).Private);
+        var act = () => mgf1Sha256.ProcessBlock(wrappedBytes, 0, wrappedBytes.Length);
+        act.Should().Throw<Org.BouncyCastle.Crypto.InvalidCipherTextException>();
     }
 
     [Fact]

@@ -50,7 +50,7 @@ class OfflineRuntimeDiagnosticsInstrumentationTest {
             // Exactly the production wrap: RSA/ECB/OAEPWithSHA-256AndMGF1Padding + explicit OAEP spec.
             val secret = ByteArray(32) { (it + 11).toByte() }
             val wrapped = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").run {
-                init(Cipher.ENCRYPT_MODE, publicKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+                init(Cipher.ENCRYPT_MODE, publicKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
                 doFinal(secret)
             }
 
@@ -58,7 +58,7 @@ class OfflineRuntimeDiagnosticsInstrumentationTest {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             val privateKey = store.getKey(alias, null) as PrivateKey
             val unwrapped = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").run {
-                init(Cipher.DECRYPT_MODE, privateKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+                init(Cipher.DECRYPT_MODE, privateKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
                 doFinal(wrapped)
             }
             assertTrue("RSA-OAEP round trip must return the same 32 bytes", secret.contentEquals(unwrapped))
@@ -154,13 +154,13 @@ class OfflineRuntimeDiagnosticsInstrumentationTest {
                 .generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(devicePublicSpki)))
             val keyBytes = ByteArray(32) { (it + 3).toByte() }
             val wrapped = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").run {
-                init(Cipher.ENCRYPT_MODE, publicKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+                init(Cipher.ENCRYPT_MODE, publicKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
                 doFinal(keyBytes)
             }
             val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             val privateKey = keystore.getKey(alias + "-aes", null) as PrivateKey
             val unwrapped = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").run {
-                init(Cipher.DECRYPT_MODE, privateKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+                init(Cipher.DECRYPT_MODE, privateKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
                 doFinal(wrapped)
             }
             val nonce = ByteArray(12) { (it + 1).toByte() }

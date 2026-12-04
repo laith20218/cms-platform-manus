@@ -72,7 +72,14 @@ public sealed class OfflineHttpIntegrationTests : IClassFixture<OfflineHttpFacto
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var wrapped = OfflineHttpFactory.Base64UrlDecode(body.RootElement.GetProperty("wrappedKeyBase64Url").GetString()!);
         wrapped.Length.Should().BeGreaterThan(128);
-        var packageKey = deviceKey.Decrypt(wrapped, RSAEncryptionPadding.OaepSHA256);
+        // F11: RSA-OAEP main SHA-256 + MGF1 SHA-1 (the cross-version AndroidKeyStore
+        // contract — legacy API 29/30 keymaster supports MGF1 SHA-1 ONLY).
+        var oaep = new Org.BouncyCastle.Crypto.Encodings.OaepEncoding(
+            new Org.BouncyCastle.Crypto.Engines.RsaBlindedEngine(),
+            new Org.BouncyCastle.Crypto.Digests.Sha256Digest(),
+            new Org.BouncyCastle.Crypto.Digests.Sha1Digest(), null);
+        oaep.Init(false, Org.BouncyCastle.Security.DotNetUtilities.GetRsaKeyPair(deviceKey).Private);
+        var packageKey = oaep.ProcessBlock(wrapped, 0, wrapped.Length);
         packageKey.Length.Should().Be(32);
         (await _factory.GetInstallationPublicKeyAsync(installation)).Should().Be(devicePublicKeySpki);
     }

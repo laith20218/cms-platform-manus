@@ -3,6 +3,10 @@ using System.Text;
 using System.Text.Json;
 using CMS.Application.Interfaces;
 using Microsoft.Extensions.Configuration;
+using Org.BouncyCastle.Crypto.Digests;
+using Org.BouncyCastle.Crypto.Encodings;
+using Org.BouncyCastle.Crypto.Engines;
+using Org.BouncyCastle.Security;
 
 namespace CMS.Infrastructure.Services;
 
@@ -95,7 +99,20 @@ public sealed class OfflinePackageCryptoService : IOfflinePackageCryptoService
                 var spki = Convert.FromBase64String(devicePublicKeySpki);
                 deviceKey.ImportSubjectPublicKeyInfo(spki, out var consumed);
                 if (consumed != spki.Length || deviceKey.KeySize < 2048) throw new CryptographicException("Invalid offline device public key");
-                wrapped = deviceKey.Encrypt(packageKey, RSAEncryptionPadding.OaepSHA256);
+                // F11 (recon fix, 2026-12): the device wrap is RSA-OAEP with main
+                // digest SHA-256 and MGF1 digest SHA-1 — the ONLY combination the
+                // AndroidKeyStore supports across the supported API range (the
+                // owner-mandated Android 10 / API 29 acceptance floor runs legacy
+                // keymaster, which supports MGF1 SHA-1 ONLY; .NET's built-in
+                // OaepSHA256 uses MGF1-SHA-256 and produced envelopes no API 29/30
+                // device could ever unwrap — diagnosed via the CI emulator matrix).
+                var oaep = new OaepEncoding(new RsaBlindedEngine(), new Sha256Digest(), new Sha1Digest(), null);
+                var publicParameters = new Org.BouncyCastle.Crypto.Parameters.RsaKeyParameters(
+                    false,
+                    new Org.BouncyCastle.Math.BigInteger(1, deviceKey.ExportParameters(false).Modulus),
+                    new Org.BouncyCastle.Math.BigInteger(1, deviceKey.ExportParameters(false).Exponent));
+                oaep.Init(true, publicParameters);
+                wrapped = oaep.ProcessBlock(packageKey, 0, packageKey.Length);
             }
             catch (FormatException exception) { throw new CryptographicException("Invalid offline device public key", exception); }
         }
