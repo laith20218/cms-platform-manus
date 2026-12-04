@@ -27,9 +27,14 @@ class CacheQuotaTest {
         )
 
     @Test
-    fun `the cap is exactly 5 GiB`() {
-        assertEquals(5_368_709_120L, CachePolicy.MAX_CACHE_BYTES)
-        assertEquals(5_368_709_120L, CacheQuota().capBytes())
+    fun `the cap is exactly the owner-approved 10 GiB`() {
+        // F5 (recon fix): the owner-selected combined offline budget is 10 GiB =
+        // 10,737,418,240 bytes (binary GiB, not decimal 10 GB), across ALL offline
+        // stores — library files, question packages, course episodes/chunks,
+        // metadata/indexes and temporary replacement files.
+        assertEquals(10_737_418_240L, CachePolicy.MAX_CACHE_BYTES)
+        assertEquals(10_737_418_240L, CacheQuota().capBytes())
+        assertEquals(10L * 1024 * 1024 * 1024, CacheQuota().capBytes())
     }
 
     @Test

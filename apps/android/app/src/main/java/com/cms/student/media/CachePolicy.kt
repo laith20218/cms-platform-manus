@@ -6,7 +6,7 @@ package com.cms.student.media
  * stays auditable in one file.
  *
  * Owner locks encoded as constants:
- *  - [MAX_CACHE_BYTES] = 5 GiB total cached media, LRU eviction beyond it
+ *  - [MAX_CACHE_BYTES] = 10 GiB shared offline budget, LRU eviction beyond it
  *    (Owner decision 2026-11-23: raised from 1 GiB).
  *  - Durable offline policy (Owner decision 2026-11-23, replaces the 72h-only gate):
  *    a cached object opens offline as long as its local ciphertext exists — until
@@ -18,7 +18,12 @@ package com.cms.student.media
 object CachePolicy {
 
     /** Total on-device cap for completed cached media (5 GiB, exact bytes). */
-    const val MAX_CACHE_BYTES: Long = 5_368_709_120L
+    // F5 (recon fix, 2026-12): the OWNER-APPROVED combined cap is 10 GiB =
+        // 10,737,418,240 bytes (binary GiB, NOT decimal 10 GB) across ALL offline
+        // stores — library files, question packages, course episodes/chunks,
+        // metadata/indexes and temporary replacement files. The previous 5 GiB
+        // value was a local decision that the owner explicitly superseded.
+        const val MAX_CACHE_BYTES: Long = 10_737_418_240L
 
     /**
      * Phase Q (Owner decision, hosted-course AV): chunk size of the encrypted
@@ -37,6 +42,13 @@ object CachePolicy {
 
     /** In-process cache for the signed entitlement token, renewed 60s before expiry (mirrors student-web). */
     const val ENTITLEMENT_RENEWAL_SKEW_SECONDS: Long = 60
+
+    /**
+     * F5 (recon fix): the download floor for device free storage (64 MiB) — below
+     * it a download refuses to start instead of failing halfway with ENOSPC (the
+     * OS also needs headroom to operate).
+     */
+    const val DISK_FLOOR_BYTES: Long = 64L * 1024 * 1024
 
     /** Bridge inputs are trimmed and rejected above this length (defensive cap). */
     const val MAX_INPUT_LENGTH: Int = 256
@@ -85,7 +97,7 @@ object CacheStatus {
     const val DENIED_ORIGIN = "denied_origin"       // bridge origin guard rejected the caller
     const val INVALID_ARGS = "invalid_args"         // blank / oversized / non-UUID contentId
     const val UNSUPPORTED_TYPE = "unsupported_type" // wire type not in [MediaKind]
-    const val QUOTA = "quota"                       // 5 GiB cap cannot be freed for the new download
+    const val QUOTA = "quota"                       // the shared 10 GiB cap (or device storage) cannot hold the new download
     const val ERROR = "error"
 
     // cacheStatus(contentId) → (plus DOWNLOADING with ":<percent>" suffix)

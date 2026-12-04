@@ -37,6 +37,8 @@ class MediaCacheServiceTest {
     private lateinit var transport: FakeTransport
     private val openedEntries = mutableListOf<MediaCacheEntry>()
 
+    private var availableDiskBytes: Long = Long.MAX_VALUE
+
     private fun newService(quotaBytes: Long = CachePolicy.MAX_CACHE_BYTES): MediaCacheService =
         MediaCacheService(
             index = CacheIndex(InMemoryMediaCachePersistence()),
@@ -50,7 +52,8 @@ class MediaCacheServiceTest {
             clock = { now },
             sessionProvider = { session },
             sessionRefresher = { refreshedSessions.removeFirstOrNull() },
-            onAuthDead = { authDeadCalls.incrementAndGet() }
+            onAuthDead = { authDeadCalls.incrementAndGet() },
+            availableDiskBytes = { availableDiskBytes } // F5 disk-space seam
         )
 
     private val studentId = UUID.randomUUID()
@@ -385,6 +388,34 @@ class MediaCacheServiceTest {
         assertTrue(service.catalogEntries().isEmpty())
         assertFalse(fileStore.exists(contentId))
     }
+
+    // ---- F5 (recon fix): the 10 GiB shared budget + device storage ----
+
+    @Test
+    fun `a nearly full device refuses the download with the honest quota answer`() {
+        availableDiskBytes = CachePolicy.DISK_FLOOR_BYTES - 1 // below the 64 MiB floor
+        val service = newService()
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals("error:quota", service.cacheStatus(contentId))
+        assertTrue("no entry may land when the disk cannot hold it", service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+    }
+
+    @Test
+    fun `a device above the disk floor still downloads`() {
+        availableDiskBytes = CachePolicy.DISK_FLOOR_BYTES // exactly at the floor
+        val service = newService()
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
+    }
+
+    @Test
+    fun `the owner-approved combined cap is exactly 10 GiB in bytes`() {
+        // 10 GiB = 10,737,418,240 bytes (binary), NOT decimal 10 GB (10,000,000,000).
+        assertEquals(10_737_418_240L, CachePolicy.MAX_CACHE_BYTES)
+        assertEquals(10L * 1024 * 1024 * 1024, CachePolicy.MAX_CACHE_BYTES)
+    }
+
 
     // ---- F10 (recon fix): crash-safe replacement — the previous good object survives ----
 

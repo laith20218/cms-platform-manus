@@ -59,7 +59,7 @@ data class CourseEpisodeDownloadOutcome(
 class CourseDownloadException(val statusCode: Int?) :
     RuntimeException("course episode download failed with HTTP ${statusCode ?: "n/a"}")
 
-/** The combined 5 GiB cap cannot hold the fresh episode even after LRU eviction. */
+/** The combined 10 GiB shared cap cannot hold the fresh episode even after LRU eviction. */
 class CourseQuotaExceededException : RuntimeException("course episode quota exceeded")
 
 /** Download bookkeeping for one episodeId (terminal rows stay observable once). */
@@ -96,7 +96,7 @@ internal class EpisodeDownloadState(val episodeId: String) {
  *    is subject-scoped): a request without one answers `error:subject_required`
  *    — an honest terminal row the web maps to the generic error message.
  *
- * Quota (honest, combined 5 GiB cap — Owner lock): after a successful
+ * Quota (honest, combined 10 GiB shared cap — F5 owner decision): after a successful
  * download the service evicts least-recently-used chunked episodes (never the
  * in-flight or fresh id) while `mediaBytesUsed() + totalChunkedBytes()` stays
  * above [CachePolicy.MAX_CACHE_BYTES]; when the fresh episode alone busts the

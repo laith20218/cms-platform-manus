@@ -68,7 +68,9 @@ class MediaCacheService(
     private val clock: () -> Instant,
     private val sessionProvider: () -> OfflineSession?,
     private val sessionRefresher: () -> OfflineSession?,
-    private val onAuthDead: () -> Unit
+    private val onAuthDead: () -> Unit,
+    /** F5 (recon fix): available device storage bytes (StatFs in production); the download refuses to start when the disk is nearly full. */
+    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE }
 ) : CmsNativeCacheApi {
 
     private val states = ConcurrentHashMap<String, DownloadState>()
@@ -207,6 +209,13 @@ class MediaCacheService(
     private fun runDownload(state: DownloadState, contentId: String, kind: MediaKind, hints: Hints) {
         if (state.canceled) {
             abandon(state, contentId, CacheStatus.CANCELED)
+            return
+        }
+        // F5 (recon fix): the device's own storage is part of the budget — a nearly
+        // full disk refuses the download with the honest quota answer instead of
+        // failing halfway with ENOSPC.
+        if (availableDiskBytes() < CachePolicy.DISK_FLOOR_BYTES) {
+            fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
             return
         }
         state.phase = CacheProgressBus.Phase.DOWNLOADING
