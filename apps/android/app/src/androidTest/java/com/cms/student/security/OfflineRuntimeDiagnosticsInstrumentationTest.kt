@@ -145,6 +145,76 @@ class OfflineRuntimeDiagnosticsInstrumentationTest {
         }
     }
 
+    /**
+     * The v2→v3 store-engine regression guard (matrix runs 47442279217 /
+     * 47442333380): the ENGINE's own block round trip with the AndroidKeyStore
+     * AES key — write, re-read through a FRESH read path, tamper rejection,
+     * wrong-AAD rejection, and abort() preserving the previous object. This is
+     * the exact primitive the two always-red store tests failed on; if it breaks
+     * again the failure message carries the engine's captured root cause
+     * (KeystoreSecureFile.lastWriteFailure / lastReadFailure), never a bare
+     * "persistence failed".
+     */
+    @Test
+    fun diagnoseKeystoreSecureFileEngineRoundTrip() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val directory = File(context.filesDir, "diag-keystore-secure-file").apply { mkdirs() }
+        val target = File(directory, "engine-roundtrip.bin")
+        val otherAad = File(directory, "engine-other-aad.bin")
+        try {
+            try {
+                val payload = "engine-payload-${System.nanoTime()}".toByteArray(Charsets.UTF_8)
+                val aad = "diag-engine-aad-v1"
+                assertTrue(
+                    "atomicWrite must publish (write failure: ${KeystoreSecureFile.lastWriteFailure})",
+                    KeystoreSecureFile.atomicWrite(target, aad) { it.write(payload) }
+                )
+                assertTrue("the staged tmp file must be gone after commit", !File(directory, "engine-roundtrip.bin.tmp").exists())
+                val readBack = KeystoreSecureFile.readAll(target, aad)
+                assertTrue(
+                    "readAll must decrypt the committed object (read failure: ${KeystoreSecureFile.lastReadFailure})",
+                    readBack != null
+                )
+                assertTrue("engine round trip must return the same payload", payload.contentEquals(readBack))
+
+                // Two-block payload (crosses the 1 MiB staging boundary): framing must decode in order.
+                val big = ByteArray(KeystoreSecureFile.MAX_BLOCK_PLAINTEXT_FOR_TEST + 7) { (it % 251).toByte() }
+                assertTrue(KeystoreSecureFile.atomicWrite(target, aad) { it.write(big) })
+                val bigBack = KeystoreSecureFile.readAll(target, aad)
+                assertTrue("multi-block round trip must return the same payload", bigBack != null && big.contentEquals(bigBack))
+
+                // Tampered ciphertext must fail CLOSED (null), never wrong plaintext.
+                val disk = target.readBytes()
+                disk[disk.size - 1] = (disk[disk.size - 1].toInt() xor 0x01).toByte()
+                val tampered = File(directory, "engine-tampered.bin")
+                tampered.writeBytes(disk)
+                assertTrue("tampered object must not decrypt", KeystoreSecureFile.readAll(tampered, aad) == null)
+
+                // Wrong AAD (different object identity) must fail CLOSED.
+                assertTrue(KeystoreSecureFile.atomicWrite(otherAad, "diag-engine-aad-OTHER") { it.write(payload) })
+                assertTrue("wrong-AAD read must not decrypt", KeystoreSecureFile.readAll(otherAad, "diag-engine-aad-v1") == null)
+
+                // abort() must leave the PREVIOUS good object untouched.
+                val before = KeystoreSecureFile.readAll(target, aad)
+                val writer = KeystoreSecureFile.openWriter(target, aad)
+                assertTrue("openWriter must open", writer != null)
+                writer!!.stream.write("partial-garbage-that-must-never-land".toByteArray(Charsets.UTF_8))
+                writer.abort()
+                val after = KeystoreSecureFile.readAll(target, aad)
+                assertTrue("abort must preserve the previous object", before != null && after != null && before.contentEquals(after))
+            } catch (error: Throwable) {
+                fail("KeystoreSecureFile engine root cause: ${error.javaClass.name}: ${error.message}\n" +
+                    "lastWriteFailure=${KeystoreSecureFile.lastWriteFailure}\n" +
+                    "lastReadFailure=${KeystoreSecureFile.lastReadFailure}\n${error.stackTraceToString()}")
+            }
+        } finally {
+            target.delete()
+            otherAad.delete()
+            File(directory, "engine-tampered.bin").delete()
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun diagnoseAesGcmWithKeystoreUnwrappedKey() {
         try {

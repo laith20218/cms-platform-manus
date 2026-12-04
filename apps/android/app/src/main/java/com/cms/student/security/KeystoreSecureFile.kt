@@ -8,7 +8,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
 import javax.crypto.SecretKey
@@ -37,6 +36,20 @@ import javax.crypto.SecretKey
  * AndroidKeyStore implementation guarantees. Blocks are ≤ 1 MiB plaintext, so
  * memory stays bounded for any file size.
  *
+ * WHY THE KEYSTORE GENERATES THE IV (third iteration, matrix runs 47442279217 /
+ * 47442333380 on the v2 tree): v2 still passed a CALLER-PROVIDED GCMParameterSpec
+ * IV into Cipher.init(ENCRYPT_MODE, keystoreKey, ...) — but the key is generated
+ * with randomized encryption REQUIRED (the KeyGenParameterSpec default), and
+ * AndroidKeyStore rejects caller-provided IVs in encrypt mode with
+ * InvalidAlgorithmParameterException ("Caller-provided IVs are not permitted").
+ * Every staged write therefore failed before a single byte could be published,
+ * and both store round-trip tests stayed red on both emulators with the real
+ * cause swallowed behind the fail-closed false/throw contract. v3 initializes
+ * encryption WITHOUT parameters: the keystore itself generates a fresh random
+ * 12-byte GCM IV per block (read back via Cipher.getIV()) — no key-spec
+ * relaxation, and the IV source is the keystore's own RNG rather than the
+ * caller's. (Caller IVs in DECRYPT mode remain required and untouched.)
+ *
  * On-disk format (v2):
  * ```
  * "CMSSECF2"                     8-byte magic
@@ -56,6 +69,7 @@ object KeystoreSecureFile {
 
     private const val KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "cms.secure.files.aes256"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x32) // "CMSSECF2"
     private const val IV_BYTES = 12
     private const val LENGTH_BYTES = 4
@@ -63,6 +77,21 @@ object KeystoreSecureFile {
     private const val MAX_BLOCK_PLAINTEXT = 1024 * 1024
 
     @Volatile private var cachedKey: SecretKey? = null
+
+    /**
+     * The most recent WRITE failure cause — DIAGNOSTICS ONLY (class name,
+     * message, stack: never key material). Production contracts stay fail-closed
+     * booleans, but the store-level errors and the connected diagnostics tests
+     * surface this instead of a bare "persistence failed": on the 76053ad
+     * matrix the caller-IV rejection hid behind two swallowed exceptions and
+     * cost two extra CI iterations to find.
+     */
+    @Volatile var lastWriteFailure: Throwable? = null
+        private set
+
+    /** The most recent READ failure cause — diagnostics only, same policy. */
+    @Volatile var lastReadFailure: Throwable? = null
+        private set
 
     /** The Keystore AES-256 key handle — Keystore keys are NOT exportable; the cipher takes the handle. */
     private fun key(): SecretKey = cachedKey ?: synchronized(this) {
@@ -84,19 +113,56 @@ object KeystoreSecureFile {
     }
 
     private fun encryptBlock(plaintext: ByteArray, aad: String): ByteArray {
-        val iv = ByteArray(IV_BYTES).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        // NO caller-provided IV: the keystore key mandates randomized encryption
+        // (KeyGenParameterSpec default) and rejects caller IVs in ENCRYPT mode.
+        // The keystore generates a fresh random GCM IV per block; read it back.
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val iv = cipher.iv ?: error("AndroidKeyStore GCM encryption produced no IV")
+        check(iv.size == IV_BYTES) { "AndroidKeyStore GCM IV length ${iv.size} != $IV_BYTES" }
         cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
         val ciphertext = cipher.doFinal(plaintext) // single-part — keystore-safe
         return iv + intToBigEndianLength(ciphertext.size) + ciphertext
     }
 
     private fun decryptBlock(iv: ByteArray, ciphertext: ByteArray, aad: String): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        // Caller IVs are REQUIRED in decrypt mode — the stored per-block IV.
         cipher.init(Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
         cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
         return cipher.doFinal(ciphertext) // single-part — keystore-safe
+    }
+
+    /** INTERNAL TEST SEAM: the staging-boundary block size (1 MiB plaintext). */
+    internal const val MAX_BLOCK_PLAINTEXT_FOR_TEST = MAX_BLOCK_PLAINTEXT
+
+    /**
+     * INTERNAL TEST SEAM (JVM coverage of the on-disk block format with a
+     * software key; the AndroidKeyStore path itself is device-only). Encodes one
+     * block exactly as [encryptBlock] frames it: IV | big-endian ciphertext
+     * length | ciphertext+tag, with the AAD bound per block.
+     */
+    internal fun encodeBlockForTest(key: javax.crypto.SecretKey, iv: ByteArray, plaintext: ByteArray, aad: String): ByteArray {
+        require(iv.size == IV_BYTES) { "test IV must be $IV_BYTES bytes" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(plaintext)
+        return iv + intToBigEndianLength(ciphertext.size) + ciphertext
+    }
+
+    /** INTERNAL TEST SEAM: decodes one framed block (see [encodeBlockForTest]). */
+    internal fun decodeBlockForTest(key: javax.crypto.SecretKey, framed: ByteArray, aad: String): ByteArray {
+        require(framed.size > IV_BYTES + LENGTH_BYTES + 16) { "block too short" }
+        val iv = framed.copyOfRange(0, IV_BYTES)
+        val length = bigEndianLength(framed.copyOfRange(IV_BYTES, IV_BYTES + LENGTH_BYTES))
+        require(length >= 16) { "ciphertext shorter than a GCM tag" }
+        require(IV_BYTES + LENGTH_BYTES + length == framed.size) { "length prefix must match the block tail" }
+        val ciphertext = framed.copyOfRange(IV_BYTES + LENGTH_BYTES, framed.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        return cipher.doFinal(ciphertext)
     }
 
     /** The staging stream: buffers up to one block, then writes an encrypted block. */
@@ -166,9 +232,10 @@ object KeystoreSecureFile {
             } else {
                 true
             }
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             runCatching { raw.close() }
             runCatching { temporary.delete() }
+            recordWriteFailure(failure)
             false
         }
 
@@ -190,8 +257,9 @@ object KeystoreSecureFile {
         raw.write(MAGIC)
         raw.flush()
         SecureWriter(file, temporary, raw, StagingStream(raw, aad))
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
         runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+        recordWriteFailure(failure)
         null
     }
 
@@ -204,10 +272,21 @@ object KeystoreSecureFile {
         return try {
             writeBody(writer.stream)
             writer.commit()
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             writer.abort()
+            recordWriteFailure(failure)
             false
         }
+    }
+
+    /** Records the write failure cause for diagnostics (never key material). */
+    private fun recordWriteFailure(failure: Throwable) {
+        lastWriteFailure = failure
+    }
+
+    /** Records the read failure cause for diagnostics (never key material). */
+    private fun recordReadFailure(failure: Throwable) {
+        lastReadFailure = failure
     }
 
     /**
@@ -235,7 +314,8 @@ object KeystoreSecureFile {
             }
             raw.close()
             BlockDecryptingInputStream(file, aad)
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            recordReadFailure(failure)
             null
         }
     }
@@ -243,7 +323,8 @@ object KeystoreSecureFile {
     /** Reads the whole decrypted content (small documents: indexes, records, metas). */
     fun readAll(file: File, aad: String): ByteArray? = try {
         openRead(file, aad)?.use { it.readBytes() }
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
+        recordReadFailure(failure)
         null
     }
 
@@ -281,7 +362,8 @@ object KeystoreSecureFile {
             if (readFully(raw, ciphertext) == null) return null
             return try {
                 decryptBlock(iv, ciphertext, aad)
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                recordReadFailure(failure)
                 null
             }
         }

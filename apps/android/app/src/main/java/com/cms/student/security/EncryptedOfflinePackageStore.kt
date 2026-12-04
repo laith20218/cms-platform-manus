@@ -150,7 +150,15 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         val published = KeystoreSecureFile.atomicWrite(file, aad(packageId)) { output ->
             output.write(gson.toJson(record).toByteArray(Charsets.UTF_8))
         }
-        if (!published) throw IllegalStateException("Encrypted offline envelope persistence failed")
+        if (!published) {
+            // Attach the engine's captured root cause (class/message/stack only —
+            // never key material) so the connected diagnostics see WHY, not just
+            // THAT, persistence failed (the 76053ad matrix hid the real cause).
+            throw IllegalStateException(
+                "Encrypted offline envelope persistence failed",
+                KeystoreSecureFile.lastWriteFailure
+            )
+        }
     }
 
     private data class StoredRecord(
