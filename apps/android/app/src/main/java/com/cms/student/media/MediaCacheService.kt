@@ -237,6 +237,8 @@ class MediaCacheService(
         } catch (auth: TransportAuthorizationException) {
             fail(state, contentId, CacheProgressBus.Phase.DENIED_AUTH, CacheStatus.DENIED_AUTH)
         } catch (quota: MediaQuotaExceededException) {
+            // trimToQuota removed the fresh entry; the staged target aborted itself —
+            // a previous good object (when this was a replacement) survives.
             fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
         } catch (canceled: MediaDownloadCanceledException) {
             abandon(state, contentId, CacheStatus.CANCELED)
@@ -292,14 +294,17 @@ class MediaCacheService(
     }
 
     private fun fail(state: DownloadState, contentId: String, phase: CacheProgressBus.Phase, code: String) {
-        fileStore.delete(contentId) // partial writes never become cache entries
+        // F10 (recon fix): the staged download target aborts itself — a FAILED or
+        // canceled transfer never touches the previously stored object. The old
+        // code deleted the store object here, which destroyed the previous GOOD
+        // copy whenever a replacement download failed mid-stream.
         state.phase = phase
         state.errorCode = code
         progressBus.publish(contentId, phase)
     }
 
     private fun abandon(state: DownloadState, contentId: String, code: String) {
-        fileStore.delete(contentId)
+        // F10: the staged target aborted; the previous object (if any) survives.
         states.remove(contentId)
         progressBus.publish(contentId, CacheProgressBus.Phase.CANCELED)
     }

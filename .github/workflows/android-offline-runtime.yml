@@ -116,16 +116,22 @@ jobs:
 
       - name: Collect Android runtime diagnostics
         if: always()
-        # N14: adb against a wedged emulator can block indefinitely (observed:
-        # 35-min hang -> job-level timeout -> cancelled -> all logs lost).
+        # N14 (2026-12-04 second iteration): on the red matrix runs (47442279217 /
+        # 47442333380) adb was wedged AFTER the failing test step, and BOTH matrix
+        # jobs burned the full 5-minute step timeout inside `adb shell getprop`
+        # — a second "Collect Android runtime diagnostics" error annotation on
+        # top of the real one. Every adb invocation is now individually bounded
+        # with `timeout 60` (GNU timeout): a wedged emulator costs at most
+        # 3 minutes across all probes, the step ALWAYS completes, and the only
+        # error annotations left are the real failures.
         timeout-minutes: 5
         working-directory: apps/android
         run: |
           set -uo pipefail
           mkdir -p build/reports/phase45-runtime
-          adb devices -l > build/reports/phase45-runtime/adb-devices.txt 2>&1 || true
-          adb shell getprop > build/reports/phase45-runtime/device-properties.txt 2>&1 || true
-          adb logcat -d -v threadtime > build/reports/phase45-runtime/logcat.txt 2>&1 || true
+          timeout 60 adb devices -l > build/reports/phase45-runtime/adb-devices.txt 2>&1 || echo "adb devices timed out/failed" >> build/reports/phase45-runtime/adb-devices.txt
+          timeout 60 adb shell getprop > build/reports/phase45-runtime/device-properties.txt 2>&1 || echo "getprop timed out/failed" >> build/reports/phase45-runtime/device-properties.txt
+          timeout 90 adb logcat -d -v threadtime > build/reports/phase45-runtime/logcat.txt 2>&1 || echo "logcat timed out/failed" >> build/reports/phase45-runtime/logcat.txt
           find app/build/outputs -type f -name '*.apk' -print0 | xargs -0 -r sha256sum > build/reports/phase45-runtime/apk-sha256.txt
           printf 'commit=%s\nrun_id=%s\napi=%s\ntarget=%s\narch=x86_64\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${{ matrix.api-level }}" "${{ matrix.target }}" > build/reports/phase45-runtime/runtime-identity.txt
 
