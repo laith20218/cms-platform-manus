@@ -23,6 +23,10 @@
     <string name="logout">Sign out</string>
     <string name="logged_out">Signed out.</string>
     <string name="offline_disabled">Trusted Offline is disabled in this build; content stays unavailable offline.</string>
+    <!-- 2026-12 recon fix: this row was missing from the English locale — the single
+         MissingTranslation error that kept :app:lintDebug red (historical verification
+         log). Both locales now carry the full string set. -->
+    <string name="offline_ready">Trusted Offline is enabled in this build; enter a subject id to download an encrypted, device- and account-bound package, openable offline until its server-issued expiry.</string>
     <string name="offline_subject_hint">Subject UUID</string>
     <string name="offline_exam_hint">Exam UUID (optional)</string>
     <string name="offline_download">Download the encrypted exam package</string>

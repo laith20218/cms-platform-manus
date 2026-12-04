@@ -1,12 +1,22 @@
 name: Android Offline Runtime
 
+# ============================================================
+# Connected instrumentation on the owner-mandated device matrix:
+# Android 10 / API 29 (the acceptance floor) AND a newer API (35).
+# Recon fix (2026-12): API 29 was never covered in CI — compatibility was
+# being inferred from minSdk/compileSdk only. Triggers extended to task
+# branches (fix/android-**, chore/android-**, wip/**) so every pushed task
+# branch records a connected-test result on its exact tree.
+# Actions are SHA-pinned (scripts/ci/verify-security-artifact.sh policy).
+# ============================================================
+
 on:
   pull_request:
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'fix/android-**', 'chore/android-**', 'wip/**']
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'
@@ -16,14 +26,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}
+  group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}-${{ matrix.api-level }}
   cancel-in-progress: false
 
 jobs:
   connected-instrumentation:
-    name: API 35 connected instrumentation
+    name: API ${{ matrix.api-level }} connected instrumentation
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # Owner decision: acceptance target is Android 10 (API 29)+ and one
+        # newer API. API 29 has no aosp_atd image — the AOSP `default`
+        # x86_64 image is used there; API 35 keeps the existing ATD image.
+        include:
+          - api-level: 29
+            target: default
+            profile: pixel_2
+          - api-level: 35
+            target: aosp_atd
+            profile: pixel_2
     steps:
       - name: Checkout
         # actions/checkout v4.2.2
@@ -31,7 +54,7 @@ jobs:
 
       - name: Set up JDK 21
         # actions/setup-java v4.7.1
-        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        uses: actions/setup-java@c5195efecf7bdfc98ee8bae7a71cb8b11521c00
         with:
           distribution: temurin
           java-version: '21'
@@ -51,17 +74,17 @@ jobs:
           set -euo pipefail
           ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
-      - name: Run Android 35 connected instrumentation
+      - name: Run Android ${{ matrix.api-level }} connected instrumentation
         # ReactiveCircus/android-emulator-runner v2 (peeled commit SHA)
         # N14: bound the whole step — emulator-boot-timeout (600s) covers boot
         # only; the outer step can hang beyond it on a wedged emulator.
         timeout-minutes: 15
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
-          target: aosp_atd
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
           arch: x86_64
-          profile: pixel_2
+          profile: ${{ matrix.profile }}
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
@@ -81,7 +104,7 @@ jobs:
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-offline-pre-diag-${{ github.run_id }}
+          name: android-offline-pre-diag-${{ matrix.api-level }}-${{ github.run_id }}
           retention-days: 7
           if-no-files-found: warn
           path: |
@@ -102,14 +125,14 @@ jobs:
           adb shell getprop > build/reports/phase45-runtime/device-properties.txt 2>&1 || true
           adb logcat -d -v threadtime > build/reports/phase45-runtime/logcat.txt 2>&1 || true
           find app/build/outputs -type f -name '*.apk' -print0 | xargs -0 -r sha256sum > build/reports/phase45-runtime/apk-sha256.txt
-          printf 'commit=%s\nrun_id=%s\napi=35\ntarget=aosp_atd\narch=x86_64\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" > build/reports/phase45-runtime/runtime-identity.txt
+          printf 'commit=%s\nrun_id=%s\napi=%s\ntarget=%s\narch=x86_64\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${{ matrix.api-level }}" "${{ matrix.target }}" > build/reports/phase45-runtime/runtime-identity.txt
 
       - name: Upload Android runtime evidence
         if: always()
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-offline-runtime-${{ github.run_id }}
+          name: android-offline-runtime-${{ matrix.api-level }}-${{ github.run_id }}
           if-no-files-found: warn
           path: |
             apps/android/app/build/reports/androidTests/
