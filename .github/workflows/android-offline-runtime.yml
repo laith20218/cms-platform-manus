@@ -25,15 +25,17 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}-${{ matrix.api-level }}
-  cancel-in-progress: false
-
 jobs:
   connected-instrumentation:
     name: API ${{ matrix.api-level }} connected instrumentation
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Job-level concurrency: the matrix context is only valid inside a job, never
+    # at workflow scope (a workflow-level matrix reference is a startup error
+    # that fails the run with zero jobs — observed on run 47426015653).
+    concurrency:
+      group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}-${{ matrix.api-level }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
