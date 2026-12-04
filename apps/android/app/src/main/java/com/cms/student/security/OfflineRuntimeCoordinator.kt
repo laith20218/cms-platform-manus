@@ -25,6 +25,10 @@ class OfflineRuntimeCoordinator(
     /**
      * Authenticated online download. A server-confirmed active status is required before the
      * package can be opened. Envelope persistence is encrypted and initially UNKNOWN.
+     *
+     * F2 (recon fix): a refresh that could not obtain a server verdict during the
+     * download flow rethrows the transport failure (instead of a silent null) so the
+     * caller can surface the honest network/auth code.
      */
     fun download(session: OfflineSession, subjectId: UUID, examId: UUID? = null): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
@@ -33,7 +37,18 @@ class OfflineRuntimeCoordinator(
         val envelope = packageClient.download(session, entitlement, request, publicKeyProvider())
         if (!manifestMatches(envelope.manifest, session, subjectId)) return null
         packageStore.saveEnvelope(envelope, session.studentId, session.installationId)
-        if (!refreshStatus(session, envelope.manifest.packageId)) return null
+        when (val refresh = refreshStatusInternal(session, envelope.manifest.packageId)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+            is OfflineRevocationRefresher.Outcome.Unreachable -> {
+                // No server verdict — the download cannot complete, but the failure
+                // must surface honestly (network/auth), never as a silent rejection.
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                throw OfflineTransportException(refresh.statusCode, message = "Offline package status could not be confirmed")
+            }
+        }
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
         if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, Instant.now()) == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
@@ -98,9 +113,29 @@ class OfflineRuntimeCoordinator(
     fun pendingAnswers(session: OfflineSession, packageId: UUID): List<OfflineAnswer> =
         packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
 
-    /** Refreshes revocation before any online sync and uses a stable per-batch idempotency key. */
+    /**
+     * Refreshes revocation before any online sync and uses a stable per-batch idempotency key.
+     *
+     * F2 (recon fix): the sync disposition is HONEST about WHY it could not run —
+     *  - server-confirmed revocation/expiry  -> FORBIDDEN (+ local invalidation);
+     *  - server-confirmed package denial(403) -> FORBIDDEN;
+     *  - rejected session (401)               -> AUTH_REJECTED;
+     *  - no server verdict (transport)        -> NETWORK_FAILURE.
+     * Every non-SYNCED path PRESERVES the encrypted pending answers — a failed
+     * sync attempt never destroys or marks them.
+     */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
-        if (!refreshStatus(session, packageId)) return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+        when (val refresh = refreshStatusInternal(session, packageId)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
+                return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+            }
+            is OfflineRevocationRefresher.Outcome.Unreachable -> when (refresh.statusCode) {
+                401 -> return OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
+                403 -> return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+                null -> return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
+                else -> return OfflineSyncOutcome(OfflineSyncDisposition.RETRYABLE_FAILURE)
+            }
+        }
         val answers = packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
         if (answers.isEmpty()) return OfflineSyncOutcome(OfflineSyncDisposition.NO_PENDING_ANSWERS)
         val idempotencyKey = stableSyncIdempotencyKey(packageId, answers)
@@ -113,13 +148,35 @@ class OfflineRuntimeCoordinator(
         }
     }
 
-    /** Returns false and invalidates local envelope on revoke, expiry, mismatch, or transport error. */
+    /**
+     * Returns false and invalidates local envelope on a server-confirmed revocation.
+     *
+     * F2 (recon fix): the persisted revocation state is only overwritten by SERVER-CONFIRMED
+     * verdicts. An unreachable refresh no longer trashes a previously-confirmed ACTIVE package
+     * (the pre-fix code wrote UNKNOWN on every transport failure, which made airplane mode
+     * destroy valid offline continuation). Invalidation still happens for server-confirmed
+     * revocations.
+     */
     fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant = Instant.now()): Boolean {
-        val active = revocationRefresher.refresh(packageId, session.installationId, now)
-        val state = revocationCache.status(packageId)
-        packageStore.updateConfirmedStatus(packageId, state, if (active) now else null, session.studentId, session.installationId)
-        if (!active && state == RevocationStatus.REVOKED) packageStore.invalidate(packageId, session.studentId, session.installationId)
-        return active
+        val outcome = refreshStatusInternal(session, packageId, now)
+        return outcome is OfflineRevocationRefresher.Outcome.Confirmed && outcome.active
+    }
+
+    /** The typed refresh engine shared by download/open/sync — see [refreshStatus]. */
+    private fun refreshStatusInternal(session: OfflineSession, packageId: UUID, now: Instant = Instant.now()): OfflineRevocationRefresher.Outcome {
+        val outcome = revocationRefresher.refresh(packageId, session.installationId, now)
+        when (outcome) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> {
+                val state = if (outcome.active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED
+                packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
+                if (!outcome.active) packageStore.invalidate(packageId, session.studentId, session.installationId)
+            }
+            is OfflineRevocationRefresher.Outcome.Unreachable -> {
+                // No server verdict: keep the persisted confirmation untouched — a transport
+                // failure must never look like (or cause) a revocation.
+            }
+        }
+        return outcome
     }
 
     private fun decryptAndParse(session: OfflineSession, packageId: UUID, subjectId: UUID): List<OfflineQuestion>? {
