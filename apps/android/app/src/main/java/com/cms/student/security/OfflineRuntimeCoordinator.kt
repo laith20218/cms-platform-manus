@@ -25,8 +25,13 @@ class OfflineRuntimeCoordinator(
     /**
      * Authenticated online download. A server-confirmed active status is required before the
      * package can be opened. Envelope persistence is encrypted and initially UNKNOWN.
+     *
+     * F8 (recon fix): [subjectId] is nullable for EXAM-ONLY requests — the server
+     * derives the subject from the (published) exam and validates it; the manifest
+     * must then still carry a non-empty subject scope (fail-closed), while the
+     * per-subject membership check only applies when the caller KNEW a subject.
      */
-    fun download(session: OfflineSession, subjectId: UUID, examId: UUID? = null): UUID? {
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val entitlement = packageClient.issueEntitlement(session)
         val request = OfflinePackageRequest(subjectId, examId, UUID.randomUUID().toString())
@@ -35,7 +40,7 @@ class OfflineRuntimeCoordinator(
         packageStore.saveEnvelope(envelope, session.studentId, session.installationId)
         if (!refreshStatus(session, envelope.manifest.packageId)) return null
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, Instant.now()) == null) {
+        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), Instant.now()) == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
         }
@@ -144,11 +149,14 @@ class OfflineRuntimeCoordinator(
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =
         if (trustConfiguration.offlineEnabled) verifier else null
 
-    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID): Boolean =
+    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID?): Boolean =
         manifest.userId == session.studentId &&
             manifest.installationId == session.installationId &&
             manifest.contentVersion >= 1 &&
-            subjectId in manifest.allowedSubjects &&
+            // F8: an exam-only request (caller-known subject == null) still requires a
+            // server-derived, non-empty subject scope on the manifest; the strict
+            // membership check stays for every caller that knew a subject.
+            (if (subjectId == null) manifest.allowedSubjects.isNotEmpty() else subjectId in manifest.allowedSubjects) &&
             manifest.expiresAt.isAfter(Instant.now())
 
     private fun validQuestions(questions: List<OfflineQuestion>): Boolean =

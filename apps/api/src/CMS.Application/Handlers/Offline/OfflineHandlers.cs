@@ -84,14 +84,19 @@ public class OfflineHandlers :
         string? examTitle = null;
         if (req.ExamId.HasValue)
         {
-            var exam = await _db.Exams.AsNoTracking().FirstOrDefaultAsync(e => e.Id == req.ExamId, ct);
-            if (exam != null)
-            {
-                // W14.2 A.3 (R75 P1): legacy Question.ExamId read retired — exam membership
-                // is resolved through the authoritative ExamQuestion composition join (D6).
-                query = query.Where(q => _db.ExamQuestions.Any(eq => eq.ExamId == req.ExamId && eq.QuestionId == q.Id));
-                examTitle = exam.TitleAr;
-            }
+            // F8 (recon fix, 2026-12): exam references are validated strictly — an
+            // unknown, unpublished/deleted, or subject-mismatched exam is REJECTED.
+            // The previous code silently skipped the exam filter when the exam row
+            // was missing, quietly widening the download to the WHOLE subject.
+            var exam = await _db.Exams.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.Id == req.ExamId && e.Status == ContentStatus.Published && e.DeletedAt == null, ct)
+                ?? throw new NotFoundException("Exam", req.ExamId.Value);
+            if (exam.SubjectId != req.SubjectId)
+                throw new DomainException("الاختبار المحدد لا ينتمي إلى هذه المادة", "EXAM_SUBJECT_MISMATCH");
+            // W14.2 A.3 (R75 P1): legacy Question.ExamId read retired — exam membership
+            // is resolved through the authoritative ExamQuestion composition join (D6).
+            query = query.Where(q => _db.ExamQuestions.Any(eq => eq.ExamId == req.ExamId && eq.QuestionId == q.Id));
+            examTitle = exam.TitleAr;
         }
 
         var questions = await query.OrderBy(q => q.CreatedAt).ToListAsync(ct);

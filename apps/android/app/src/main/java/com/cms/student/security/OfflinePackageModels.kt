@@ -156,7 +156,8 @@ interface IOfflinePackageStore {
     fun wipeAll()
 }
 
-data class OfflinePackageRequest(val subjectId: UUID, val examId: UUID? = null, val idempotencyKey: String)
+/** F8 (recon fix): [subjectId] is nullable for exam-only requests — the server derives the subject from the exam. */
+data class OfflinePackageRequest(val subjectId: UUID?, val examId: UUID? = null, val idempotencyKey: String)
 data class OfflineSyncRequest(val packageId: UUID, val examSessionId: UUID?, val idempotencyKey: String, val answers: List<OfflineAnswer>)
 
 data class OfflineSyncResult(val totalSynced: Int, val successCount: Int, val failedCount: Int, val errors: List<String>)

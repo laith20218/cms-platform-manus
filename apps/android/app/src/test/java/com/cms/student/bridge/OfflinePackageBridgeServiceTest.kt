@@ -28,6 +28,7 @@ class OfflinePackageBridgeServiceTest {
     private val subjectId = UUID.fromString("22222222-2222-2222-2222-222222222222")
     private val otherSubjectId = UUID.fromString("33333333-3333-3333-3333-333333333333")
     private val packageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
+    private val examId = UUID.fromString("66666666-6666-6666-6666-666666666666")
     private val installation = "installation-a"
     private val now = Instant.parse("2026-12-01T12:00:00Z")
 
@@ -89,13 +90,13 @@ class OfflinePackageBridgeServiceTest {
 
     /** Facade that records every call; the outcome lambda fakes the coordinator result. */
     private class RecordingFacade(
-        private val outcome: (OfflineSession, UUID, UUID?) -> UUID?
+        private val outcome: (OfflineSession, UUID?, UUID?) -> UUID?
     ) : AuthenticatedOfflineRuntimeFacade {
         val sessions = mutableListOf<OfflineSession>()
-        val subjects = mutableListOf<UUID>()
+        val subjects = mutableListOf<UUID?>()
         val exams = mutableListOf<UUID?>()
 
-        override fun download(session: OfflineSession, subjectId: UUID, examId: UUID?): UUID? {
+        override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
             sessions += session
             subjects += subjectId
             exams += examId
@@ -174,6 +175,13 @@ class OfflinePackageBridgeServiceTest {
         return "{${fields.joinToString(",")}}"
     }
 
+    /** The exam-only request shape the exam-page CTA sends (F8): examId, no subjectId. */
+    private fun examOnlyRequestJson(examId: UUID, accessToken: String? = null): String {
+        val fields = mutableListOf("\"examId\":\"$examId\"")
+        accessToken?.let { fields += "\"accessToken\":\"$it\"" }
+        return "{${fields.joinToString(",")}}"
+    }
+
     // ------------------------------------------------------------------
     // Fail-closed gates
     // ------------------------------------------------------------------
@@ -209,7 +217,8 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage(null))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("   "))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("{not-json"))
-        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"examId":"${UUID.randomUUID()}"}"""))
+        // F8: an exam-only request is VALID now (the server derives the subject) —
+        // the exam-only shape is covered by its own tests below.
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"subjectId":"not-a-uuid"}"""))
         assertEquals(
             OfflinePackageBridgeService.INVALID_ARGS,
@@ -219,6 +228,55 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.offlinePackageStatus("../../etc/passwd"))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.removeOfflinePackage(""))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.openOfflineExam(" "))
+    }
+
+    // ------------------------------------------------------------------
+    // F8 (recon fix) — exam-scoped downloads
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `an exam-only request is accepted and reaches the facade with a null subject and the exam id`() {
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(runtime = { facade }, nativeSession = OfflineSession(userId, "token", installation))
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+        // The facade saw subjectId == null (the server derives the subject) + the exam id.
+        assertEquals(null, facade.subjects.single())
+        assertEquals(examId, facade.exams.single())
+    }
+
+    @Test
+    fun `an exam-only request never matches a stored subject package fast path`() {
+        // The exam CTA cannot prove a stored SUBJECT package covers the exam — the
+        // exam-only request must always ask the server instead of answering ready
+        // from a subject-scoped store hit.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(
+            runtime = { facade },
+            store = FakeStore(listOf(storedPackage())),
+            nativeSession = OfflineSession(userId, "token", installation)
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+    }
+
+    @Test
+    fun `an exam-only request answers ready from its own completed in-memory download`() {
+        // After one exam-scoped download completes, the in-memory READY state answers
+        // ready without a second download (duplicate-download avoidance).
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(runtime = { facade }, nativeSession = OfflineSession(userId, "token", installation))
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(OfflinePackageBridgeService.READY, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+    }
+
+    @Test
+    fun `a request with neither scope id answers invalid_args`() {
+        val service = service()
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("{}"))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"accessToken":"x"}"""))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"examId":"not-a-uuid"}"""))
     }
 
     // ------------------------------------------------------------------
