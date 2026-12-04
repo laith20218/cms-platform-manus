@@ -128,31 +128,96 @@ class KeystoreSecureFileBlockCodecTest {
     fun `multi-block streams decode in order with the walking reader contract`() {
         // Simulates the BlockDecryptingInputStream walk over concatenated framed
         // blocks (the production reader parses IV + BE length + ciphertext per
-        // block, in order). Blocks deliberately have different sizes.
-        val aad = "cms-media-object-v1:opaque-id"
+        // block, in order, each with its INDEX-composed AAD). Blocks deliberately
+        // have different sizes.
+        val objectAad = "cms-media-object-v1:opaque-id"
         val blocks = listOf(
             ByteArray(1) { 0x01 },
             ByteArray(64) { (it % 7).toByte() },
             ByteArray(KeystoreSecureFile.MAX_BLOCK_PLAINTEXT_FOR_TEST - 1) { (it % 11).toByte() },
             ByteArray(1) { 0x7F }
         )
-        var stream = ByteArray(0)
-        blocks.forEach { block -> stream += KeystoreSecureFile.encodeBlockForTest(key, iv(), block, aad) }
+        var stream = ByteArray(8) // the on-disk magic prefix; the walk starts after it
+        var totalPlaintext = 0L
+        blocks.forEachIndexed { index, block ->
+            stream += KeystoreSecureFile.encodeBlockForTest(key, iv(), block, KeystoreSecureFile.blockAad(objectAad, index))
+            totalPlaintext += block.size
+        }
+        stream += KeystoreSecureFile.encodeTrailerForTest(key, iv(), totalPlaintext, objectAad)
+
+        // The reader contract: read the trailer first (it binds the total
+        // plaintext length), then walk block records until the trailer position.
+        assertEquals(totalPlaintext, KeystoreSecureFile.decodeTrailerForTest(key, stream.copyOfRange(stream.size - KeystoreSecureFile.TRAILER_BYTES, stream.size), objectAad))
 
         val decoded = mutableListOf<ByteArray>()
-        var offset = 0
-        while (offset < stream.size) {
+        var offset = 8
+        val blockRegionEnd = stream.size - KeystoreSecureFile.TRAILER_BYTES
+        while (offset < blockRegionEnd) {
             val length = ((stream[offset + 12].toInt() and 0xFF) shl 24) or
                 ((stream[offset + 13].toInt() and 0xFF) shl 16) or
                 ((stream[offset + 14].toInt() and 0xFF) shl 8) or
                 (stream[offset + 15].toInt() and 0xFF)
             val end = offset + 12 + 4 + length
-            assertTrue("block must end within the stream", end <= stream.size)
+            assertTrue("block must end within the stream", end <= blockRegionEnd)
             val framed = stream.copyOfRange(offset, end)
-            decoded += KeystoreSecureFile.decodeBlockForTest(key, framed, aad)
+            decoded += KeystoreSecureFile.decodeBlockForTest(key, framed, KeystoreSecureFile.blockAad(objectAad, decoded.size))
             offset = end
         }
+        assertEquals("the walk must land exactly on the trailer", blockRegionEnd, offset)
         assertEquals(blocks.size, decoded.size)
         blocks.forEachIndexed { index, expected -> assertArrayEquals(expected, decoded[index]) }
+    }
+
+    @Test
+    fun `blocks refuse to decrypt under another index`() {
+        val framed = KeystoreSecureFile.encodeBlockForTest(
+            key, iv(), "index-bound payload".toByteArray(), KeystoreSecureFile.blockAad("cms-chunk-v1:episode-1", 3)
+        )
+        assertThrows(AEADBadTagException::class.java) {
+            KeystoreSecureFile.decodeBlockForTest(key, framed, KeystoreSecureFile.blockAad("cms-chunk-v1:episode-1", 4))
+        }
+    }
+
+    @Test
+    fun `trailer round trips and authenticates the total length`() {
+        val objectAad = "cms-offline-envelope-v1:22222222-2222-2222-2222-222222222222"
+        val trailer = KeystoreSecureFile.encodeTrailerForTest(key, iv(), 1234567L, objectAad)
+        assertEquals(KeystoreSecureFile.TRAILER_BYTES, trailer.size)
+        assertEquals(1234567L, KeystoreSecureFile.decodeTrailerForTest(key, trailer, objectAad))
+    }
+
+    @Test
+    fun `tampered trailer fails closed`() {
+        val objectAad = "cms-offline-envelope-v1:33333333-3333-3333-3333-333333333333"
+        val trailer = KeystoreSecureFile.encodeTrailerForTest(key, iv(), 987654321L, objectAad)
+        for (index in intArrayOf(0, 12, trailer.size - 1)) {
+            val tampered = trailer.copyOf().also { it[index] = (it[index].toInt() xor 0x01).toByte() }
+            assertTrue(
+                "tampering trailer byte $index must fail closed",
+                KeystoreSecureFile.decodeTrailerForTest(key, tampered, objectAad) == null
+            )
+        }
+    }
+
+    @Test
+    fun `trailer refuses to decrypt under another object or marker`() {
+        val objectAad = "cms-offline-envelope-v1:44444444-4444-4444-4444-444444444444"
+        val trailer = KeystoreSecureFile.encodeTrailerForTest(key, iv(), 42L, objectAad)
+        // Wrong object AAD:
+        assertTrue(KeystoreSecureFile.decodeTrailerForTest(key, trailer, "cms-offline-envelope-v1:OTHER") == null)
+        // The trailer must NOT decode as a BLOCK — whether rejected by the block
+        // framing guard (IllegalArgumentException) or by AEAD authentication
+        // (AEADBadTagException), it must never yield plaintext.
+        try {
+            KeystoreSecureFile.decodeBlockForTest(key, trailer, KeystoreSecureFile.blockAad(objectAad, 0))
+            throw AssertionError("the trailer must not decode as a block")
+        } catch (_: Exception) {
+            // framing or AEAD rejection — both are fail-closed
+        }
+        // A block must NOT decrypt with the TRAILER AAD:
+        val block = KeystoreSecureFile.encodeBlockForTest(key, iv(), "block bytes".toByteArray(), KeystoreSecureFile.blockAad(objectAad, 0))
+        assertThrows(AEADBadTagException::class.java) {
+            KeystoreSecureFile.decodeBlockForTest(key, block, KeystoreSecureFile.trailerAad(objectAad))
+        }
     }
 }

@@ -190,9 +190,42 @@ class OfflineRuntimeDiagnosticsInstrumentationTest {
                 tampered.writeBytes(disk)
                 assertTrue("tampered object must not decrypt", KeystoreSecureFile.readAll(tampered, aad) == null)
 
+                // TRUNCATION (the v2 silent-truncation bug the 7e89c8d matrix exposed):
+                // dropping the last block while keeping the trailer must read as NULL,
+                // never a silently-short prefix. Cut the whole trailer first…
+                val noTrailer = File(directory, "engine-trunc-1.bin")
+                noTrailer.writeBytes(disk.copyOfRange(0, disk.size - KeystoreSecureFile.TRAILER_BYTES))
+                assertTrue("trailer-less truncation must not decrypt", KeystoreSecureFile.readAll(noTrailer, aad) == null)
+                // …then cut 32 bytes out of the end of the block region (mid-record).
+                val cutAt = disk.size - KeystoreSecureFile.TRAILER_BYTES - 32
+                val truncatedBlock = File(directory, "engine-trunc-2.bin")
+                truncatedBlock.writeBytes(disk.copyOfRange(0, cutAt) + disk.copyOfRange(disk.size - KeystoreSecureFile.TRAILER_BYTES, disk.size))
+                assertTrue("mid-block-region truncation must not decrypt", KeystoreSecureFile.readAll(truncatedBlock, aad) == null)
+
+                // TAIL EXTENSION: appended garbage after the trailer must not decrypt.
+                val extended = File(directory, "engine-extended.bin")
+                extended.writeBytes(disk + byteArrayOf(0x00, 0x01, 0x02, 0x03))
+                assertTrue("tail-extended object must not decrypt", KeystoreSecureFile.readAll(extended, aad) == null)
+
                 // Wrong AAD (different object identity) must fail CLOSED.
                 assertTrue(KeystoreSecureFile.atomicWrite(otherAad, "diag-engine-aad-OTHER") { it.write(payload) })
                 assertTrue("wrong-AAD read must not decrypt", KeystoreSecureFile.readAll(otherAad, "diag-engine-aad-v1") == null)
+
+                // REORDERING: swapping the two block records must fail CLOSED (index AAD).
+                // Record 0 spans [magic+12+4+ct0Len); record 1 follows with the same layout.
+                fun be32(bytes: ByteArray, offset: Int): Int =
+                    ((bytes[offset].toInt() and 0xFF) shl 24) or
+                        ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+                        ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+                        (bytes[offset + 3].toInt() and 0xFF)
+                val record0End = 8 + 12 + 4 + be32(disk, 8 + 12)
+                val record0 = disk.copyOfRange(8, record0End)
+                val record1End = record0End + 12 + 4 + be32(disk, record0End + 12)
+                val record1 = disk.copyOfRange(record0End, record1End)
+                val rest = disk.copyOfRange(record1End, disk.size)
+                val reordered = File(directory, "engine-reordered.bin")
+                reordered.writeBytes(disk.copyOfRange(0, 8) + record1 + record0 + rest)
+                assertTrue("reordered blocks must not decrypt", KeystoreSecureFile.readAll(reordered, aad) == null)
 
                 // abort() must leave the PREVIOUS good object untouched.
                 val before = KeystoreSecureFile.readAll(target, aad)
