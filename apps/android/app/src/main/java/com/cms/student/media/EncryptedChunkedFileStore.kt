@@ -1,11 +1,9 @@
 package com.cms.student.media
 
 import android.content.Context
-import androidx.security.crypto.EncryptedFile
-import androidx.security.crypto.MasterKey
+import com.cms.student.security.KeystoreSecureFile
 import com.google.gson.Gson
 import java.io.File
-import java.io.OutputStream
 import java.time.Instant
 
 /**
@@ -14,16 +12,30 @@ import java.time.Instant
  *
  * ```
  * media-chunks/
- *   {episodeId}/chunk-000000.bin   <- each an independent AndroidX EncryptedFile
- *   {episodeId}/chunk-000001.bin      (MasterKey + AES256_GCM_HKDF_4KB — the SAME
- *   {episodeId}/episode.json          stack as [EncryptedMediaFileStore])
+ *   {episodeId}/chunk-000000.bin   <- each an independent Keystore AES-256-GCM object
+ *   {episodeId}/chunk-000001.bin      (IV per object, AAD binds episode+chunk index)
+ *   {episodeId}/episode.json          <- the encrypted meta document
  *   .tmp-{episodeId}/...           <- staging area of an in-flight download
  * ```
  *
- * Phase Q decision: heavy AV is stored ONLY as ≤4 MiB independently encrypted
+ * Phase Q decision: heavy AV is stored ONLY as <=4 MiB independently encrypted
  * chunks — no complete clear media file ever exists on disk, so casual
  * file-manager discovery of a playable episode stays hard (the chunk files are
  * anonymous ciphertext blobs; only the encrypted meta names the episode).
+ *
+ * F10 (recon fix, 2026-12) — two durability fixes:
+ *  1. Encryption moved from androidx security-crypto's `EncryptedFile` to
+ *     [KeystoreSecureFile]: EncryptedFile binds the ABSOLUTE PATH into the AEAD
+ *     associated data, which made the store's whole layout unreadable (chunks
+ *     were written in the staging directory and read from the published one —
+ *     the AAD never matched, so NO episode could ever be played back; the
+ *     connected matrix had been red since the store was introduced). The AAD is
+ *     now path-independent ("cms-chunk-v1:<episodeId>:<index>"), so the
+ *     staging-directory publish stays valid.
+ *  2. The directory publish is ASIDE-then-RENAME with the old episode preserved
+ *     until the rename lands: the previous code deleted the old directory
+ *     BEFORE renaming the staging directory — a crash or failed rename in that
+ *     window destroyed the previous good episode.
  *
  * Discipline (mirroring the existing stores): writes are atomic (staging
  * directory + rename of the WHOLE episode directory on [ChunkWriter.finish]),
@@ -38,11 +50,6 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
     private val appContext = context.applicationContext
     private val root = File(appContext.filesDir, ROOT_DIR).apply { mkdirs() }
     private val gson = Gson()
-    private val masterKey: MasterKey by lazy {
-        MasterKey.Builder(appContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-    }
 
     private fun finalDir(id: String): File = File(root, id)
 
@@ -52,12 +59,7 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
 
     private fun metaFile(directory: File): File = File(directory, META_FILE)
 
-    private fun encrypted(file: File): EncryptedFile = EncryptedFile.Builder(
-        appContext,
-        file,
-        masterKey,
-        EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-    ).build()
+    private fun chunkAad(id: String, index: Int): String = "cms-chunk-v1:$id:$index"
 
     override fun openChunkSequence(id: String): ChunkWriter? = runCatching {
         val staging = stagingDir(id)
@@ -66,12 +68,14 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
         ChunkedEpisodeWriter(id, staging)
     }.getOrNull()
 
-    override fun readChunk(id: String, index: Int): ByteArray? = runCatching {
+    override fun readChunk(id: String, index: Int): ByteArray? {
         if (index < 0) return null
-        val file = chunkFile(finalDir(id), index)
-        if (!file.exists()) return null
-        encrypted(file).openFileInput().use { input -> input.readBytes() }
-    }.getOrNull()
+        return runCatching {
+            val file = chunkFile(finalDir(id), index)
+            if (!file.exists()) return null
+            KeystoreSecureFile.readAll(file, chunkAad(id, index))
+        }.getOrNull()
+    }
 
     override fun chunkCount(id: String): Int = runCatching {
         countChunkFiles(finalDir(id))
@@ -84,6 +88,7 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
         runCatching {
             recursiveDelete(finalDir(id))
             recursiveDelete(stagingDir(id))
+            recursiveDelete(File(root, "$ASIDE_PREFIX$id"))
         }
     }
 
@@ -95,7 +100,7 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
 
     override fun listIds(): List<String> = runCatching {
         root.listFiles()
-            ?.filter { it.isDirectory && !it.name.startsWith(TMP_PREFIX) }
+            ?.filter { it.isDirectory && !it.name.startsWith(TMP_PREFIX) && !it.name.startsWith(ASIDE_PREFIX) }
             ?.map { it.name }
             ?: emptyList()
     }.getOrDefault(emptyList())
@@ -103,19 +108,15 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
     override fun readMeta(id: String): ChunkedEpisodeMeta? = runCatching {
         val file = metaFile(finalDir(id))
         if (!file.exists()) return null
-        val json = encrypted(file).openFileInput().bufferedReader(Charsets.UTF_8).use { it.readText() }
-        gson.fromJson(json, ChunkedEpisodeMeta::class.java)?.takeIf { it.episodeId == id }
+        KeystoreSecureFile.readAll(file, metaAad(id))?.toString(Charsets.UTF_8)?.let { json ->
+            gson.fromJson(json, ChunkedEpisodeMeta::class.java)?.takeIf { it.episodeId == id }
+        }
     }.getOrNull()
 
     override fun writeMeta(id: String, meta: ChunkedEpisodeMeta): Boolean = runCatching {
-        val directory = finalDir(id).apply { mkdirs() }
-        val temporary = File(directory, "$META_FILE.tmp")
-        temporary.delete()
-        encrypted(temporary).openFileOutput().bufferedWriter(Charsets.UTF_8).use { it.write(gson.toJson(meta)) }
-        val target = metaFile(directory)
-        if (target.exists() && !target.delete()) error("Unable to replace chunked episode meta")
-        if (!temporary.renameTo(target)) error("Unable to publish chunked episode meta")
-        true
+        KeystoreSecureFile.atomicWrite(metaFile(finalDir(id)), metaAad(id)) { output ->
+            output.write(gson.toJson(meta).toByteArray(Charsets.UTF_8))
+        }
     }.getOrDefault(false)
 
     override fun touch(id: String) {
@@ -137,13 +138,14 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
     // =====================================================================
 
     /**
-     * Streams bytes into `chunk-NNNNNN.bin` files inside the staging directory,
+     * Streams bytes into `chunk-NNNNNN.bin` objects inside the staging directory,
      * rolling a new encrypted chunk whenever the current one reaches
      * [CachePolicy.MAX_AV_CHUNK_BYTES] (a write larger than the remaining room
      * is split — chunk boundaries are exact). [finish] publishes the whole
-     * staging directory onto the final path atomically (rename), replacing any
-     * previous episode version only at that instant — a failed re-download
-     * never destroys the stored one.
+     * staging directory onto the final path atomically: the OLD episode is moved
+     * ASIDE first, the new directory is renamed into place, and only then is the
+     * aside copy deleted — a failed re-download never destroys the stored one
+     * (F10; the previous code deleted the old copy BEFORE the rename).
      */
     private inner class ChunkedEpisodeWriter(
         private val episodeId: String,
@@ -155,19 +157,20 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
         private var totalBytes = 0L
         private var lastChunkBytes = 0
         private var published = false
-        private var output: OutputStream? = null
+        private var writer: KeystoreSecureFile.SecureWriter? = null
 
         override fun write(buffer: ByteArray, length: Int) {
             check(!published) { "chunk sequence already finished" }
             if (length <= 0) return
             var offset = 0
             while (offset < length) {
-                val current = output ?: encrypted(chunkFile(staging, chunkIndex))
-                    .openFileOutput()
-                    .also { output = it }
+                val current = writer ?: KeystoreSecureFile.openWriter(
+                    chunkFile(staging, chunkIndex),
+                    chunkAad(episodeId, chunkIndex)
+                )?.also { writer = it } ?: throw java.io.IOException("Unable to stage chunk $chunkIndex")
                 val room = (CachePolicy.MAX_AV_CHUNK_BYTES - chunkBytesWritten).toInt()
                 val take = minOf(room, length - offset)
-                current.write(buffer, offset, take)
+                current.stream.write(buffer, offset, take)
                 chunkBytesWritten += take
                 totalBytes += take
                 offset += take
@@ -179,8 +182,21 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
             closeCurrentChunk()
             val chunks = countChunkFiles(staging)
             val target = finalDir(episodeId)
-            recursiveDelete(target)
-            if (!staging.renameTo(target)) error("Unable to publish chunked episode")
+            val aside = File(root, "$ASIDE_PREFIX$episodeId")
+            recursiveDelete(aside)
+            var oldMovedAside = false
+            if (target.exists()) {
+                if (!target.renameTo(aside)) error("Unable to set the previous episode aside")
+                oldMovedAside = true
+            }
+            if (!staging.renameTo(target)) {
+                // Publish failed — RESTORE the previous good episode (F10).
+                if (oldMovedAside) {
+                    check(aside.renameTo(target)) { "Unable to restore the previous episode" }
+                }
+                error("Unable to publish chunked episode")
+            }
+            recursiveDelete(aside)
             published = true
             ChunkSequenceMeta(episodeId, chunks, totalBytes, lastChunkBytes)
         }.onFailure {
@@ -196,8 +212,8 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
         }
 
         private fun closeCurrentChunk() {
-            runCatching { output?.close() }
-            output = null
+            runCatching { writer?.commit() }
+            writer = null
         }
     }
 
@@ -213,9 +229,12 @@ class EncryptedChunkedFileStore(context: Context) : ChunkedFileStore {
         target.walkBottomUp().forEach { it.delete() }
     }
 
+    private fun metaAad(id: String): String = "cms-chunk-meta-v1:$id"
+
     private companion object {
         const val ROOT_DIR = "media-chunks"
         const val TMP_PREFIX = ".tmp-"
+        const val ASIDE_PREFIX = ".aside-"
         const val CHUNK_FILE_PREFIX = "chunk-"
         const val CHUNK_FILE_FORMAT = "chunk-%06d.bin"
         const val META_FILE = "episode.json"

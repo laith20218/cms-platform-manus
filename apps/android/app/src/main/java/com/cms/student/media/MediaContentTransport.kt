@@ -75,25 +75,32 @@ interface MediaContentTransport {
      */
     fun download(
         contentId: String,
-        sink: () -> OutputStream,
+        sink: () -> MediaDownloadOutput,
         onProgress: (percent: Int) -> Unit,
         isCanceled: () -> Boolean
     ): Long = download(ContentSource.LIBRARY, contentId, subjectId = null, sink = sink, onProgress = onProgress, isCanceled = isCanceled)
 
     /**
-     * Streams the object of [source] into [sink] — same headers (Bearer,
-     * X-Installation-Id, X-Device-Fingerprint, X-Entitlement), same entitlement
-     * issue/renew flow, same 401/403 mapping, same cooperative cancel and 64 KB
-     * buffer loop as the library path. [subjectId] is REQUIRED-in-practice for
+     * Streams the object of [source] into the STAGED [sink] target — same headers
+     * (Bearer, X-Installation-Id, X-Device-Fingerprint, X-Entitlement), same
+     * entitlement issue/renew flow, same 401/403 mapping, same cooperative cancel
+     * and 64 KB buffer loop as the library path. [subjectId] is REQUIRED-in-practice for
      * COURSE_EPISODE (entitlement issuance is subject-scoped there); it is ignored
      * for LIBRARY. [onContentType] receives the server MIME of the response (used
      * for display metadata only). Returns the copied byte count.
+     *
+     * F10 (recon fix): the output contract is EXPLICIT — the transfer COMMITS the
+     * staged target only after every byte arrived (and only then does the object
+     * become visible at its final path); any failure or cooperative cancel ABORTS
+     * the staging, so a failed transfer can never publish a partial object or
+     * destroy the previous good one (the old bare-OutputStream contract published
+     * on close — including failure closes).
      */
     fun download(
         source: ContentSource,
         contentId: String,
         subjectId: UUID?,
-        sink: () -> OutputStream,
+        sink: () -> MediaDownloadOutput,
         onProgress: (percent: Int) -> Unit,
         isCanceled: () -> Boolean,
         onContentType: (String) -> Unit = {}
@@ -218,7 +225,7 @@ class HttpsMediaContentTransport(
         source: ContentSource,
         contentId: String,
         subjectId: UUID?,
-        sink: () -> OutputStream,
+        sink: () -> MediaDownloadOutput,
         onProgress: (percent: Int) -> Unit,
         isCanceled: () -> Boolean,
         onContentType: (String) -> Unit
@@ -246,8 +253,13 @@ class HttpsMediaContentTransport(
             connection.getHeaderField("Content-Type")?.takeIf { it.isNotBlank() }?.let(onContentType)
             val expected = connection.contentLengthLong
             var copied = 0L
-            connection.inputStream.use { input ->
-                sink().use { output ->
+            // F10: explicit commit/abort — the staged target only becomes visible
+            // after the FULL transfer; failures and cooperative cancels abort it.
+            val target = sink()
+            var committed = false
+            try {
+                connection.inputStream.use { input ->
+                    val output = target.stream
                     val buffer = ByteArray(BUFFER_BYTES)
                     while (true) {
                         if (isCanceled()) throw MediaDownloadCanceledException()
@@ -258,6 +270,10 @@ class HttpsMediaContentTransport(
                         if (expected > 0) onProgress(((copied * 100) / expected).toInt().coerceIn(0, 100))
                     }
                 }
+                committed = target.commit()
+                if (!committed) throw OfflineTransportException(message = "Media object staging failed to commit")
+            } finally {
+                if (!committed) target.abort()
             }
             onProgress(100)
             return copied

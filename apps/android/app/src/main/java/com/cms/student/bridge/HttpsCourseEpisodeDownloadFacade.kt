@@ -48,7 +48,10 @@ class HttpsCourseEpisodeDownloadFacade(
                 source = ContentSource.COURSE_EPISODE,
                 contentId = episodeId.toString(),
                 subjectId = subjectId,
-                sink = { ChunkWriterOutputStream(sink) },
+                // F10: the sink target stays staged until every byte arrives — the
+                // transport commits only after a complete transfer, so the chunk
+                // sequence's staging directory can never see a partial publish.
+                sink = { ChunkWriterDownloadOutput(sink) },
                 onProgress = onProgress,
                 isCanceled = isCanceled,
                 onContentType = { contentType = it }
@@ -64,19 +67,33 @@ class HttpsCourseEpisodeDownloadFacade(
         }
     }
 
-    /** Narrow OutputStream view over one [ChunkWriter] (offset-safe copies only when needed). */
-    private class ChunkWriterOutputStream(private val sink: ChunkWriter) : OutputStream() {
+    /**
+     * Narrow [MediaDownloadOutput] view over one [ChunkWriter] — every byte lands
+     * in the service-owned encrypted chunk sequence; the commit/abort contract is
+     * delegated to the writer (commit is a no-op: the ChunkWriter's own explicit
+     * finish() publishes; abort drops the staged chunks, which the service also
+     * does on failure paths).
+     */
+    private class ChunkWriterDownloadOutput(private val sink: ChunkWriter) : com.cms.student.media.MediaDownloadOutput {
         private val single = ByteArray(1)
 
-        override fun write(b: Int) {
-            single[0] = b.toByte()
-            sink.write(single, 1)
+        override val stream: OutputStream = object : OutputStream() {
+            override fun write(b: Int) {
+                single[0] = b.toByte()
+                sink.write(single, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                val slice = if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
+                sink.write(slice, len)
+            }
         }
 
-        override fun write(b: ByteArray, off: Int, len: Int) {
-            if (len <= 0) return
-            val slice = if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
-            sink.write(slice, len)
-        }
+        /** No-op: the ChunkWriter's explicit finish() is the publish point. */
+        override fun commit(): Boolean = true
+
+        /** No-op: the service owns chunk staging cleanup on its failure paths. */
+        override fun abort() = Unit
     }
 }

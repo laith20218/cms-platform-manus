@@ -1,8 +1,6 @@
 package com.cms.student.security
 
 import android.content.Context
-import androidx.security.crypto.EncryptedFile
-import androidx.security.crypto.MasterKey
 import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
 import java.io.File
@@ -10,16 +8,25 @@ import java.time.Instant
 import java.util.UUID
 
 /**
- * Envelope-at-rest store backed by AndroidX EncryptedFile and an Android Keystore MasterKey.
- * The plaintext JSON only exists transiently while EncryptedFile reads or writes. Each record
- * carries both user and installation binding and is rejected if either value changes.
+ * Envelope-at-rest store backed by Android Keystore AES-256-GCM
+ * ([KeystoreSecureFile], AAD "cms-offline-envelope-v1:<packageId>"). The
+ * plaintext JSON only exists transiently while reading or writing. Each record
+ * carries both user and installation binding and is rejected if either value
+ * changes.
+ *
+ * F10 (recon fix, 2026-12): this store previously used androidx security-crypto's
+ * `EncryptedFile`, which binds the ABSOLUTE FILE PATH into the AEAD associated
+ * data — its tmp-then-rename publish discipline meant every read failed GCM
+ * verification (diagnosed on the CI emulator matrix: the store had NEVER
+ * round-tripped on any device; the connected tests were red since they were
+ * introduced). The secure-file engine writes with a path-independent AAD and
+ * the staged publish discipline (fsync + atomic rename + parent-directory
+ * fsync), keeping the previous good record until the new one is durable.
+ * No legacy data exists to migrate — the old format was never readable.
  */
 class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
     private val appContext = context.applicationContext
     private val directory = File(appContext.filesDir, "offline-envelopes").apply { mkdirs() }
-    private val masterKey = MasterKey.Builder(appContext)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
     private val gson = Gson()
 
     override fun saveEnvelope(envelope: OfflinePackageEnvelope, userId: UUID, installationId: String) {
@@ -27,6 +34,7 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         require(envelope.manifest.installationId == installationId) { "Envelope installation mismatch" }
         write(
             packageFile(envelope.manifest.packageId),
+            envelope.manifest.packageId,
             StoredRecord.from(
                 envelope = envelope,
                 userId = userId,
@@ -39,7 +47,7 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
     }
 
     override fun load(packageId: UUID, userId: UUID, installationId: String): StoredOfflinePackage? {
-        val record = read(packageFile(packageId)) ?: return null
+        val record = read(packageFile(packageId), packageId) ?: return null
         if (record.version != FORMAT_VERSION || record.packageId != packageId.toString() || record.userId != userId.toString() || record.installationId != installationId) {
             return null
         }
@@ -59,13 +67,13 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
     }
 
     override fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String) {
-        val record = read(packageFile(packageId)) ?: return
+        val record = read(packageFile(packageId), packageId) ?: return
         if (record.userId != userId.toString() || record.installationId != installationId) return
-        write(packageFile(packageId), record.copy(questionIds = questionIds.map(UUID::toString).distinct().sorted()))
+        write(packageFile(packageId), packageId, record.copy(questionIds = questionIds.map(UUID::toString).distinct().sorted()))
     }
 
     override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
-        val record = read(packageFile(answer.packageId)) ?: return false
+        val record = read(packageFile(answer.packageId), answer.packageId) ?: return false
         val packageRecord = record.toDomainOrNull() ?: return false
         if (
             record.userId != userId.toString() ||
@@ -81,6 +89,7 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         if (alreadyCaptured) return true
         write(
             packageFile(answer.packageId),
+            answer.packageId,
             record.copy(answers = record.answers + StoredAnswer.from(answer))
         )
         return true
@@ -90,22 +99,22 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         load(packageId, userId, installationId)?.answers?.filterNot { it.synced } ?: emptyList()
 
     override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) {
-        val record = read(packageFile(packageId)) ?: return
+        val record = read(packageFile(packageId), packageId) ?: return
         if (record.userId != userId.toString() || record.installationId != installationId) return
         val completed = localAttemptIds.map { it.toString() }.toSet()
-        write(packageFile(packageId), record.copy(answers = record.answers.map { answer ->
+        write(packageFile(packageId), packageId, record.copy(answers = record.answers.map { answer ->
             if (answer.localAttemptId in completed) answer.copy(synced = true) else answer
         }))
     }
 
     override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
-        val record = read(packageFile(packageId)) ?: return
+        val record = read(packageFile(packageId), packageId) ?: return
         if (record.userId != userId.toString() || record.installationId != installationId) return
-        write(packageFile(packageId), record.copy(lastConfirmedStatus = status.name, lastConfirmedAt = confirmedAt?.toString()))
+        write(packageFile(packageId), packageId, record.copy(lastConfirmedStatus = status.name, lastConfirmedAt = confirmedAt?.toString()))
     }
 
     override fun invalidate(packageId: UUID, userId: UUID, installationId: String) {
-        val record = read(packageFile(packageId)) ?: return
+        val record = read(packageFile(packageId), packageId) ?: return
         if (record.userId == userId.toString() && record.installationId == installationId) packageFile(packageId).delete()
     }
 
@@ -129,32 +138,19 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
 
     private fun packageFile(packageId: UUID): File = File(directory, "$packageId.bin")
 
-    private fun encryptedFile(file: File): EncryptedFile = EncryptedFile.Builder(
-        appContext,
-        file,
-        masterKey,
-        EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-    ).build()
+    private fun aad(packageId: UUID): String = "cms-offline-envelope-v1:$packageId"
 
-    private fun read(file: File): StoredRecord? = runCatching {
-        if (!file.exists()) return null
-        encryptedFile(file).openFileInput().bufferedReader(Charsets.UTF_8).use { reader ->
-            gson.fromJson(reader, StoredRecord::class.java)
+    private fun read(file: File, packageId: UUID): StoredRecord? = runCatching {
+        KeystoreSecureFile.readAll(file, aad(packageId))?.toString(Charsets.UTF_8)?.let { json ->
+            gson.fromJson(json, StoredRecord::class.java)
         }
     }.getOrNull()
 
-    private fun write(file: File, record: StoredRecord) {
-        val temporary = File(directory, "${file.name}.tmp")
-        runCatching {
-            encryptedFile(temporary).openFileOutput().bufferedWriter(Charsets.UTF_8).use { writer ->
-                gson.toJson(record, writer)
-            }
-            if (file.exists() && !file.delete()) error("Unable to replace encrypted offline envelope")
-            if (!temporary.renameTo(file)) error("Unable to publish encrypted offline envelope")
-        }.onFailure {
-            temporary.delete()
-            throw IllegalStateException("Encrypted offline envelope persistence failed", it)
+    private fun write(file: File, packageId: UUID, record: StoredRecord) {
+        val published = KeystoreSecureFile.atomicWrite(file, aad(packageId)) { output ->
+            output.write(gson.toJson(record).toByteArray(Charsets.UTF_8))
         }
+        if (!published) throw IllegalStateException("Encrypted offline envelope persistence failed")
     }
 
     private data class StoredRecord(

@@ -386,6 +386,74 @@ class MediaCacheServiceTest {
         assertFalse(fileStore.exists(contentId))
     }
 
+    // ---- F10 (recon fix): crash-safe replacement — the previous good object survives ----
+
+    @Test
+    fun `a failed replacement download never destroys the previous good object`() {
+        val service = newService()
+        transport.payloadBytes = 1024
+        // A PAST entitlement expiry: the stored entry exists but is NOT usable
+        // offline — the next ensureLocal attempts a replacement download.
+        transport.entitlementExpiresAt = now.minusSeconds(1)
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
+        val original = fileStore.readBytes(contentId)
+        assertEquals(1024, original?.size)
+
+        // The replacement transfer FAILS mid-stream.
+        transport.payloadBytes = 4096
+        transport.failDownloads = true
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertTrue(service.cacheStatus(contentId).startsWith("error:"))
+
+        // F10: the PREVIOUS good object survives the failed replacement intact.
+        assertEquals(1024, service.catalogEntries().single().bytes)
+        assertTrue(fileStore.exists(contentId))
+        assertEquals(1024, fileStore.readBytes(contentId)?.size)
+        org.junit.Assert.assertArrayEquals(original, fileStore.readBytes(contentId))
+
+        // Retry after the failure: the replacement succeeds and publishes.
+        transport.failDownloads = false
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(4096, service.catalogEntries().single().bytes)
+        assertEquals(4096, fileStore.readBytes(contentId)?.size)
+    }
+
+    @Test
+    fun `a canceled replacement download keeps the previous good object`() {
+        val service = newService()
+        transport.payloadBytes = 512
+        transport.entitlementExpiresAt = now.minusSeconds(1) // entry stored but stale
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        val original = fileStore.readBytes(contentId)
+        assertEquals(512, original?.size)
+
+        // Cancel mid-stream of the replacement attempt.
+        transport.payloadBytes = 4096
+        transport.betweenChunks = { service.cancelDownload(contentId) }
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        // The old entry SURVIVES the canceled replacement — the honest status for
+        // a stored, previously-confirmed object is READY (the cancellation only
+        // discarded the staged replacement).
+        assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
+
+        // The staged bytes were discarded; the previous object is untouched.
+        assertEquals(512, service.catalogEntries().single().bytes)
+        org.junit.Assert.assertArrayEquals(original, fileStore.readBytes(contentId))
+    }
+
+    @Test
+    fun `a failed first download never becomes a cache entry`() {
+        // F10: with no previous object, a failed transfer leaves nothing behind —
+        // no index entry, no partial file.
+        transport.failDownloads = true
+        val service = newService()
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertTrue(service.cacheStatus(contentId).startsWith("error:"))
+        assertTrue(service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+    }
+
     // ---- fake transport ----------------------------------------------------
 
     private class FakeTransport : MediaContentTransport {
@@ -413,7 +481,7 @@ class MediaCacheServiceTest {
             source: ContentSource,
             contentId: String,
             subjectId: UUID?,
-            sink: () -> OutputStream,
+            sink: () -> MediaDownloadOutput,
             onProgress: (percent: Int) -> Unit,
             isCanceled: () -> Boolean,
             onContentType: (String) -> Unit
@@ -427,7 +495,10 @@ class MediaCacheServiceTest {
             if (failDownloads) throw IllegalStateException("transport down")
             val chunkSize = 64
             var copied = 0L
-            sink().use { output ->
+            val target = sink()
+            var committed = false
+            try {
+                val output = target.stream
                 while (copied < payloadBytes) {
                     betweenChunks()
                     if (isCanceled()) throw MediaDownloadCanceledException()
@@ -436,6 +507,9 @@ class MediaCacheServiceTest {
                     copied += size
                     onProgress(((copied * 100) / payloadBytes).toInt().coerceIn(0, 100))
                 }
+                committed = target.commit()
+            } finally {
+                if (!committed) target.abort()
             }
             lastDownloadedBytes = copied
             return copied
