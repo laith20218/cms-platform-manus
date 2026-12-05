@@ -477,6 +477,20 @@ object KeystoreSecureFile {
         private var blockIndex = 0
         private var plaintextBytes = 0L
 
+        init {
+            // The underlying stream starts at byte 0 — SKIP the magic so the first
+            // block record (not the header) is what nextBlock parses. The f6e4053
+            // matrix caught this exact class of bug: the magic bytes were read as
+            // the first IV/length and every object failed with an implausible
+            // block length right after a successful commit.
+            var skipped = 0L
+            while (skipped < MAGIC.size) {
+                val n = raw.skip(MAGIC.size - skipped)
+                if (n <= 0) throw ObjectIntegrityException("Could not position the reader past the header")
+                skipped += n
+            }
+        }
+
         private fun nextBlock(): ByteArray? {
             if (position >= blockRegionEnd) return null // clean end of the block region
             val remaining = blockRegionEnd - position
