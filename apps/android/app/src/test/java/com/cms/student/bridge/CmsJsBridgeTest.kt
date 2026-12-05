@@ -119,7 +119,7 @@ class CmsJsBridgeTest {
         }
         override fun openOfflineCourseEpisode(episodeId: String?): String {
             courseCalls.add("open:$episodeId")
-            return OfflineCourseBridgeService.PLAYBACK_PENDING
+            return "${OfflineCourseBridgeService.ERROR}:player_launch_failed"
         }
     }
 
@@ -452,7 +452,7 @@ class CmsJsBridgeTest {
         assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(request))
         assertEquals(OfflineCourseBridgeService.READY, bridge.courseEpisodeStatus("  $episodeId "))
         assertEquals(OfflineCourseBridgeService.REMOVED, bridge.removeOfflineCourseEpisode("\t$episodeId\n"))
-        assertEquals(OfflineCourseBridgeService.PLAYBACK_PENDING, bridge.openOfflineCourseEpisode(" $episodeId "))
+        assertEquals("${OfflineCourseBridgeService.ERROR}:player_launch_failed", bridge.openOfflineCourseEpisode(" $episodeId "))
         assertEquals(
             listOf("ensure:$request", "status:$episodeId", "remove:$episodeId", "open:$episodeId"),
             courseCalls
