@@ -22,7 +22,12 @@ class OfflineStoreOrphanSweeperTest {
     val folder = TemporaryFolder()
 
     private fun file(dir: File, name: String, content: String = name): File =
-        File(dir, name).apply { writeText(content) }
+        File(dir, name).apply {
+            writeText(content)
+            // The sweeper's grace window skips artifacts younger than 60 s (live
+            // in-flight staging): age every fixture past it.
+            setLastModified(System.currentTimeMillis() - 120_000)
+        }
 
     @Test
     fun `a stale staged tmp file is deleted`() {
@@ -71,14 +76,10 @@ class OfflineStoreOrphanSweeperTest {
     @Test
     fun `the chunk root - a stale tmp staging dir is deleted and a missing final is restored from its aside`() {
         val root = folder.newFolder()
-        val tmp = File(root, ".tmp-11111111-2222-4333-8444-555555555555").apply { mkdirs() }
-        File(tmp, "chunk-0.bin").writeText("staged chunk")
-        val aside = File(root, ".aside-22222222-3333-4444-8555-666666666666").apply { mkdirs() }
-        File(aside, "chunk-0.bin").writeText("the previous good episode")
-        val published = File(root, "33333333-4444-5555-8666-777777777777").apply { mkdirs() }
-        File(published, "chunk-0.bin").writeText("published")
-        val staleAside = File(root, ".aside-33333333-4444-5555-8666-777777777777").apply { mkdirs() }
-        File(staleAside, "chunk-0.bin").writeText("superseded")
+        val tmp = agedDir(root, ".tmp-11111111-2222-4333-8444-555555555555") { File(it, "chunk-0.bin").writeText("staged chunk") }
+        val aside = agedDir(root, ".aside-22222222-3333-4444-8555-666666666666") { File(it, "chunk-0.bin").writeText("the previous good episode") }
+        val published = agedDir(root, "33333333-4444-5555-8666-777777777777") { File(it, "chunk-0.bin").writeText("published") }
+        val staleAside = agedDir(root, ".aside-33333333-4444-5555-8666-777777777777") { File(it, "chunk-0.bin").writeText("superseded") }
 
         OfflineStoreOrphanSweeper.sweepChunkStoreRoot(root)
 
@@ -87,6 +88,22 @@ class OfflineStoreOrphanSweeperTest {
         assertFalse(aside.exists())
         assertTrue(File(published, "chunk-0.bin").readText() == "published")
         assertFalse(staleAside.exists())
+    }
+
+    private fun agedDir(root: File, name: String, fill: (File) -> Unit = {}): File =
+        File(root, name).apply {
+            mkdirs()
+            fill(this)
+            // Age AFTER filling: writing into the directory refreshes its mtime.
+            setLastModified(System.currentTimeMillis() - 120_000)
+        }
+
+    @Test
+    fun `a young staging artifact is left alone - it may belong to a live transfer`() {
+        val dir = folder.newFolder()
+        val young = file(dir, "pkg.bin.tmp").apply { setLastModified(System.currentTimeMillis()) }
+        OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(dir)
+        assertTrue("inside the grace window the staged file is NOT deleted", young.exists())
     }
 
     @Test

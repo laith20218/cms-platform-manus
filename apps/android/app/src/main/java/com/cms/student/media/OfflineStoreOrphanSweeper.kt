@@ -26,13 +26,27 @@ import java.io.File
  */
 object OfflineStoreOrphanSweeper {
 
+    /**
+     * Review finding 10: a .tmp created AFTER the sweep's listFiles() snapshot
+     * belongs to a LIVE transfer (the sweep races the first downloads of a fresh
+     * process) — deleting it would fail an innocent download. Staging artifacts
+     * younger than the grace window are left for the NEXT startup; anything the
+     * PREVIOUS process left behind is necessarily older than the window.
+     */
+    internal val stagingGraceMillis: Long = 60_000
+
+    private fun isOldEnoughToDelete(entry: File): Boolean =
+        System.currentTimeMillis() - entry.lastModified() >= stagingGraceMillis
+
     /** Sweeps one atomic-publish directory (offline envelopes, media cache objects + index). */
     fun sweepAtomicPublishDirectory(directory: File) {
         val entries = runCatching { directory.listFiles() }.getOrNull() ?: return
         for (entry in entries) {
             when {
                 entry.name.endsWith(KeystoreSecureFile.TMP_SUFFIX) ->
-                    runCatching { entry.delete() } // staged garbage — never published
+                    if (isOldEnoughToDelete(entry)) {
+                        runCatching { entry.delete() } // staged garbage — never published
+                    }
 
                 entry.name.endsWith(KeystoreSecureFile.ASIDE_SUFFIX) -> {
                     val finalFile = File(directory, entry.name.removeSuffix(KeystoreSecureFile.ASIDE_SUFFIX))
@@ -52,7 +66,9 @@ object OfflineStoreOrphanSweeper {
         for (entry in entries) {
             when {
                 entry.name.startsWith(".tmp-") ->
-                    runCatching { entry.deleteRecursively() } // staged chunks of a dead transfer
+                    if (isOldEnoughToDelete(entry)) {
+                        runCatching { entry.deleteRecursively() } // staged chunks of a dead transfer
+                    }
 
                 entry.name.startsWith(".aside-") -> {
                     val episodeId = entry.name.removePrefix(".aside-")

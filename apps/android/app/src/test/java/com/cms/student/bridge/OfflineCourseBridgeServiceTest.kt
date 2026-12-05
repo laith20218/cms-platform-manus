@@ -444,8 +444,9 @@ class OfflineCourseBridgeServiceTest {
             availableDiskBytes = { Long.MAX_VALUE },
             diskFloorBytes = 0,
         )
-        // The facade writes 2 MiB through the writer (64 bytes at a time).
-        facade.outcome = CourseEpisodeDownloadOutcome(bytes = 2L * 1024 * 1024)
+        // The facade writes 3 MiB through the writer (64 bytes at a time); with
+        // the exact incremental accounting the breach lands at ~2 MiB staged.
+        facade.outcome = CourseEpisodeDownloadOutcome(bytes = 3L * 1024 * 1024)
         val bridge = service(facade = facade, store = store, mediaBytes = { 0L }, sharedQuota = shared)
         assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
         assertEquals("${OfflineCourseBridgeService.ERROR}:quota", bridge.courseEpisodeStatus(episodeId))

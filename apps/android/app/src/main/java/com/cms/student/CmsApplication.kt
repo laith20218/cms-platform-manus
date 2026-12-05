@@ -116,12 +116,15 @@ class CmsApplication : Application() {
         // F5 remediation (audit H5): the startup orphan sweep — restore the
         // previous good object of any publish that died mid-window, drop the
         // staged garbage. Background thread: never file I/O on the main thread.
-        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
-            runCatching {
-                com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "offline-envelopes"))
-                com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "media-cache"))
-                com.cms.student.media.OfflineStoreOrphanSweeper.sweepChunkStoreRoot(File(filesDir, "media-chunks"))
+        java.util.concurrent.Executors.newSingleThreadExecutor().let { sweeper ->
+            sweeper.execute {
+                runCatching {
+                    com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "offline-envelopes"))
+                    com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "media-cache"))
+                    com.cms.student.media.OfflineStoreOrphanSweeper.sweepChunkStoreRoot(File(filesDir, "media-chunks"))
+                }
             }
+            sweeper.shutdown() // review finding 16: one-shot — no idle thread for the process lifetime
         }
     }
 
@@ -136,10 +139,12 @@ class CmsApplication : Application() {
             if (error.statusCode == 401) sessionManager.onAuthRejected()
             throw error
         }
-        nativeSessionDeathGeneration++ // F7: a fresh identity supersedes in-flight rotations
-        sessionManager.onLoginSucceeded(
-            StoredNativeSession(result.studentId, result.accessToken, result.refreshToken)
-        )
+        synchronized(nativeSessionLock) { // F7 (review finding 7): bump + persist atomically vs the wipe
+            nativeSessionDeathGeneration++ // a fresh identity supersedes in-flight rotations
+            sessionManager.onLoginSucceeded(
+                StoredNativeSession(result.studentId, result.accessToken, result.refreshToken)
+            )
+        }
         sessionVerifiedThisProcess = true
         return bindAuthenticatedStudent(result.studentId, result.accessToken)
     }
@@ -177,7 +182,7 @@ class CmsApplication : Application() {
      * bridge state resets and `media-chunks` is wiped wholesale. Nothing
      * offline outlives a dead native session.
      */
-    private fun wipeOfflineStoresForNativeSessionDeath() {
+    private fun wipeOfflineStoresForNativeSessionDeath() = synchronized(nativeSessionLock) {
         nativeSessionDeathGeneration++
         offlinePackageBridgeService.reset()
         runCatching { offlinePackageStore.wipeAll() }
@@ -195,6 +200,14 @@ class CmsApplication : Application() {
      * the dead account's rotated tokens.
      */
     @Volatile private var nativeSessionDeathGeneration = 0L
+
+    /**
+     * F7 remediation (review finding 7): the lock shared by the wipe and every
+     * generation-guarded token PERSIST. The rotation's re-check-then-persist is
+     * now ATOMIC against the wipe (the network refresh itself stays outside the
+     * lock — only the verdict + persist critical section is covered).
+     */
+    private val nativeSessionLock = Any()
 
     // =====================================================================
     // W3 (UX 2A) — offline exam webview session graph
@@ -440,18 +453,46 @@ class CmsApplication : Application() {
     /** Bytes used by the encrypted course-episode chunks (incl. staging + aside leftovers). */
     private fun courseChunkStoreDirectoryBytes(): Long = directorySize(File(filesDir, "media-chunks"))
 
-    /** F5 remediation (M2): bytes used by the library media cache (ciphertext + index + staging). */
+    /** F5 remediation (M2): bytes used by the library media cache (ciphertext + index; staged .tmp is ledger-reserved). */
     private fun mediaCacheDirectoryBytes(): Long = directorySize(File(filesDir, "media-cache"))
 
     /**
-     * F5 remediation (C1/H1/H2/M2): the COMBINED on-disk usage of EVERY offline
-     * store, each counted exactly once by REAL directory bytes — media cache +
-     * course chunks + package envelopes, ciphertext, indexes, metas and every
-     * staged/temporary replacement file. This is the single usage seam the shared
-     * quota ledger, the media trim and the course trim all consult.
+     * F5 remediation (C1/H1/H2/M2 + review findings 4/5): the COMBINED on-disk
+     * usage of every offline store, each counted exactly once by REAL directory
+     * bytes — media cache + course chunks + package envelopes (ciphertext,
+     * indexes, metas). STAGED bytes are deliberately EXCLUDED: an in-flight
+     * transfer's .tmp / .tmp-<id> staging files and transient .aside copies are
+     * accounted by the SharedQuotaLedger's RESERVATIONS instead (counting both
+     * would double-count every in-flight byte and refuse downloads at ~half the
+     * owner-approved budget). A short TTL cache bounds the walk cost: the ledger
+     * consults usage on every growth check (every 1 MiB of a transfer), and an
+     * uncached three-tree walk under the ledger lock would serialize all three
+     * store executors on a low-end device; with the cache the lock section is
+     * arithmetic-only and the walk re-runs at most every 2 seconds.
      */
-    private fun offlineCombinedUsedBytes(): Long =
+    private val combinedUsageCache = CombinedUsageCache()
+
+    private fun offlineCombinedUsedBytes(): Long = combinedUsageCache.get {
         mediaCacheDirectoryBytes() + courseChunkStoreDirectoryBytes() + offlinePackageStoreDirectoryBytes()
+    }
+
+    /** TTL-cached, staging-aware directory walk (review findings 4/5). */
+    private class CombinedUsageCache(
+        private val ttlNanos: Long = 2_000_000_000L, // 2 s
+        private val clockNanos: () -> Long = System::nanoTime,
+    ) {
+        @Volatile private var cachedAtNanos = Long.MIN_VALUE
+        @Volatile private var cachedBytes = 0L
+        fun get(recompute: () -> Long): Long {
+            val now = clockNanos()
+            val stamp = cachedAtNanos
+            if (stamp != Long.MIN_VALUE && now - stamp in 0..ttlNanos) return cachedBytes
+            val fresh = recompute()
+            cachedBytes = fresh
+            cachedAtNanos = now
+            return fresh
+        }
+    }
 
     /**
      * F5 remediation (audit C1): the ONE shared cross-store quota reservation
@@ -467,8 +508,23 @@ class CmsApplication : Application() {
     }
 
     private fun directorySize(root: File): Long = runCatching {
-        root.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+        root.walkBottomUp()
+            .filter { it.isFile && !isStagingArtifact(it.name) }
+            .sumOf { it.length() }
     }.getOrDefault(0L)
+
+    /** Review finding 4: staged/aside bytes are ledger territory — never walk-count them. */
+    private fun isStagingArtifact(name: String): Boolean =
+        name.endsWith(KeystoreTmpArtifact.TMP_SUFFIX) ||
+            name.endsWith(KeystoreTmpArtifact.ASIDE_SUFFIX) ||
+            name.startsWith(".tmp-") ||
+            name.startsWith(".aside-")
+
+    /** The engine's staging suffixes, reachable without the security package's internals. */
+    private object KeystoreTmpArtifact {
+        const val TMP_SUFFIX = ".tmp"
+        const val ASIDE_SUFFIX = ".aside"
+    }
 
     /** Native session for media downloads: the in-memory session, else the stored pair. */
     private fun activeSessionForMedia(): OfflineSession? {
@@ -490,15 +546,20 @@ class CmsApplication : Application() {
         val generationAtRefreshStart = nativeSessionDeathGeneration
         return try {
             val rotated = client.refresh(stored.refreshToken, installationId)
-            if (nativeSessionDeathGeneration != generationAtRefreshStart) {
-                // The session this rotation belongs to died mid-refresh: do NOT
-                // persist the rotated tokens, do NOT rebind — the wipe stands.
-                return null
+            // Review finding 7: re-check + persist ATOMICALLY against the wipe —
+            // a wipe landing in the (previously unprotected) check→persist gap
+            // could still resurrect account A's tokens. The lock closes it.
+            synchronized(nativeSessionLock) {
+                if (nativeSessionDeathGeneration != generationAtRefreshStart) {
+                    // The session this rotation belongs to died mid-refresh: do NOT
+                    // persist the rotated tokens, do NOT rebind — the wipe stands.
+                    return null
+                }
+                val next = StoredNativeSession(stored.studentId, rotated.accessToken, rotated.refreshToken)
+                sessionManager.onLoginSucceeded(next)
+                bindAuthenticatedStudent(next.studentId, next.accessToken)
+                activeSession
             }
-            val next = StoredNativeSession(stored.studentId, rotated.accessToken, rotated.refreshToken)
-            sessionManager.onLoginSucceeded(next)
-            bindAuthenticatedStudent(next.studentId, next.accessToken)
-            activeSession
         } catch (error: OfflineTransportException) {
             if (error.statusCode == 401) onNativeAuthRejected()
             null
@@ -562,13 +623,15 @@ class CmsApplication : Application() {
             sessionProvider = ::activeSessionForMedia,
             installationId = { installationId },
             executor = packageExecutor,
-            // F12 remediation (audit M2): the packages bridge's expiry decisions
-            // (READY / DENIED_STALE / the store fast path) consume TRUSTED time.
-            // An uncertain clock maps to the epoch — every `expiresAt.isAfter`
-            // then fails CLOSED (not ready / denied-stale) instead of a rewound
-            // wall clock presenting expired packages as ready. The final open
+            // F12 remediation (audit M2 + review finding 1): the packages
+            // bridge's expiry decisions (READY / DENIED_STALE / the store fast
+            // path) consume TRUSTED time. An uncertain clock maps to a FAR-FUTURE
+            // instant so every `expiresAt.isAfter(clock())` answers FALSE — the
+            // honest fail-CLOSED (not ready / denied-stale). (The epoch was the
+            // inverted choice: every real expiry is after 1970, which failed
+            // OPEN and presented expired packages as ready.) The final open
             // remains trusted-gated downstream in the coordinator.
-            clock = { trustedClock().now() ?: Instant.EPOCH },
+            clock = { trustedClock().now() ?: Instant.MAX },
             // W3 (UX 2A): mirror the service's web-student binding into the
             // application so the exam webview can resolve a token-less session.
             onWebStudentBound = { lastWebStudentId = it },

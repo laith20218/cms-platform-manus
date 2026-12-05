@@ -152,7 +152,22 @@ class EncryptedOfflinePackageStore(
 
     override fun invalidate(packageId: UUID, userId: UUID, installationId: String) {
         val record = read(packageFile(packageId), packageId) ?: return
-        if (record.userId == userId.toString() && record.installationId == installationId) packageFile(packageId).delete()
+        if (record.userId == userId.toString() && record.installationId == installationId) {
+            // F7 remediation (review finding 2): the FULL set of store-owned names
+            // goes — .bin plus the .tmp/.aside a crashed publish may have left.
+            // (The startup orphan sweeper otherwise RESURRECTS a surviving .aside
+            // whose final is missing, defeating the wipe.)
+            deletePackageFiles(packageId)
+        }
+    }
+
+    private fun deletePackageFiles(packageId: UUID) {
+        val base = packageFile(packageId)
+        runCatching {
+            base.delete()
+            File(directory, "${base.name}.tmp").delete()
+            File(directory, "${base.name}.aside").delete()
+        }
     }
 
     /**
@@ -167,7 +182,10 @@ class EncryptedOfflinePackageStore(
     override fun wipeAll() {
         val files = directory.listFiles { file -> file.isFile } ?: return
         files.forEach { file ->
-            if (file.name.endsWith(".bin") || file.name.endsWith(".tmp")) {
+            // F7 remediation (review finding 2): .aside copies join the wipe —
+            // otherwise the startup orphan sweeper restores them after the wipe
+            // (an aside whose final is missing IS restorable by design).
+            if (file.name.endsWith(".bin") || file.name.endsWith(".tmp") || file.name.endsWith(".aside")) {
                 runCatching { file.delete() }
             }
         }

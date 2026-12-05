@@ -260,10 +260,15 @@ public class OfflineHandlers :
             {
                 // F3 — option images ride the SAME bounded inline pipeline as question
                 // images: budgeted per question/package (every embed debits), fetched
-                // once per reference, and an unfetchable/oversized option image is
-                // COUNTED in OmittedImageCount — never a silent null.
+                // once per reference, and an unfetchable/oversized/blank option image
+                // is COUNTED in OmittedImageCount — never a silent null (a null value
+                // means "no image intended" and stays uncounted, as before).
                 string? optionImageUrl = null;
-                if (!string.IsNullOrWhiteSpace(option.ImageUrl))
+                if (option.ImageUrl is not null && string.IsNullOrWhiteSpace(option.ImageUrl))
+                {
+                    omittedImageCount++; // a whitespace-only reference is broken content, counted
+                }
+                else if (!string.IsNullOrWhiteSpace(option.ImageUrl))
                 {
                     var budget = Math.Min(questionImageBudget, packageImageBudget);
                     var dataUrl = await InlineDataUrlAsync(option.ImageUrl, budget);

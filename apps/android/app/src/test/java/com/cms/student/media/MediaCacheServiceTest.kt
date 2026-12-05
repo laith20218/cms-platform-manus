@@ -604,7 +604,10 @@ class MediaCacheServiceTest {
             diskFloorBytes = 0,
         )
         val service = serviceWithSharedLedger(shared, used)
-        transport.payloadBytes = 2L * 1024 * 1024
+        // 3 MiB payload against a 1.5 MiB cap: with the exact incremental
+        // accounting (unreserved-lag ≤ 1 recheck threshold) the breach lands at
+        // ~2 MiB staged — comfortably mid-transfer.
+        transport.payloadBytes = 3L * 1024 * 1024
         assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
         assertEquals("error:quota", service.cacheStatus(contentId))
         assertTrue("no entry may land on a mid-transfer quota breach", service.catalogEntries().isEmpty())
@@ -644,37 +647,36 @@ class MediaCacheServiceTest {
     }
 
 @Test
-    fun `a wipe landing between the transfer and the index insert leaves no ghost row (F7 M3)`() {
-        // The fake transport's betweenChunks hook fires before every chunk write:
-        // on the FINAL chunk it wipes the service — the transfer then completes
-        // and commits at the transport level, but the wipe-guarded index insert
-        // must REJECT the entry: no ghost row, no READY event, no resurrected
-        // file (the pre-fix TOCTOU window published all three after the wipe).
-        var writes = 0
-        transport.payloadBytes = 256L
-        transport.betweenChunks = {
-            writes++
-            if (writes >= 4) {
-                // Wipe DURING the final chunk window (logout/account switch race).
-                serviceRefForWipeRace?.wipe()
-            }
-        }
+    fun `a wipe landing between the canceled check and the index insert leaves no ghost row (F7 M3)`() {
+        // The REAL race the wipe guard closes: the download thread read
+        // state.canceled == false, THEN a logout wiped the store (canceled=true,
+        // index cleared, files deleted), and the download thread proceeded to
+        // its index insert — the pre-fix TOCTOU published a ghost row + READY
+        // after the wipe. Simulated deterministically at the unit level: the
+        // entry commit runs with the PRE-wipe generation while the wipe already
+        // bumped it (exactly the interleaved state). On the pre-fix code the
+        // index.put had no generation guard and the row resurrected.
         val service = newService()
-        serviceRefForWipeRace = service
-        try {
-            assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
-            // The wipe owns the store: the state row is honestly ABSENT (not a
-            // resurrected READY), and neither the index nor the file survives.
-            assertEquals(CacheStatus.ABSENT, service.cacheStatus(contentId))
-            assertTrue("no ghost index row may survive the wipe", service.catalogEntries().isEmpty())
-            assertFalse("the staged file must not resurrect after the wipe", fileStore.exists(contentId))
-        } finally {
-            serviceRefForWipeRace = null
-            transport.betweenChunks = {}
-        }
-    }
+        transport.payloadBytes = 256L
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
+        assertTrue(fileStore.exists(contentId))
 
-    private var serviceRefForWipeRace: MediaCacheService? = null
+        // The interleaved state: a NEW download run captured the CURRENT wipe
+        // generation, then a wipe lands BEFORE its entry commit.
+        val state = DownloadState(contentId)
+        state.phase = CacheProgressBus.Phase.DOWNLOADING
+        state.runWipeGeneration = 0L // captured before the wipe
+        state.canceled = false // the download thread already read canceled == false
+
+        service.wipe() // the logout/account switch — bumps the generation, clears the index
+        assertTrue(service.catalogEntries().isEmpty())
+
+        val accepted = service.commitEntryUnderWipeGuard(state, contentId, MediaKind.PDF, MediaCacheService.Hints(null, null), 256L, null)
+        assertFalse("the entry from the pre-wipe generation must be rejected", accepted)
+        assertTrue("no ghost index row may survive the wipe", service.catalogEntries().isEmpty())
+        assertFalse("the committed file must not resurrect after the wipe", fileStore.exists(contentId))
+    }
 
 @Test
     fun `the combined trim evicts LRU media when the OTHER stores own the overflow`() {

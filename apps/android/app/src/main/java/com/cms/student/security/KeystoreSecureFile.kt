@@ -349,7 +349,12 @@ object KeystoreSecureFile {
                 fsync(temporary)
                 syncDirectory(file.parentFile)
                 val aside = File(file.parentFile, "${file.name}$ASIDE_SUFFIX")
-                runCatching { if (aside.exists()) aside.delete() }
+                // Review finding 3: pre-clean a stale aside ONLY when the final
+                // exists (that aside is leftover cleanup garbage). When the final
+                // is MISSING, a surviving aside may be the SOLE copy of the object
+                // (a crashed publish) — deleting it here would destroy the last
+                // good bytes; the sweeper restores it instead.
+                if (file.exists()) runCatching { if (aside.exists()) aside.delete() }
                 var oldMovedAside = false
                 if (file.exists()) {
                     if (!file.renameTo(aside)) {
