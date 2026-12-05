@@ -26,18 +26,44 @@ public class OfflineHandlers :
     IRequestHandler<GetOfflinePackageStatusQuery, OfflinePackageStatusDto>,
     IRequestHandler<DeleteOfflinePackageCommand, Unit>
 {
+    /// <summary>
+    /// F3 (2026-12) — contentVersion 2: the complete offline question payload (rich
+    /// text, options + their HTML/images, explanations, matching prompts/targets,
+    /// references, paragraph grouping, inlined question images) serialized CAMEL-CASE
+    /// so the Gson (Android) and JSON (web) clients share one shape. The v1 payload
+    /// (PascalCase, six fields) never parsed on Android — Gson is case-sensitive —
+    /// which made every real server package unopenable client-side.
+    /// </summary>
+    internal const int ContentVersion = 2;
+
+    /// <summary>F3 — camelCase contract shared by Android (Gson) and the student web wrapper.</summary>
+    internal static readonly JsonSerializerOptions PackageJsonOptions = new(JsonSerializerDefaults.General)
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    /// <summary>F3 — per-image inline cap (raw bytes, before base64): a question image is content, not a media file.</summary>
+    internal const long MaxImageBytes = 1024 * 1024;
+
+    /// <summary>F3 — per-question inline cap and per-package inline cap across all images.</summary>
+    internal const long MaxImageBytesPerQuestion = 2 * 1024 * 1024;
+    internal const long MaxImageBytesPerPackage = 8 * 1024 * 1024;
+
     private readonly IApplicationDbContext _db;
     private readonly IUnitOfWork _unitOfWork;
     private readonly ICacheService _cache;
     private readonly IConfiguration _configuration;
     private readonly IOfflinePackageLifecycleService _packageLifecycle;
     private readonly ISecurityAuditWriter _audit;
+    private readonly IPresignedUrlService _presignedUrls;
 
     /// <summary>R75 P0 (W14.2 A.1): tolerated client clock skew when validating synced answer timestamps.</summary>
     private static readonly TimeSpan SyncClockSkewTolerance = TimeSpan.FromMinutes(5);
 
-    public OfflineHandlers(IApplicationDbContext db, IUnitOfWork unitOfWork, ICacheService cache, IConfiguration configuration, IOfflinePackageLifecycleService packageLifecycle, ISecurityAuditWriter audit)
+    public OfflineHandlers(IApplicationDbContext db, IUnitOfWork unitOfWork, ICacheService cache, IConfiguration configuration, IOfflinePackageLifecycleService packageLifecycle, ISecurityAuditWriter audit, IPresignedUrlService presignedUrls)
     {
+        _presignedUrls = presignedUrls;
         _db = db;
         _unitOfWork = unitOfWork;
         _cache = cache;
@@ -78,6 +104,7 @@ public class OfflineHandlers :
         // Get published questions
         var query = _db.Questions.AsNoTracking()
             .Include(q => q.Options)
+            .Include(q => q.Images)
             .Where(q => q.SubjectId == req.SubjectId && q.Status == ContentStatus.Published);
 
         // Filter by exam if specified
@@ -101,17 +128,14 @@ public class OfflineHandlers :
 
         var downloadedAt = DateTime.UtcNow;
         var expiresAt = downloadedAt.AddDays(7);
-        var packageQuestions = questions.Select(q => new OfflineQuestionDto(
-            q.Id, q.Text, q.Type.ToString(), q.Difficulty.ToString(), q.Tags,
-            q.Options.OrderBy(o => o.SortOrder).Select(o => new OfflineOptionDto(o.Id, o.OptionLetter, o.Text)).ToList()
-        )).ToList();
-        var plaintext = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(packageQuestions);
+        var packageQuestions = await BuildContentCompleteQuestionsAsync(questions, ct);
+        var plaintext = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(packageQuestions, PackageJsonOptions);
         var examKey = req.ExamId?.ToString("N") ?? "all";
         var idempotencyKey = string.IsNullOrWhiteSpace(req.IdempotencyKey)
             ? $"legacy:{req.SubjectId:N}:{examKey}"
             : req.IdempotencyKey;
         var envelope = await _packageLifecycle.IssueAsync(
-            req.StudentId, req.InstallationId ?? throw new UnauthorizedAccessException("Installation binding is required"), 1, idempotencyKey,
+            req.StudentId, req.InstallationId ?? throw new UnauthorizedAccessException("Installation binding is required"), ContentVersion, idempotencyKey,
             new[] { req.SubjectId }, expiresAt, plaintext, req.OfflinePackagePublicKeySpki, ct);
 
         var packageMetadata = new
@@ -135,6 +159,115 @@ public class OfflineHandlers :
             envelope.Manifest, envelope.CiphertextBase64Url, envelope.TagBase64Url,
             envelope.WrappedKeyBase64Url, envelope.KeyReleaseToken);
 
+    }
+
+    /// <summary>
+    /// F3 (2026-12) — builds the CONTENT-COMPLETE offline question payload. Every
+    /// owner-required content field is included: text + HTML, options (+ HTML/image
+    /// URL), explanation (+ HTML), matching prompts/targets (the STUDENT surface —
+    /// the correct-pairs map is stripped server-side; grading keys never ship),
+    /// reference, paragraph tag, year, and the question images INLINED as data:
+    /// URLs so they render offline. Option correctness and CorrectAnswer are NEVER
+    /// serialized. Images are deduplicated per package (one fetch per distinct
+    /// reference) and bounded (per-image 1 MiB, per-question 2 MiB, per-package
+    /// 8 MiB raw bytes): an unfetchable/oversized image is OMITTED and counted in
+    /// OmittedImageCount — a missing image must never fail a whole valid package.
+    /// </summary>
+    private async Task<List<OfflineQuestionDto>> BuildContentCompleteQuestionsAsync(List<Question> questions, CancellationToken ct)
+    {
+        // Deduplicate image fetches per package: the same reference (question image
+        // or option image) is fetched and inlined exactly once.
+        var inlineCache = new Dictionary<string, string?>();
+
+        async Task<string?> InlineDataUrlAsync(string? reference)
+        {
+            if (string.IsNullOrWhiteSpace(reference)) return null;
+            if (inlineCache.TryGetValue(reference, out var cached)) return cached;
+            var fetched = await _presignedUrls.FetchImageBytesAsync(reference, MaxImageBytes, ct);
+            var dataUrl = fetched is null
+                ? null
+                : $"data:{fetched.MediaType};base64,{Convert.ToBase64String(fetched.Bytes)}";
+            inlineCache[reference] = dataUrl;
+            return dataUrl;
+        }
+
+        var packageImageBudget = MaxImageBytesPerPackage;
+        var result = new List<OfflineQuestionDto>(questions.Count);
+        foreach (var q in questions)
+        {
+            var questionImageBudget = MaxImageBytesPerQuestion;
+            var images = new List<OfflineImageDto>();
+            var omittedImageCount = 0;
+
+            foreach (var image in q.Images.OrderBy(i => i.SortOrder))
+            {
+                var budget = Math.Min(questionImageBudget, packageImageBudget);
+                var fetched = await _presignedUrls.FetchImageBytesAsync(image.ImageUrl, Math.Min(budget, MaxImageBytes), ct);
+                if (fetched is null || fetched.Bytes.Length == 0 || fetched.Bytes.Length > budget)
+                {
+                    omittedImageCount++;
+                    continue;
+                }
+                questionImageBudget -= fetched.Bytes.Length;
+                packageImageBudget -= fetched.Bytes.Length;
+                images.Add(new OfflineImageDto(image.Id.ToString(), $"data:{fetched.MediaType};base64,{Convert.ToBase64String(fetched.Bytes)}", image.AltText, image.Caption, image.SortOrder));
+            }
+
+            OfflineMatchingDto? matching = null;
+            if (q.Type == QuestionType.Matching && !string.IsNullOrWhiteSpace(q.MatchingJson))
+            {
+                try
+                {
+                    var payload = CMS.Domain.ValueObjects.MatchingPayload.Deserialize(q.MatchingJson);
+                    if (payload is not null)
+                    {
+                        // STUDENT surface: prompts + targets; the pairs map is a grading
+                        // key and is deliberately NOT mapped into the offline payload.
+                        matching = new OfflineMatchingDto(
+                            payload.Prompts.OrderBy(p => p.SortOrder).Select(p => new OfflineMatchingItemDto(p.Id.ToString(), p.Text, p.SortOrder)).ToList(),
+                            payload.Targets.OrderBy(t => t.SortOrder).Select(t => new OfflineMatchingItemDto(t.Id.ToString(), t.Text, t.SortOrder)).ToList(),
+                            payload.AllowMultiMap,
+                            payload.PromptNumbering,
+                            payload.TargetNumbering);
+                    }
+                }
+                catch (Exception)
+                {
+                    // A malformed MatchingJson omits the matching payload for THIS
+                    // question only — the rest of the package stays valid.
+                    matching = null;
+                }
+            }
+
+            var optionDtos = new List<OfflineOptionDto>();
+            foreach (var option in q.Options.OrderBy(o => o.SortOrder))
+            {
+                optionDtos.Add(new OfflineOptionDto(
+                    option.Id,
+                    option.OptionLetter,
+                    option.Text,
+                    option.TextHtml,
+                    option.ImageUrl is null ? null : await InlineDataUrlAsync(option.ImageUrl)));
+            }
+
+            result.Add(new OfflineQuestionDto(
+                q.Id,
+                q.Text,
+                q.TextHtml,
+                q.Type.ToString(),
+                q.Difficulty.ToString(),
+                q.Year,
+                q.Tags,
+                q.ParagraphTag,
+                q.Reference,
+                q.Explanation,
+                q.ExplanationHtml,
+                matching,
+                optionDtos,
+                images,
+                omittedImageCount));
+        }
+        return result;
     }
 
     private async Task BindOfflinePackagePublicKeyAsync(Guid studentId, string? installationId, string? publicKeySpki, CancellationToken ct)

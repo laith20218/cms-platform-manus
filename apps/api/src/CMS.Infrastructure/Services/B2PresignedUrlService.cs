@@ -30,11 +30,16 @@ public sealed class B2PresignedUrlService : IPresignedUrlService
     private readonly string _bucketName;
     private readonly TimeSpan _expiry;
     private readonly ILogger<B2PresignedUrlService> _logger;
+    private readonly System.Net.Http.HttpClient? _httpClient;
     private bool _warnedDisabled; // log-once guard (benign race: worst case a duplicate warning)
 
-    public B2PresignedUrlService(IConfiguration configuration, ILogger<B2PresignedUrlService> logger)
+    public B2PresignedUrlService(
+        IConfiguration configuration,
+        ILogger<B2PresignedUrlService> logger,
+        System.Net.Http.IHttpClientFactory? httpClientFactory = null)
     {
         _logger = logger;
+        _httpClient = httpClientFactory?.CreateClient("offline-image-inline");
         _bucketName = configuration["Storage:S3:BucketName"] ?? string.Empty;
         var endpoint = configuration["Storage:S3:Endpoint"];
         var region = configuration["Storage:S3:Region"];
@@ -149,4 +154,136 @@ public sealed class B2PresignedUrlService : IPresignedUrlService
         Expires = DateTime.UtcNow.Add(_expiry),
         Verb = HttpVerb.GET
     };
+
+    /// <summary>
+    /// F3 (2026-12) — the offline inlining fetch. Presigned URLs expire, so the
+    /// offline envelope needs the actual bytes. Bare keys / b2:// URIs stream
+    /// straight off the S3 client; absolute http(s) URLs go through HttpClient;
+    /// data: URLs decode without any I/O. Unknown extensions (no MIME) and blobs
+    /// return null — the caller omits the image instead of failing the package.
+    /// </summary>
+    public async Task<OfflineImageBytes?> FetchImageBytesAsync(string? storedValue, long maxBytes, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(storedValue) || maxBytes <= 0)
+            return null;
+
+        var value = storedValue.Trim();
+        try
+        {
+            if (value.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                // data:[&lt;mime&gt;][;base64],&lt;payload&gt; — the only unauthenticated-source form we accept
+                // verbatim (it is already inline content, not a fetch).
+                var comma = value.IndexOf(',');
+                if (comma <= 5) return null;
+                var meta = value[5..comma].Split(';', StringSplitOptions.RemoveEmptyEntries);
+                var mime = meta.FirstOrDefault() ?? string.Empty;
+                var isBase64 = meta.Any(static part => part.Equals("base64", StringComparison.OrdinalIgnoreCase));
+                var payload = value[(comma + 1)..];
+                byte[]? inlineBytes;
+                try
+                {
+                    inlineBytes = isBase64 ? System.Convert.FromBase64String(payload) : System.Text.Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
+                }
+                catch (FormatException)
+                {
+                    return null; // malformed base64 payload — omit the image
+                }
+                if (inlineBytes is null || inlineBytes.Length == 0 || inlineBytes.Length > maxBytes) return null;
+                return new OfflineImageBytes(inlineBytes, string.IsNullOrWhiteSpace(mime) ? "image/png" : mime);
+            }
+
+            var mimeType = ImageMimeTypeFor(value);
+            if (mimeType is null) return null;
+
+            byte[] bytes;
+            if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_httpClient is null) return null;
+                // GetAsync with HttpCompletionOption.ResponseHeadersRead + a bounded
+                // read: a huge object must never be buffered wholesale.
+                using var response = await _httpClient.GetAsync(value, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!response.IsSuccessStatusCode) return null;
+                if (response.Content.Headers.ContentLength is { } length && length > maxBytes) return null;
+                await using var stream = await response.Content.ReadAsStreamAsync(ct);
+                bytes = await ReadBoundedAsync(stream, maxBytes, ct);
+            }
+            else if (TryResolveObjectReference(value, out var bucket, out var key))
+            {
+                if (_client is null) return null;
+                using var response = await _client.GetObjectAsync(new GetObjectRequest
+                {
+                    BucketName = bucket,
+                    Key = key,
+                }, ct);
+                if (response.ContentLength is > 0 and var size && size > maxBytes) return null;
+                await using var stream = response.ResponseStream;
+                bytes = await ReadBoundedAsync(stream, maxBytes, ct);
+            }
+            else
+            {
+                return null;
+            }
+
+            if (bytes.Length == 0 || bytes.Length > maxBytes) return null;
+            return new OfflineImageBytes(bytes, mimeType);
+        }
+        catch (Exception ex)
+        {
+            // Graceful by design (mirrors ResolveImageUrlAsync): an unfetchable
+            // image omits from the offline package; it never fails the download.
+            _logger.LogWarning(ex,
+                "F3: offline image inlining fetch failed for stored value '{Value}' — the image will be omitted from the package",
+                storedValue);
+            return null;
+        }
+    }
+
+    /// <summary>Image MIME sniffing by reference extension; null = not an inlineable image.</summary>
+    private static string? ImageMimeTypeFor(string reference)
+    {
+        var clean = reference.Split('?', '#')[0];
+        var dot = clean.LastIndexOf('.');
+        if (dot < 0) return null;
+        return clean[dot..].ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".svg" => "image/svg+xml",
+            _ => null,
+        };
+    }
+
+    /// <summary>Splits a bare object key or <c>b2://bucket/key</c> URI; false for anything else.</summary>
+    private bool TryResolveObjectReference(string value, out string bucket, out string key)
+    {
+        bucket = _bucketName;
+        key = value.TrimStart('/');
+        if (value.StartsWith(B2UriScheme, StringComparison.OrdinalIgnoreCase))
+        {
+            var remainder = value[B2UriScheme.Length..].Trim('/');
+            var separator = remainder.IndexOf('/');
+            if (separator <= 0) return false;
+            bucket = remainder[..separator];
+            key = remainder[(separator + 1)..];
+        }
+        return !string.IsNullOrWhiteSpace(bucket) && !string.IsNullOrWhiteSpace(key);
+    }
+
+    /// <summary>Reads at most <paramref name="maxBytes"/>+1 bytes: the +1 makes an overrun detectable.</summary>
+    private static async Task<byte[]> ReadBoundedAsync(System.IO.Stream stream, long maxBytes, CancellationToken ct)
+    {
+        var buffer = new byte[Math.Min(maxBytes + 1, 81920)];
+        await using var output = new System.IO.MemoryStream();
+        int read;
+        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+        {
+            await output.WriteAsync(buffer.AsMemory(0, read), ct);
+            if (output.Length > maxBytes) return Array.Empty<byte>(); // over budget — signal omit
+        }
+        return output.ToArray();
+    }
 }

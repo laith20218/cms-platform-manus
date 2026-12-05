@@ -138,6 +138,10 @@ public static class DependencyInjection
         // Singleton (stateless; SigV4 presigning is computed locally, no network I/O).
         // Degrades to passthrough with a log-once warning when Storage:S3 config is
         // absent — the questions read path must never fail on storage configuration.
+        // F3 (2026-12) — the same service also fetches raw image bytes for offline
+        // package inlining (bounded, per-image cap enforced in the service); the named
+        // client keeps those fetches separately timeout-bound from any other HTTP use.
+        services.AddHttpClient("offline-image-inline");
         services.AddSingleton<IPresignedUrlService, B2PresignedUrlService>();
         services.AddSingleton<IFileScanner, TrustedFileScanner>();
         // Server-side HTML sanitization for uploaded library documents (Ganss.XSS).

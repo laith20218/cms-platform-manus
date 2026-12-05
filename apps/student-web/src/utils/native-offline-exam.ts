@@ -9,17 +9,36 @@
  *   getOfflineExamPayload(): string
  *     -> {"phase":"loading"} | {"phase":"denied","code":…}
  *     -> {"phase":"ready","payload":{ packageId, subjectIds, expiresAt,
- *          questions:[{ id, text, type, difficulty, tags, options:[{ id, letter, text }] }],
+ *          questions:[{ id, text, textHtml, type, difficulty, year, tags, paragraphTag,
+ *                       reference, explanation, explanationHtml,
+ *                       matching: { prompts:[{id,text,sortOrder}], targets:[…],
+ *                                   allowMultiMap, promptNumbering, targetNumbering } | null,
+ *                       options:[{ id, letter, text, textHtml, imageUrl }],
+ *                       images:[{ id, imageUrl, altText, caption, sortOrder }],
+ *                       omittedImageCount }],
  *          pendingAnswers:[{ questionId, selectedOptionId }] }}
  *   captureOfflineAnswer(questionId, optionId, durationSeconds): string -> recorded|denied|invalid_args
  *   submitOfflineExam(): string                -> submitting
  *   getOfflineExamSyncStatus(): string         -> idle|submitting|<sync disposition lowercase>
+ *
+ * F3 (contentVersion 2) — the decrypted questions are the CAMEL-CASE
+ * content-complete contract the server freezes in OfflineHandlers.cs: rich/HTML
+ * text, per-option HTML/images, explanations (+HTML), the matching STUDENT
+ * surface (prompts/targets — the correct-pairs grading map NEVER ships), the
+ * reference/paragraph grouping, and the question images INLINED as data: URLs.
+ * Correct answers / option correctness are NEVER in the payload — grading is
+ * server-authoritative at sync time.
  *
  * Everything is feature-detected exactly like native-packages.ts: in a plain
  * browser (or a player WebView whose bridge lacks a method) every helper
  * returns null and the page keeps its honest fail-closed states — nothing fakes
  * an exam. The native side re-checks the HTTPS origin allowlist per call.
  */
+
+// F3 — the وصل STUDENT surface is the SAME shape every student surface renders
+// (type-only import: the wrapper stays in lockstep with the shared QuestionRow
+// board contract — prompts/targets, never a pairs grading map).
+import type { MatchingNumberingStyle, MatchingStudentPayload } from '@/features/questions/services/matching';
 
 /** Typed shape of the exam bridge — mirrors the Kotlin @JavascriptInterface surface. */
 interface CmsOfflineExamBridge {
@@ -42,25 +61,75 @@ const OFFLINE_EXAM_METHODS: Array<keyof CmsOfflineExamBridge> = [
 const MAX_ID_LENGTH = 256;
 const MAX_CODE_LENGTH = 256;
 const MAX_TEXT_LENGTH = 8_192;
+/** F3 — rich-text variant bound: markup inflates the plain text it mirrors. */
+const MAX_HTML_LENGTH = 65_536;
 const MAX_TYPE_LENGTH = 64;
 const MAX_LETTER_LENGTH = 8;
 const MAX_TAG_LENGTH = 128;
 /** Hard ceilings on the lists the page renders/polls (defensive, display only). */
 const MAX_QUESTIONS = 500;
 const MAX_OPTIONS_PER_QUESTION = 64;
+const MAX_IMAGES_PER_QUESTION = 64;
 const MAX_SUBJECTS = 64;
 const MAX_PENDING_ANSWERS = 5_000;
+/**
+ * F3 — the server inlines question images as data: URLs bounded at 1 MiB raw
+ * bytes (~1.4 MB base64); the wrapper's display-side ceiling sits safely above.
+ * A data: URL is also the ONLY accepted image scheme: the player WebView has no
+ * network, so a remote http(s) reference is hostile/off-contract content.
+ */
+const MAX_IMAGE_DATA_URL_LENGTH = 2_000_000;
+/** F3 — a وصل board needs at least two sides to pair; capped like option lists. */
+const MIN_MATCHING_ITEMS = 2;
+const MAX_MATCHING_ITEMS = 64;
+
 /** Answer-duration bound — mirrors the native bridge validation (seconds). */
 export const OFFLINE_EXAM_MAX_DURATION_SECONDS = 86_400;
+
+/** One decrypted option exactly as the native side reports it (display fields only). */
+export interface OfflineExamOptionPayload {
+  id: string;
+  letter: string;
+  text: string;
+  /** Rich-text variant — kept for contract parity; the shared row renders the plain text. */
+  textHtml?: string;
+  /** Inlined offline image (bounded data: URL) — absent when the option carries none. */
+  imageUrl?: string;
+}
+
+/** One inlined question image/attachment exactly as the native side reports it. */
+export interface OfflineExamImagePayload {
+  id: string;
+  /** Bounded data: URL (the offline package never ships remote references). */
+  imageUrl: string;
+  altText?: string;
+  caption?: string;
+  sortOrder: number;
+}
 
 /** One decrypted question exactly as the native side reports it (display fields only). */
 export interface OfflineExamQuestionPayload {
   id: string;
   text: string;
+  /** Rich-text variant — kept for contract parity; the shared row renders the plain text. */
+  textHtml?: string;
   type: string;
   difficulty?: string;
+  year?: number;
   tags?: string[];
-  options: Array<{ id: string; letter: string; text: string }>;
+  paragraphTag?: string;
+  reference?: string;
+  /** Teaching explanation — revealed by the page only AFTER the exam is submitted. */
+  explanation?: string;
+  explanationHtml?: string;
+  /** The وصل STUDENT surface (prompts + targets — a pairs map NEVER ships). */
+  matching?: MatchingStudentPayload;
+  /** May be EMPTY for Essay (free text) and Matching (the board replaces options). */
+  options: OfflineExamOptionPayload[];
+  /** Inlined question images, server-sorted by sortOrder. */
+  images?: OfflineExamImagePayload[];
+  /** How many images the server OMITTED (unfetchable/oversized) for this question. */
+  omittedImageCount?: number;
 }
 
 /** Restoration map for answers captured in a previous visit (encrypted store). */
@@ -125,6 +194,84 @@ function optionalText(value: unknown, max: number): string | undefined {
   return text;
 }
 
+/** F3 — validates an optional bounded integer metadata field (year, count…). */
+function optionalCount(value: unknown, max: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return undefined;
+  if (value < 0 || value > max) return undefined;
+  return value;
+}
+
+/** F3 — validates an inlined image reference: a bounded data: URL or nothing. */
+function validDataUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const url = value.trim();
+  // data: URLs ONLY — the player WebView is offline; a remote reference is
+  // off-contract content (the server inlines every image it ships).
+  if (!url.startsWith('data:') || url.length > MAX_IMAGE_DATA_URL_LENGTH) return null;
+  return url;
+}
+
+/** F3 — accepts only the numbering styles the shared board renders. */
+function parseMatchingNumbering(value: unknown): MatchingNumberingStyle | undefined {
+  if (value === 'digits' || value === 'arabicLetters' || value === 'latinLetters') return value;
+  return undefined;
+}
+
+/** F3 — one prompt/target item of the وصل board (id + text + sortOrder). */
+function parseMatchingItem(raw: unknown): { id: string; text: string; sortOrder: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Record<string, unknown>;
+  const id = validId(item.id);
+  const text = requiredText(item.text, MAX_TEXT_LENGTH);
+  if (!id || !text) return null;
+  return { id, text, sortOrder: optionalCount(item.sortOrder, 1_000_000) ?? 0 };
+}
+
+/**
+ * F3 — parses the matching STUDENT surface: prompts + targets (each item bounded
+ * by the same MAX_TEXT_LENGTH as every displayed text). The frozen contract
+ * ships BOTH sides with at least two items each — a board that cannot pair is
+ * malformed content. A smuggled `pairs` grading map is NEVER read: only the
+ * four student-facing fields are copied into the parsed payload.
+ */
+function parseMatching(raw: unknown): MatchingStudentPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  if (!Array.isArray(source.prompts) || !Array.isArray(source.targets)) return null;
+  if (source.prompts.length < MIN_MATCHING_ITEMS || source.prompts.length > MAX_MATCHING_ITEMS) return null;
+  if (source.targets.length < MIN_MATCHING_ITEMS || source.targets.length > MAX_MATCHING_ITEMS) return null;
+  const prompts: Array<{ id: string; text: string; sortOrder: number }> = [];
+  const targets: Array<{ id: string; text: string; sortOrder: number }> = [];
+  for (const promptRaw of source.prompts) {
+    const prompt = parseMatchingItem(promptRaw);
+    if (!prompt) return null; // malformed item fails the payload
+    prompts.push(prompt);
+  }
+  for (const targetRaw of source.targets) {
+    const target = parseMatchingItem(targetRaw);
+    if (!target) return null; // malformed item fails the payload
+    targets.push(target);
+  }
+  return {
+    prompts,
+    targets,
+    allowMultiMap: source.allowMultiMap === true,
+    promptNumbering: parseMatchingNumbering(source.promptNumbering),
+    targetNumbering: parseMatchingNumbering(source.targetNumbering),
+  };
+}
+
+/**
+ * F3 — parses one question of the contentVersion-2 contract:
+ *  - Essay: options may be EMPTY (the free-text answer is the content);
+ *  - Matching: options may be EMPTY, but a well-formed وصل board (>= 2 prompts
+ *    AND >= 2 targets) is REQUIRED — a Matching question without a board is
+ *    malformed content and fails the WHOLE payload (fail-closed, like every
+ *    other malformed field below);
+ *  - every other choice type still requires at least one option;
+ *  - question/option images must be bounded data: URLs (an omitted image is
+ *    honest metadata — omittedImageCount — while a malformed one is hostile).
+ */
 function parseQuestion(raw: unknown): OfflineExamQuestionPayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const source = raw as Record<string, unknown>;
@@ -132,8 +279,14 @@ function parseQuestion(raw: unknown): OfflineExamQuestionPayload | null {
   const text = requiredText(source.text, MAX_TEXT_LENGTH);
   const type = requiredText(source.type, MAX_TYPE_LENGTH);
   if (!id || !text || !type) return null;
-  if (!Array.isArray(source.options) || source.options.length === 0 || source.options.length > MAX_OPTIONS_PER_QUESTION) return null;
-  const options: Array<{ id: string; letter: string; text: string }> = [];
+  // The stored type keeps its exact casing (the shared row matches
+  // 'MultipleSelect' verbatim); only the validation below is case-insensitive.
+  const normalizedType = type.toLowerCase();
+  const isEssay = normalizedType === 'essay';
+  const isMatching = normalizedType === 'matching';
+  if (!Array.isArray(source.options) || source.options.length > MAX_OPTIONS_PER_QUESTION) return null;
+  if (source.options.length === 0 && !isEssay && !isMatching) return null;
+  const options: OfflineExamOptionPayload[] = [];
   for (const optionRaw of source.options) {
     if (!optionRaw || typeof optionRaw !== 'object') return null;
     const option = optionRaw as Record<string, unknown>;
@@ -141,14 +294,65 @@ function parseQuestion(raw: unknown): OfflineExamQuestionPayload | null {
     const letter = requiredText(option.letter, MAX_LETTER_LENGTH);
     const optionText = requiredText(option.text, MAX_TEXT_LENGTH);
     if (!optionId || !letter || !optionText) return null; // malformed option fails the payload
-    options.push({ id: optionId, letter, text: optionText });
+    const parsedOption: OfflineExamOptionPayload = { id: optionId, letter, text: optionText };
+    const optionTextHtml = optionalText(option.textHtml, MAX_HTML_LENGTH);
+    if (optionTextHtml != null) parsedOption.textHtml = optionTextHtml;
+    if (option.imageUrl != null) {
+      // Present-but-malformed image reference (remote scheme / oversized) is
+      // off-contract content — fail closed, exactly like a malformed text.
+      const imageUrl = validDataUrl(option.imageUrl);
+      if (!imageUrl) return null;
+      parsedOption.imageUrl = imageUrl;
+    }
+    options.push(parsedOption);
+  }
+  // Matching questions REQUIRE their board; every other type ignores the field.
+  let matching: MatchingStudentPayload | undefined;
+  if (isMatching) {
+    const parsedMatching = parseMatching(source.matching);
+    if (!parsedMatching) return null; // malformed وصل content fails the payload
+    matching = parsedMatching;
+  }
+  const images: OfflineExamImagePayload[] = [];
+  if (Array.isArray(source.images)) {
+    if (source.images.length > MAX_IMAGES_PER_QUESTION) return null;
+    for (const imageRaw of source.images) {
+      if (!imageRaw || typeof imageRaw !== 'object') return null;
+      const image = imageRaw as Record<string, unknown>;
+      const imageId = validId(image.id);
+      const imageUrl = validDataUrl(image.imageUrl);
+      if (!imageId || !imageUrl) return null; // malformed image fails the payload
+      images.push({
+        id: imageId,
+        imageUrl,
+        altText: optionalText(image.altText, MAX_TEXT_LENGTH),
+        caption: optionalText(image.caption, MAX_TEXT_LENGTH),
+        sortOrder: optionalCount(image.sortOrder, 1_000_000) ?? 0,
+      });
+    }
   }
   let tags: string[] | undefined;
   if (Array.isArray(source.tags)) {
     const parsed = source.tags.map((tag) => optionalText(tag, MAX_TAG_LENGTH)).filter((tag): tag is string => tag != null);
     tags = parsed.length > 0 ? parsed : undefined;
   }
-  return { id, text, type, difficulty: optionalText(source.difficulty, MAX_TYPE_LENGTH), tags, options };
+  return {
+    id,
+    text,
+    textHtml: optionalText(source.textHtml, MAX_HTML_LENGTH),
+    type,
+    difficulty: optionalText(source.difficulty, MAX_TYPE_LENGTH),
+    year: optionalCount(source.year, 9_999),
+    tags,
+    paragraphTag: optionalText(source.paragraphTag, MAX_TEXT_LENGTH),
+    reference: optionalText(source.reference, MAX_TEXT_LENGTH),
+    explanation: optionalText(source.explanation, MAX_TEXT_LENGTH),
+    explanationHtml: optionalText(source.explanationHtml, MAX_HTML_LENGTH),
+    matching,
+    options,
+    images,
+    omittedImageCount: optionalCount(source.omittedImageCount, 1_000),
+  };
 }
 
 /**

@@ -93,7 +93,7 @@ public sealed class OfflineAuditProducerPostgresIntegrationTests
         cache.Setup(service => service.SetAsync(It.IsAny<string>(), It.IsAny<Dictionary<Guid, string>>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         cache.Setup(service => service.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var audit = new SecurityService(db, cache.Object, batch, correlation, configuration);
-        var handler = new OfflineHandlers(db, new UnitOfWork(db), cache.Object, configuration, new OfflinePackageLifecycleService(db, new OfflinePackageCryptoService(configuration)), audit);
+        var handler = new OfflineHandlers(db, new UnitOfWork(db), cache.Object, configuration, new OfflinePackageLifecycleService(db, new OfflinePackageCryptoService(configuration)), audit, new TestPresignedUrlService());
         return new OfflineFixture(db, options, student, subject, handler, batch, correlation, installationId, devicePublicKeySpki);
     }
 

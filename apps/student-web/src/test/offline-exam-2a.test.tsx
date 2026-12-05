@@ -64,6 +64,150 @@ function readyPayloadJson(payloadOverrides: Record<string, unknown> = {}): strin
   });
 }
 
+// ---- F3 (contentVersion 2) — the content-complete camelCase payload fixtures ----
+const MULTI_QUESTION_ID = '22222222-3333-4444-8555-666666666666';
+const MATCH_QUESTION_ID = '33333333-4444-5555-8666-777777777777';
+const ESSAY_QUESTION_ID = '44444444-5555-6666-8777-888888888888';
+const OMITTED_QUESTION_ID = '55555555-6666-7777-8888-999999999999';
+const MULTI_OPTION_A = 'aaaa1111-2222-4333-8444-555555555555';
+const MULTI_OPTION_B = 'bbbb2222-3333-4444-8555-666666666666';
+const MULTI_OPTION_C = 'cccc3333-4444-5555-8666-777777777777';
+const OMITTED_OPTION_A = 'dddd4444-5555-6666-8777-888888888888';
+const OMITTED_OPTION_B = 'eeee5555-6666-7777-8888-999999999999';
+const IMAGE_ID = 'ffff6666-7777-8888-9999-000000000000';
+const OPTION_IMAGE_URL = 'data:image/png;base64,QUJD';
+const QUESTION_IMAGE_URL = 'data:image/png;base64,iVBORw0KGgo=';
+
+/** The full contentVersion-2 question set — one question per payload type. */
+function v2Questions(): unknown[] {
+  return [
+    {
+      // Mcq — every content field the server freezes in contentVersion 2.
+      id: QUESTION_ID,
+      text: 'ما هو العرض الكلاسيكي لاحتشاء العضلة القلبية؟',
+      textHtml: '<p>ما هو العرض الكلاسيكي لاحتشاء العضلة القلبية؟</p>',
+      type: 'Mcq',
+      difficulty: 'Medium',
+      year: 2024,
+      tags: ['cardiology'],
+      paragraphTag: 'فسيولوجيا القلب',
+      reference: 'Guyton — الفصل 9',
+      explanation: 'الألم الصدري الضاغط هو العرض الكلاسيكي لاحتشاء العضلة القلبية.',
+      explanationHtml: '<p>الألم الصدري الضاغط هو العرض الكلاسيكي.</p>',
+      matching: null,
+      options: [
+        { id: OPTION_A, letter: 'A', text: 'ألم صدري ضاغط', textHtml: '<p>ألم صدري ضاغط</p>', imageUrl: OPTION_IMAGE_URL },
+        { id: OPTION_B, letter: 'B', text: 'طنين في الأذن', textHtml: null, imageUrl: null },
+      ],
+      images: [
+        { id: IMAGE_ID, imageUrl: QUESTION_IMAGE_URL, altText: 'مخطط القلب الكهربائي', caption: 'الشكل 1', sortOrder: 0 },
+      ],
+      omittedImageCount: 0,
+    },
+    {
+      // MultipleSelect — the checkbox set + its full-set hint.
+      id: MULTI_QUESTION_ID,
+      text: 'ما هي الأدوية التي تُعطى قبل القسطرة؟',
+      type: 'MultipleSelect',
+      difficulty: 'Hard',
+      year: 2023,
+      tags: ['pharmacology'],
+      paragraphTag: null,
+      reference: null,
+      explanation: 'الأسبرين والكلوبيدوغريل معاً قبل القسطرة.',
+      explanationHtml: null,
+      matching: null,
+      options: [
+        { id: MULTI_OPTION_A, letter: 'A', text: 'الأسبرين', textHtml: null, imageUrl: null },
+        { id: MULTI_OPTION_B, letter: 'B', text: 'الكلوبيدوغريل', textHtml: null, imageUrl: null },
+        { id: MULTI_OPTION_C, letter: 'C', text: 'الميتفورمين', textHtml: null, imageUrl: null },
+      ],
+      images: [],
+      omittedImageCount: 0,
+    },
+    {
+      // Matching — options may be EMPTY; the board is the answer surface.
+      id: MATCH_QUESTION_ID,
+      text: 'صل كل عضلة بعصبها.',
+      type: 'Matching',
+      difficulty: 'Medium',
+      year: 2022,
+      tags: ['anatomy'],
+      paragraphTag: null,
+      reference: 'مرجع التشريح',
+      explanation: 'كل عضلة تُعصَّب من العصب المقابل لها.',
+      explanationHtml: null,
+      matching: {
+        prompts: [
+          { id: 'p1', text: 'العضلة الدائرية للفم', sortOrder: 0 },
+          { id: 'p2', text: 'العضلة الهرمية', sortOrder: 1 },
+        ],
+        targets: [
+          { id: 't1', text: 'العصب الوجهي', sortOrder: 0 },
+          { id: 't2', text: 'العصب مثلث التوائم', sortOrder: 1 },
+        ],
+        allowMultiMap: false,
+        promptNumbering: null,
+        targetNumbering: null,
+      },
+      options: [],
+      images: [],
+      omittedImageCount: 0,
+    },
+    {
+      // Essay — NO options are required (the free text is the answer).
+      id: ESSAY_QUESTION_ID,
+      text: 'اشرح الفيزيولوجيا المرضية للوذمة الرئوية.',
+      type: 'Essay',
+      difficulty: 'Hard',
+      year: 2024,
+      tags: ['physiology'],
+      paragraphTag: null,
+      reference: 'Guyton — الفصل 14',
+      explanation: 'ارتفاع الضغط الشعري الرئوي يدفع السوائل نحو الحيز البيني.',
+      explanationHtml: null,
+      matching: null,
+      options: [],
+      images: [],
+      omittedImageCount: 0,
+    },
+    {
+      // Mcq whose images the server OMITTED (unfetchable/oversized) — honest note.
+      id: OMITTED_QUESTION_ID,
+      text: 'سؤال لم تُدرج صوره دون اتصال.',
+      type: 'Mcq',
+      difficulty: 'Easy',
+      year: null,
+      tags: ['radiology'],
+      paragraphTag: null,
+      reference: null,
+      explanation: 'شرح مختصر لسؤال الصور المفقودة.',
+      explanationHtml: null,
+      matching: null,
+      options: [
+        { id: OMITTED_OPTION_A, letter: 'A', text: 'الاحتمال الأول', textHtml: null, imageUrl: null },
+        { id: OMITTED_OPTION_B, letter: 'B', text: 'الاحتمال الثاني', textHtml: null, imageUrl: null },
+      ],
+      images: [],
+      omittedImageCount: 2,
+    },
+  ];
+}
+
+function v2ReadyPayloadJson(payloadOverrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    phase: 'ready',
+    payload: {
+      packageId: PACKAGE_ID,
+      subjectIds: ['sub-1'],
+      expiresAt: '2027-01-01T00:00:00Z',
+      questions: v2Questions(),
+      pendingAnswers: [],
+      ...payloadOverrides,
+    },
+  });
+}
+
 // ---- sonner toast spy (hoisted so the page sees the mock) ----
 const { toastSuccessMock, toastErrorMock } = vi.hoisted(() => ({
   toastSuccessMock: vi.fn(),
@@ -175,11 +319,184 @@ describe('offline exam wrapper (native-offline-exam.ts)', () => {
       readyPayloadJson({                                  // malformed option (no text)
         questions: [{ id: QUESTION_ID, text: 'سؤال', type: 'Mcq', options: [{ id: OPTION_A, letter: 'A' }] }],
       }),
+      // F3 (contentVersion 2) — the per-type malformed matrix:
+      readyPayloadJson({                                  // missing question id
+        questions: [{ text: 'سؤال', type: 'Mcq', options: [{ id: OPTION_A, letter: 'A', text: 'x' }] }],
+      }),
+      readyPayloadJson({                                  // missing question text
+        questions: [{ id: QUESTION_ID, type: 'Mcq', options: [{ id: OPTION_A, letter: 'A', text: 'x' }] }],
+      }),
+      readyPayloadJson({                                  // Matching with < 2 prompts
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Matching', options: [],
+          matching: {
+            prompts: [{ id: 'p1', text: 'أ', sortOrder: 0 }],
+            targets: [{ id: 't1', text: 'ب', sortOrder: 0 }, { id: 't2', text: 'ج', sortOrder: 1 }],
+          },
+        }],
+      }),
+      readyPayloadJson({                                  // Matching with < 2 targets
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Matching', options: [],
+          matching: {
+            prompts: [{ id: 'p1', text: 'أ', sortOrder: 0 }, { id: 'p2', text: 'ب', sortOrder: 1 }],
+            targets: [{ id: 't1', text: 'ج', sortOrder: 0 }],
+          },
+        }],
+      }),
+      readyPayloadJson({                                  // Matching with a malformed item (no text)
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Matching', options: [],
+          matching: {
+            prompts: [{ id: 'p1', sortOrder: 0 }, { id: 'p2', text: 'ب', sortOrder: 1 }],
+            targets: [{ id: 't1', text: 'ج', sortOrder: 0 }, { id: 't2', text: 'د', sortOrder: 1 }],
+          },
+        }],
+      }),
+      readyPayloadJson({                                  // Matching question with NO board
+        questions: [{ id: QUESTION_ID, text: 'سؤال', type: 'Matching', options: [] }],
+      }),
+      readyPayloadJson({                                  // Matching with a junk board
+        questions: [{ id: QUESTION_ID, text: 'سؤال', type: 'Matching', options: [], matching: { prompts: 'not-a-list' } }],
+      }),
+      readyPayloadJson({                                  // option image that is NOT an inlined data: URL
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Mcq',
+          options: [{ id: OPTION_A, letter: 'A', text: 'x', imageUrl: 'https://evil.example/pixel.png' }],
+        }],
+      }),
+      readyPayloadJson({                                  // question image that is NOT an inlined data: URL
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Mcq',
+          options: [{ id: OPTION_A, letter: 'A', text: 'x' }],
+          images: [{ id: IMAGE_ID, imageUrl: 'https://evil.example/x.png', sortOrder: 0 }],
+        }],
+      }),
+      readyPayloadJson({                                  // oversized inlined image (above the display cap)
+        questions: [{
+          id: QUESTION_ID, text: 'سؤال', type: 'Mcq',
+          options: [{ id: OPTION_A, letter: 'A', text: 'x' }],
+          images: [{ id: IMAGE_ID, imageUrl: `data:image/png;base64,${'A'.repeat(2_000_001)}`, sortOrder: 0 }],
+        }],
+      }),
     ];
     for (const raw of malformed) {
       installExamBridge({ getOfflineExamPayload: () => raw });
       expect(getOfflineExamPayload(), `payload must fail closed: ${raw.slice(0, 60)}`).toBeNull();
     }
+  });
+
+  it('parses a contentVersion-2 payload with every content field (Essay + Matching without options)', async () => {
+    installExamBridge({ getOfflineExamPayload: () => v2ReadyPayloadJson() });
+    const { getOfflineExamPayload } = await import('@/utils/native-offline-exam');
+    const result = getOfflineExamPayload();
+    expect(result).not.toBeNull();
+    expect(result!.phase).toBe('ready');
+    if (result!.phase !== 'ready') return;
+    const questions = result!.payload.questions;
+    expect(questions).toHaveLength(5);
+    // Mcq — every rich field survives validation (v1 fields stay pinned above).
+    expect(questions[0]).toMatchObject({
+      id: QUESTION_ID,
+      text: 'ما هو العرض الكلاسيكي لاحتشاء العضلة القلبية؟',
+      textHtml: '<p>ما هو العرض الكلاسيكي لاحتشاء العضلة القلبية؟</p>',
+      type: 'Mcq',
+      difficulty: 'Medium',
+      year: 2024,
+      tags: ['cardiology'],
+      paragraphTag: 'فسيولوجيا القلب',
+      reference: 'Guyton — الفصل 9',
+      explanation: 'الألم الصدري الضاغط هو العرض الكلاسيكي لاحتشاء العضلة القلبية.',
+      explanationHtml: '<p>الألم الصدري الضاغط هو العرض الكلاسيكي.</p>',
+      omittedImageCount: 0,
+    });
+    // The option carries its HTML + inlined image; JSON nulls stay absent keys.
+    expect(questions[0].options[0]).toEqual({
+      id: OPTION_A, letter: 'A', text: 'ألم صدري ضاغط',
+      textHtml: '<p>ألم صدري ضاغط</p>', imageUrl: OPTION_IMAGE_URL,
+    });
+    expect(questions[0].options[1]).toEqual({ id: OPTION_B, letter: 'B', text: 'طنين في الأذن' });
+    // The question image rides with its accessibility + caption metadata.
+    expect(questions[0].images).toEqual([
+      { id: IMAGE_ID, imageUrl: QUESTION_IMAGE_URL, altText: 'مخطط القلب الكهربائي', caption: 'الشكل 1', sortOrder: 0 },
+    ]);
+    // MultipleSelect — a plain choice question with the set semantics.
+    expect(questions[1]).toMatchObject({ id: MULTI_QUESTION_ID, type: 'MultipleSelect' });
+    expect(questions[1].options).toHaveLength(3);
+    // Matching — EMPTY options are valid; the board is the STUDENT surface.
+    expect(questions[2]).toMatchObject({ id: MATCH_QUESTION_ID, type: 'Matching', options: [] });
+    expect(questions[2].matching).toEqual({
+      prompts: [
+        { id: 'p1', text: 'العضلة الدائرية للفم', sortOrder: 0 },
+        { id: 'p2', text: 'العضلة الهرمية', sortOrder: 1 },
+      ],
+      targets: [
+        { id: 't1', text: 'العصب الوجهي', sortOrder: 0 },
+        { id: 't2', text: 'العصب مثلث التوائم', sortOrder: 1 },
+      ],
+      allowMultiMap: false,
+    });
+    // Essay — NO options required (the free text is the answer).
+    expect(questions[3]).toMatchObject({
+      id: ESSAY_QUESTION_ID, type: 'Essay', options: [],
+      explanation: 'ارتفاع الضغط الشعري الرئوي يدفع السوائل نحو الحيز البيني.',
+    });
+    // omittedImageCount > 0 survives (the page renders its honest note).
+    expect(questions[4]).toMatchObject({ id: OMITTED_QUESTION_ID, type: 'Mcq', omittedImageCount: 2 });
+  });
+
+  it('accepts a minimal Essay (no options at all) as a full ready payload', async () => {
+    installExamBridge({
+      getOfflineExamPayload: () =>
+        readyPayloadJson({
+          questions: [{ id: ESSAY_QUESTION_ID, text: 'اشرح الفيزيولوجيا المرضية للوذمة الرئوية.', type: 'Essay', options: [] }],
+        }),
+    });
+    const { getOfflineExamPayload } = await import('@/utils/native-offline-exam');
+    const result = getOfflineExamPayload();
+    expect(result).not.toBeNull();
+    expect(result!.phase).toBe('ready');
+    if (result!.phase !== 'ready') return;
+    expect(result!.payload.questions[0]).toMatchObject({ id: ESSAY_QUESTION_ID, type: 'Essay', options: [] });
+  });
+
+  it('never forwards a smuggled pairs grading map inside matching', async () => {
+    installExamBridge({
+      getOfflineExamPayload: () =>
+        readyPayloadJson({
+          questions: [{
+            id: MATCH_QUESTION_ID, text: 'صل كل عضلة بعصبها.', type: 'Matching', options: [],
+            matching: {
+              prompts: [{ id: 'p1', text: 'أ', sortOrder: 0 }, { id: 'p2', text: 'ب', sortOrder: 1 }],
+              targets: [{ id: 't1', text: 'ج', sortOrder: 0 }, { id: 't2', text: 'د', sortOrder: 1 }],
+              allowMultiMap: false,
+              // A hostile grading map must never reach the page.
+              pairs: { p1: 't1', p2: 't2' },
+            },
+          }],
+        }),
+    });
+    const { getOfflineExamPayload } = await import('@/utils/native-offline-exam');
+    const result = getOfflineExamPayload();
+    expect(result).not.toBeNull();
+    expect(result!.phase).toBe('ready');
+    if (result!.phase !== 'ready') return;
+    const matching = result!.payload.questions[0].matching!;
+    // Only the four student-facing fields are copied through — never a pairs map.
+    expect(matching).not.toHaveProperty('pairs');
+    expect(Object.keys(matching)).not.toContain('pairs');
+    expect(matching).toEqual({
+      prompts: [
+        { id: 'p1', text: 'أ', sortOrder: 0 },
+        { id: 'p2', text: 'ب', sortOrder: 1 },
+      ],
+      targets: [
+        { id: 't1', text: 'ج', sortOrder: 0 },
+        { id: 't2', text: 'د', sortOrder: 1 },
+      ],
+      allowMultiMap: false,
+    });
+    expect(JSON.stringify(matching)).not.toContain('pairs');
   });
 
   it('treats a throwing bridge as absent (never propagates)', async () => {
@@ -345,5 +662,146 @@ describe('OfflineExamPage', () => {
     expect(denied).toHaveTextContent('تعذر فتح الامتحان دون اتصال.');
     expect(screen.queryByTestId('offline-exam-list')).not.toBeInTheDocument();
     expect(screen.queryByTestId('offline-exam-loading')).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------
+// 3) OfflineExamPage — contentVersion 2 (F3): every question type renders,
+//     per-type capture state, omitted-image notes, explanation gating.
+// ---------------------------------------------------------------------
+describe('OfflineExamPage — contentVersion 2 (F3)', () => {
+  it('renders every question type: matching board, essay textarea, multi-select checkboxes + full-set hint, images with alt text', async () => {
+    const captureSpy = vi.fn(() => 'recorded');
+    installExamBridge({ getOfflineExamPayload: () => v2ReadyPayloadJson(), captureOfflineAnswer: captureSpy });
+    renderPage();
+    await screen.findByTestId('offline-exam-list');
+
+    // Matching — the shared board replaces the options list.
+    expect(screen.getByTestId(`offline-exam-matching-${MATCH_QUESTION_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId('offline-exam-matching-prompt-p1')).toHaveTextContent('العضلة الدائرية للفم');
+    expect(screen.getByTestId('offline-exam-matching-target-t1')).toHaveTextContent('العصب الوجهي');
+
+    // Essay — the shared row's textarea (no options needed at all).
+    expect(screen.getByTestId(`offline-exam-essay-${ESSAY_QUESTION_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('اكتب إجابتك:')).toBeInTheDocument();
+
+    // MultipleSelect — checkbox roles + the row's full-set hint.
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`)).toHaveAttribute('role', 'checkbox');
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_B}`)).toHaveAttribute('role', 'checkbox');
+    expect(screen.getByText('يمكن اختيار أكثر من إجابة — تُصحَّح بالمطابقة الكاملة.')).toBeInTheDocument();
+
+    // Images — the inlined data: URL grid with its accessibility text.
+    const image = screen.getByAltText('مخطط القلب الكهربائي');
+    expect(image).toHaveAttribute('src', QUESTION_IMAGE_URL);
+
+    // Paragraph grouping chip rides the row header.
+    expect(screen.getByText('فسيولوجيا القلب')).toBeInTheDocument();
+
+    // The omitted-images honesty note (and ONLY on that question).
+    expect(screen.getByTestId(`offline-exam-omitted-images-${OMITTED_QUESTION_ID}`))
+      .toHaveTextContent('بعض الصور غير متاحة دون اتصال');
+    expect(screen.queryByTestId(`offline-exam-omitted-images-${QUESTION_ID}`)).not.toBeInTheDocument();
+
+    // Explanations are NOT rendered before the exam is submitted.
+    expect(screen.queryByTestId(`offline-exam-explanation-${QUESTION_ID}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`offline-exam-explanation-${ESSAY_QUESTION_ID}`)).not.toBeInTheDocument();
+    expect(screen.queryByText('الألم الصدري الضاغط هو العرض الكلاسيكي لاحتشاء العضلة القلبية.')).not.toBeInTheDocument();
+  });
+
+  it('MultipleSelect captures the full set in state; the bridge records its first element per toggle', async () => {
+    const captureSpy = vi.fn<(questionId: string, optionId: string, durationSeconds: number) => string>(() => 'recorded');
+    installExamBridge({ getOfflineExamPayload: () => v2ReadyPayloadJson(), captureOfflineAnswer: captureSpy });
+    renderPage();
+    await screen.findByTestId('offline-exam-list');
+
+    fireEvent.click(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`));
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`)).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_B}`)).toHaveAttribute('aria-checked', 'false');
+
+    // The second toggle keeps BOTH checkboxes interactive + checked (the set).
+    fireEvent.click(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_B}`));
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`)).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_B}`)).toHaveAttribute('aria-checked', 'true');
+
+    // The single-optionId bridge records the FIRST element of the current set.
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    expect(captureSpy.mock.calls[0][0]).toBe(MULTI_QUESTION_ID);
+    expect(captureSpy.mock.calls[0][1]).toBe(MULTI_OPTION_A);
+    expect(captureSpy.mock.calls[1][0]).toBe(MULTI_QUESTION_ID);
+    expect(captureSpy.mock.calls[1][1]).toBe(MULTI_OPTION_A); // the set is [A, B]
+
+    // Untoggling the first element shifts the captured id to the new first element.
+    fireEvent.click(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`));
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_A}`)).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByTestId(`offline-exam-option-${MULTI_OPTION_B}`)).toHaveAttribute('aria-checked', 'true');
+    expect(captureSpy).toHaveBeenCalledTimes(3);
+    expect(captureSpy.mock.calls[2][1]).toBe(MULTI_OPTION_B);
+  });
+
+  it('Essay capture is the structured local draft — no fake optionId is recorded', async () => {
+    const captureSpy = vi.fn(() => 'recorded');
+    installExamBridge({ getOfflineExamPayload: () => v2ReadyPayloadJson(), captureOfflineAnswer: captureSpy });
+    renderPage();
+    await screen.findByTestId('offline-exam-list');
+
+    const essay = screen.getByTestId(`offline-exam-essay-${ESSAY_QUESTION_ID}`) as HTMLTextAreaElement;
+    fireEvent.change(essay, { target: { value: 'ارتفاع الضغط الشعري الرئوي يدفع السوائل نحو الحيز البيني.' } });
+    expect((screen.getByTestId(`offline-exam-essay-${ESSAY_QUESTION_ID}`) as HTMLTextAreaElement).value)
+      .toBe('ارتفاع الضغط الشعري الرئوي يدفع السوائل نحو الحيز البيني.');
+    // The draft counts as answered in the progress meter…
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1');
+    // …but the single-optionId capture method NEVER receives prose.
+    expect(captureSpy).not.toHaveBeenCalled();
+  });
+
+  it('Matching pairing captures the first selected target and renders the submitted chip', async () => {
+    const captureSpy = vi.fn<(questionId: string, optionId: string, durationSeconds: number) => string>(() => 'recorded');
+    installExamBridge({ getOfflineExamPayload: () => v2ReadyPayloadJson(), captureOfflineAnswer: captureSpy });
+    renderPage();
+    await screen.findByTestId('offline-exam-list');
+
+    // Click-then-click pairing (the keyboard-equivalent path of the board).
+    fireEvent.click(screen.getByTestId('offline-exam-matching-target-t1'));
+    fireEvent.click(screen.getByTestId('offline-exam-matching-pairzone-p1'));
+
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect(captureSpy.mock.calls[0][0]).toBe(MATCH_QUESTION_ID);
+    expect(captureSpy.mock.calls[0][1]).toBe('t1');
+    expect(captureSpy.mock.calls[0][2]).toBeGreaterThanOrEqual(0);
+    // The pairing renders + counts as answered.
+    expect(screen.getByTestId('offline-exam-matching-submitted-p1')).toHaveTextContent('العصب الوجهي');
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1');
+    // The board stays interactive for the remaining prompt (no lock after one pair).
+    fireEvent.click(screen.getByTestId('offline-exam-matching-target-t2'));
+    fireEvent.click(screen.getByTestId('offline-exam-matching-pairzone-p2'));
+    expect(screen.getByTestId('offline-exam-matching-submitted-p2')).toHaveTextContent('العصب مثلث التوائم');
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    expect(captureSpy.mock.calls[1][1]).toBe('t1'); // the FIRST selected target stays the captured one
+  });
+
+  it('reveals the per-question explanation + reference only after the sync settles', async () => {
+    let syncStatus = 'submitting';
+    installExamBridge({
+      getOfflineExamPayload: () => v2ReadyPayloadJson(),
+      submitOfflineExam: () => { syncStatus = 'synced'; return 'submitting'; },
+      getOfflineExamSyncStatus: () => syncStatus,
+    });
+    renderPage();
+    await screen.findByTestId('offline-exam-list');
+    // Before submit — nothing (the explanation never ships pre-submit UI).
+    expect(screen.queryByTestId(`offline-exam-explanation-${QUESTION_ID}`)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('offline-exam-submit'));
+    fireEvent.click(screen.getByTestId('offline-exam-submit-final'));
+    await screen.findByTestId('offline-exam-result', {}, { timeout: 4000 });
+
+    // After the sync settles — every question carries its collapsed explanation.
+    const details = screen.getByTestId(`offline-exam-explanation-${QUESTION_ID}`) as HTMLDetailsElement;
+    expect(details).toBeInTheDocument();
+    expect(details).toHaveTextContent('الألم الصدري الضاغط هو العرض الكلاسيكي لاحتشاء العضلة القلبية.');
+    expect(details).toHaveTextContent('المرجع: Guyton — الفصل 9');
+    expect(screen.getByTestId(`offline-exam-explanation-${ESSAY_QUESTION_ID}`)).toBeInTheDocument();
+    // The exam itself stays browsable.
+    expect(screen.getByTestId('offline-exam-list')).toBeInTheDocument();
   });
 });

@@ -22,4 +22,17 @@ public interface IPresignedUrlService
     /// value — resolution must never fail a read request.
     /// </summary>
     Task<string?> ResolveImageUrlAsync(string? storedValue, CancellationToken ct = default);
+
+    /// <summary>
+    /// F3 (2026-12) — fetches the raw bytes of a stored image reference for offline
+    /// inlining (the offline package must render images with NO network, so presigned
+    /// URLs — which expire — are useless inside the envelope). Returns null when the
+    /// reference cannot be fetched, is not an image (unknown MIME), or exceeds
+    /// <paramref name="maxBytes"/>: inlining degrades to OMITTING that image, never to
+    /// failing the package download.
+    /// </summary>
+    Task<OfflineImageBytes?> FetchImageBytesAsync(string? storedValue, long maxBytes, CancellationToken ct = default);
 }
+
+/// <summary>The fetched image: bytes + resolved MIME type (both required for a data: URL).</summary>
+public sealed record OfflineImageBytes(byte[] Bytes, string MediaType);
