@@ -60,7 +60,8 @@
     <string name="offline_exam_matching_choose">Choose…</string>
     <string name="offline_exam_image_unavailable">Could not display a question image.</string>
     <string name="offline_exam_omitted_images_fmt">%1$d image(s) were omitted to keep the package small.</string>
-    <string name="offline_exam_explanations_title">Explanations (after finishing)</string>
+<string name="offline_exam_omitted_images_package_fmt">Incomplete content: %1$d image(s) could not be included in this package (unfetchable or over the inline cap) — the affected questions note each omission.</string>
+        <string name="offline_exam_explanations_title">Explanations (after finishing)</string>
     <string name="offline_exam_retry_sync">Retry sync</string>
     <!-- Batch 4: encrypted media cache — offline catalog + native viewers. -->
     <string name="shell_offline_catalog">Offline mode (saved content)</string>

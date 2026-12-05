@@ -174,29 +174,42 @@ public class OfflineHandlers :
     /// reference, paragraph tag, year, and the question images INLINED as data:
     /// URLs so they render offline. Option correctness and CorrectAnswer are NEVER
     /// serialized. Images are deduplicated per package (one fetch per distinct
-    /// reference) and bounded (per-image 1 MiB, per-question 2 MiB, per-package
-    /// 8 MiB raw bytes): an unfetchable/oversized image is OMITTED and counted in
-    /// OmittedImageCount — a missing image must never fail a whole valid package.
+    /// reference — the fetch cache serves question AND option images) and bounded
+    /// (per-image 1 MiB, per-question 2 MiB, per-package 8 MiB raw bytes, debited
+    /// by EVERY embed — question images AND option images): an unfetchable or
+    /// oversized image of either kind is OMITTED and counted in OmittedImageCount
+    /// (the count covers option images too — an omission is never silent), and the
+    /// package never fails because of a missing image. The CLIENT surfaces the
+    /// per-question count and the package-level aggregate (the sum) honestly, so
+    /// a package with omissions is never presented as content-complete.
     /// </summary>
     private async Task<List<OfflineQuestionDto>> BuildContentCompleteQuestionsAsync(List<Question> questions, CancellationToken ct)
     {
         // Deduplicate image fetches per package: the same reference (question image
-        // or option image) is fetched and inlined exactly once.
+        // or option image) is fetched once; every EMBED still debits the budgets.
         var inlineCache = new Dictionary<string, string?>();
 
-        async Task<string?> InlineDataUrlAsync(string? reference)
+        var packageImageBudget = MaxImageBytesPerPackage;
+
+        async Task<string?> InlineDataUrlAsync(string? reference, long budget)
         {
             if (string.IsNullOrWhiteSpace(reference)) return null;
             if (inlineCache.TryGetValue(reference, out var cached)) return cached;
-            var fetched = await _presignedUrls.FetchImageBytesAsync(reference, MaxImageBytes, ct);
+            var fetchCap = Math.Min(budget, MaxImageBytes);
+            var fetched = await _presignedUrls.FetchImageBytesAsync(reference, fetchCap, ct);
             var dataUrl = fetched is null
                 ? null
                 : $"data:{fetched.MediaType};base64,{Convert.ToBase64String(fetched.Bytes)}";
-            inlineCache[reference] = dataUrl;
+            // Only FULL-cap fetch results are cacheable: a null produced by a
+            // budget-shrunk cap is a budget artifact, not a property of the
+            // reference — a later embed with a fresh budget must re-fetch.
+            if (fetchCap == MaxImageBytes)
+            {
+                inlineCache[reference] = dataUrl;
+            }
             return dataUrl;
         }
 
-        var packageImageBudget = MaxImageBytesPerPackage;
         var result = new List<OfflineQuestionDto>(questions.Count);
         foreach (var q in questions)
         {
@@ -207,15 +220,13 @@ public class OfflineHandlers :
             foreach (var image in q.Images.OrderBy(i => i.SortOrder))
             {
                 var budget = Math.Min(questionImageBudget, packageImageBudget);
-                var fetched = await _presignedUrls.FetchImageBytesAsync(image.ImageUrl, Math.Min(budget, MaxImageBytes), ct);
-                if (fetched is null || fetched.Bytes.Length == 0 || fetched.Bytes.Length > budget)
+                var dataUrl = await InlineDataUrlAsync(image.ImageUrl, budget);
+                // A cached fetch is bounded by MaxImageBytes at fetch time; the
+                // EMBED must still fit the remaining per-question/package budget.
+                if (!TryEmbedInlineImage(dataUrl, budget, images, image, ref questionImageBudget, ref packageImageBudget))
                 {
                     omittedImageCount++;
-                    continue;
                 }
-                questionImageBudget -= fetched.Bytes.Length;
-                packageImageBudget -= fetched.Bytes.Length;
-                images.Add(new OfflineImageDto(image.Id.ToString(), $"data:{fetched.MediaType};base64,{Convert.ToBase64String(fetched.Bytes)}", image.AltText, image.Caption, image.SortOrder));
             }
 
             OfflineMatchingDto? matching = null;
@@ -247,12 +258,32 @@ public class OfflineHandlers :
             var optionDtos = new List<OfflineOptionDto>();
             foreach (var option in q.Options.OrderBy(o => o.SortOrder))
             {
+                // F3 — option images ride the SAME bounded inline pipeline as question
+                // images: budgeted per question/package (every embed debits), fetched
+                // once per reference, and an unfetchable/oversized option image is
+                // COUNTED in OmittedImageCount — never a silent null.
+                string? optionImageUrl = null;
+                if (!string.IsNullOrWhiteSpace(option.ImageUrl))
+                {
+                    var budget = Math.Min(questionImageBudget, packageImageBudget);
+                    var dataUrl = await InlineDataUrlAsync(option.ImageUrl, budget);
+                    if (dataUrl is null || !TryMeasureInlineBytes(dataUrl, out var rawBytes) || rawBytes <= 0 || rawBytes > budget)
+                    {
+                        omittedImageCount++;
+                    }
+                    else
+                    {
+                        questionImageBudget -= rawBytes;
+                        packageImageBudget -= rawBytes;
+                        optionImageUrl = dataUrl;
+                    }
+                }
                 optionDtos.Add(new OfflineOptionDto(
                     option.Id,
                     option.OptionLetter,
                     option.Text,
                     option.TextHtml,
-                    option.ImageUrl is null ? null : await InlineDataUrlAsync(option.ImageUrl)));
+                    optionImageUrl));
             }
 
             result.Add(new OfflineQuestionDto(
@@ -273,6 +304,36 @@ public class OfflineHandlers :
                 omittedImageCount));
         }
         return result;
+    }
+
+    /// <summary>F3 — embeds one inline question image into the payload when it fits the remaining budgets; false → omit + count.</summary>
+    private static bool TryEmbedInlineImage(
+        string? dataUrl,
+        long budget,
+        List<OfflineImageDto> images,
+        QuestionImage image,
+        ref long questionImageBudget,
+        ref long packageImageBudget)
+    {
+        if (dataUrl is null || !TryMeasureInlineBytes(dataUrl, out var rawBytes) || rawBytes <= 0 || rawBytes > budget)
+            return false;
+        questionImageBudget -= rawBytes;
+        packageImageBudget -= rawBytes;
+        images.Add(new OfflineImageDto(image.Id.ToString(), dataUrl, image.AltText, image.Caption, image.SortOrder));
+        return true;
+    }
+
+    /// <summary>F3 — measures the raw byte count of a data: URL (the pre-base64 payload length).</summary>
+    private static bool TryMeasureInlineBytes(string dataUrl, out long rawBytes)
+    {
+        rawBytes = 0;
+        if (string.IsNullOrWhiteSpace(dataUrl)) return false;
+        var comma = dataUrl.IndexOf(',', StringComparison.Ordinal);
+        if (comma < 0 || !dataUrl.StartsWith("data:", StringComparison.Ordinal)) return false;
+        var base64 = dataUrl[(comma + 1)..];
+        // Base64 decodes to ~3 bytes per 4 characters (padding-tolerant).
+        rawBytes = base64.Length / 4 * 3 - (base64.EndsWith("==", StringComparison.Ordinal) ? 2 : base64.EndsWith("=", StringComparison.Ordinal) ? 1 : 0);
+        return rawBytes >= 0;
     }
 
     private async Task BindOfflinePackagePublicKeyAsync(Guid studentId, string? installationId, string? publicKeySpki, CancellationToken ct)

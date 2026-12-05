@@ -43,6 +43,7 @@ public record OfflineQuestionDto(
     OfflineMatchingDto? Matching,
     List<OfflineOptionDto> Options,
     List<OfflineImageDto> Images,
+    /// <summary>Question AND option images omitted (unfetchable/over-cap) — never silent; the client surfaces the sum as package incompleteness.</summary>
     int OmittedImageCount
 );
 

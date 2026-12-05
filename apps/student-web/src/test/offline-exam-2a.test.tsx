@@ -697,9 +697,12 @@ describe('OfflineExamPage — contentVersion 2 (F3)', () => {
     // Paragraph grouping chip rides the row header.
     expect(screen.getByText('فسيولوجيا القلب')).toBeInTheDocument();
 
-    // The omitted-images honesty note (and ONLY on that question).
+    // The omitted-images honesty note — with the per-question count (F3), and
+    // the PACKAGE-level incompleteness banner (sum = 2).
     expect(screen.getByTestId(`offline-exam-omitted-images-${OMITTED_QUESTION_ID}`))
-      .toHaveTextContent('بعض الصور غير متاحة دون اتصال');
+      .toHaveTextContent('صور غير متاحة دون اتصال (2)');
+    expect(screen.getByTestId('offline-exam-omitted-images-package'))
+      .toHaveTextContent('محتوى غير مكتمل: لم تُرفق 2');
     expect(screen.queryByTestId(`offline-exam-omitted-images-${QUESTION_ID}`)).not.toBeInTheDocument();
 
     // Explanations are NOT rendered before the exam is submitted.

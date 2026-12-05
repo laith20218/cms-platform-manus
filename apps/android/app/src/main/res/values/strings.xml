@@ -60,7 +60,8 @@
     <string name="offline_exam_matching_choose">اختر…</string>
     <string name="offline_exam_image_unavailable">تعذر عرض صورة السؤال.</string>
     <string name="offline_exam_omitted_images_fmt">لم تُرفق %1$d صورة لضيق المساحة.</string>
-    <string name="offline_exam_explanations_title">التفسيرات (بعد إنهاء الامتحان)</string>
+<string name="offline_exam_omitted_images_package_fmt">محتوى غير مكتمل: لم تُرفق %1$d صورة/صور ضمن الحزمة (تعذّر جلبها أو تجاوزت الحد الحجمي) — الأسئلة متاحة، والصور الناقصة مُشار إليها تحت كل سؤال.</string>
+        <string name="offline_exam_explanations_title">التفسيرات (بعد إنهاء الامتحان)</string>
     <string name="offline_exam_retry_sync">إعادة محاولة المزامنة</string>
     <!-- Batch 4: encrypted media cache — offline catalog «وضع بدون إنترنت» + native viewers. -->
     <string name="shell_offline_catalog">وضع بدون إنترنت (المحتوى المحفوظ)</string>

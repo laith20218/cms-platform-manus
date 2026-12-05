@@ -65,6 +65,8 @@ const SYNC_TIMEOUT_MS = 60_000;
 const DENY_MESSAGES: Record<string, string> = {
   denied_session: 'الجلسة غير متاحة؛ لا يمكن فتح محتوى Offline محمي.',
   denied_package: 'تم رفض الحزمة أو انتهت نافذة الاستخدام المسموح بها.',
+  denied_clock: 'تعذّر التحقق من نافذة صلاحية الحزمة (الوقت غير الموثوق).',
+  unsupported_version: 'إصدار حزمة غير مدعوم — حدّث التطبيق.',
   absent: 'لا توجد حزمة محفوظة بهذا المعرف.',
 };
 
@@ -532,6 +534,15 @@ export default function OfflineExamPage() {
 
   if (!payload || payload.questions.length === 0) return null;
 
+  // F3 — the package-level incompleteness aggregate: the sum of every
+  // question's omittedImageCount (question AND option images the server
+  // could not inline). Surfaced as a FIRST-CLASS banner — a package with
+  // omitted required images is never presented as content-complete.
+  const packageOmittedImageCount = payload.questions.reduce(
+    (sum, question) => sum + (question.omittedImageCount ?? 0),
+    0,
+  );
+
   const rowData = (question: OfflineExamQuestionPayload, index: number): QuestionRowData => ({
     id: question.id,
     // «السؤال N من M» rides every row header (the shared row renders it), while
@@ -592,6 +603,22 @@ export default function OfflineExamPage() {
           transition={{ duration: 0.3 }}
         />
       </div>
+
+      {/* F3 — the package-level incompleteness banner: the server omitted N
+          images (question or option) it could not inline. The package is NOT
+          content-complete; this is surfaced up-front, never silently. */}
+      {packageOmittedImageCount > 0 && (
+        <div
+          role="note"
+          data-testid="offline-exam-omitted-images-package"
+          className="flex items-start gap-2 rounded-2xl border border-[var(--c-warning-200)] bg-[var(--c-warning-50)] p-4 text-sm text-[var(--c-warning-700)]"
+        >
+          <ImageOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            محتوى غير مكتمل: لم تُرفق <strong lang="en">{packageOmittedImageCount}</strong> صورة/صور (تعذّر جلبها أو تجاوزت الحد الحجمي) — الأسئلة والإجابات متاحة، والصور الناقصة مُشار إليها تحت كل سؤال.
+          </span>
+        </div>
+      )}
 
       {/* Sync result banner (inline, honest per disposition). */}
       {resultMessage && (
@@ -677,7 +704,7 @@ export default function OfflineExamPage() {
                 className="flex items-center gap-1.5 pb-3 text-xs text-[var(--cms-text-muted)]"
               >
                 <ImageOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                بعض الصور غير متاحة دون اتصال
+                صور غير متاحة دون اتصال ({question.omittedImageCount})
               </p>
             )}
             {/* F3 — the post-submit explanation reveal. The shared row's feedback

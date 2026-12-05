@@ -76,6 +76,8 @@ class OfflineExamActivity : AppCompatActivity() {
     private lateinit var subjectId: UUID
     private var questions: List<OfflineQuestion> = emptyList()
     private var currentQuestionIndex = 0
+    /** F3 — package-level sum of every question's omittedImageCount (question AND option images). */
+    private var packageOmittedImageCount = 0
     private var examSubmitted = false
     /** The disposition of the last terminal submission (survives rotation in-memory only). */
     private var lastSyncDisposition: OfflineSyncDisposition? = null
@@ -179,6 +181,12 @@ class OfflineExamActivity : AppCompatActivity() {
                     }
                 } else {
                     questions = opened
+                    // F3 — the package-level incompleteness aggregate: the sum of
+                    // every question's omittedImageCount (question AND option
+                    // images). A package with omitted required images is never
+                    // presented as content-complete — the banner rides the first
+                    // question, the per-question notes carry the detail.
+                    packageOmittedImageCount = questions.sumOf { it.omittedImageCount }
                     currentQuestionIndex = currentQuestionIndex.coerceIn(0, questions.lastIndex)
                     // The encrypted store is the honest restore source: the recorded
                     // structured answers rebuild the radio pick, the checkbox set, the
@@ -207,6 +215,13 @@ class OfflineExamActivity : AppCompatActivity() {
         content.removeAllViews()
         status.text = getString(R.string.offline_exam_progress_fmt, currentQuestionIndex + 1, questions.size)
         content.addView(status)
+        if (currentQuestionIndex == 0 && packageOmittedImageCount > 0) {
+            content.addView(TextView(this).apply {
+                text = getString(R.string.offline_exam_omitted_images_package_fmt, packageOmittedImageCount)
+                textSize = 13f
+                setPadding(0, 12, 0, 12)
+            })
+        }
         content.addView(TextView(this).apply {
             text = question.text
             textSize = 18f

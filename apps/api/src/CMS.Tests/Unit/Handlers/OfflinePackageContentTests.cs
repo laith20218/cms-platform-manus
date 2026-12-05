@@ -331,10 +331,110 @@ public sealed class OfflinePackageContentTests
         firstUrl.Should().Be(secondUrl); // one fetch, one inline value, two questions
     }
 
+    [Fact]
+    public async Task OptionImageOmissions_AreCounted_NeverSilent()
+    {
+        // F3 — an option image the server cannot inline (unfetchable/over-cap)
+        // must be COUNTED in omittedImageCount, never a silent null: the owner
+        // rule forbids silently omitting required content while the package
+        // still reports success.
+        var admin = Guid.NewGuid();
+        var question = Question.Create("سؤال بصور خيارات", QuestionType.ImageBased, Guid.NewGuid(), null, Difficulty.Easy, new List<string>(), admin);
+        question.AddOption("خيار بصورة", true);
+        question.AddOption("خيار آخر", false);
+        question.UpdateExplanation("شرح");
+
+        var (handler, lifecycle, db, student, subject) = CreateHandler();
+        db.Entry(question).Property(q => q.SubjectId).CurrentValue = subject.Id;
+        question.Publish();
+        db.Questions.Add(question);
+        db.SaveChanges();
+        var option = db.Entry(question).Collection(q => q.Options).Query().OrderBy(o => o.SortOrder).First();
+        db.Entry(option).Property(o => o.ImageUrl).CurrentValue = $"questions/{TestOfflineImageService.TooBigMarker}.png";
+        db.SaveChanges();
+
+        await handler.Handle(new DownloadOfflinePackageCommand(student.Id, subject.Id, null, "installation-f3", "idem-f3"), CancellationToken.None);
+
+        using var document = JsonDocument.Parse(lifecycle.LastPlaintext!.Value.ToArray());
+        var shipped = document.RootElement[0];
+        shipped.GetProperty("omittedImageCount").GetInt32().Should().Be(1); // the OPTION image, counted
+        shipped.GetProperty("options")[0].GetProperty("imageUrl").ValueKind.Should().Be(JsonValueKind.Null); // honestly absent
+        shipped.GetProperty("options")[1].TryGetProperty("imageUrl", out _).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task OptionImages_DebitTheSharedQuestionAndPackageBudgets()
+    {
+        // F3 — option images ride the SAME per-question budget as question
+        // images: 900 KiB question image + 900 KiB option image + 900 KiB option
+        // image (each within the 1 MiB per-image cap, together 2.7 MiB > the
+        // 2 MiB per-question cap) → the LAST option image is omitted + counted,
+        // never silently embedded over cap.
+        const long imageBytes = 921_600; // 900 KiB, under the 1 MiB per-image cap
+        var admin = Guid.NewGuid();
+        var question = Question.Create("سؤال ميزانية الصور", QuestionType.ImageBased, Guid.NewGuid(), null, Difficulty.Easy, new List<string>(), admin);
+        question.AddOption("خيار بصورة", true);
+        question.AddOption("خيار آخر بصورة", false);
+        question.UpdateExplanation("شرح");
+
+        var (handler, lifecycle, db, student, subject) = CreateHandler();
+        db.Entry(question).Property(q => q.SubjectId).CurrentValue = subject.Id;
+        question.Publish();
+        db.Questions.Add(question);
+        db.QuestionImages.Add(QuestionImage.Create(question.Id, $"{TestOfflineImageService.SizedMarker}{imageBytes}.png"));
+        db.SaveChanges();
+        var options = db.Entry(question).Collection(q => q.Options).Query().OrderBy(o => o.SortOrder).ToList();
+        db.Entry(options[0]).Property(o => o.ImageUrl).CurrentValue = $"{TestOfflineImageService.SizedMarker}{imageBytes}.png";
+        db.Entry(options[1]).Property(o => o.ImageUrl).CurrentValue = $"{TestOfflineImageService.SizedMarker}{imageBytes}.png";
+        db.SaveChanges();
+
+        await handler.Handle(new DownloadOfflinePackageCommand(student.Id, subject.Id, null, "installation-f3", "idem-f3"), CancellationToken.None);
+
+        using var document = JsonDocument.Parse(lifecycle.LastPlaintext!.Value.ToArray());
+        var shipped = document.RootElement[0];
+        shipped.GetProperty("images").GetArrayLength().Should().Be(1); // the 900 KiB question image embedded
+        shipped.GetProperty("omittedImageCount").GetInt32().Should().Be(1); // the THIRD 900 KiB image over the remaining budget
+        // The FIRST option image fits the remaining 1.1 MiB budget and inlines…
+        shipped.GetProperty("options")[0].GetProperty("imageUrl").GetString().Should().StartWith("data:image/png;base64,");
+        // …the SECOND exhausts the budget → honestly null + counted above.
+        shipped.GetProperty("options")[1].GetProperty("imageUrl").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task OptionImage_InlinesAsDataUrl_WithinBudget()
+    {
+        // F3 — the positive path: an option image that fits inlines as a data: URL
+        // (embedded INSIDE the encrypted package payload — offline and encrypted).
+        var admin = Guid.NewGuid();
+        var question = Question.Create("سؤال صورة خيار سليمة", QuestionType.ImageBased, Guid.NewGuid(), null, Difficulty.Easy, new List<string>(), admin);
+        question.AddOption("خيار بصورة", true);
+        question.AddOption("خيار آخر", false);
+        question.UpdateExplanation("شرح");
+
+        var (handler, lifecycle, db, student, subject) = CreateHandler();
+        db.Entry(question).Property(q => q.SubjectId).CurrentValue = subject.Id;
+        question.Publish();
+        db.Questions.Add(question);
+        db.SaveChanges();
+        var option = db.Entry(question).Collection(q => q.Options).Query().OrderBy(o => o.SortOrder).First();
+        db.Entry(option).Property(o => o.ImageUrl).CurrentValue = "questions/inline-image.png";
+        db.SaveChanges();
+
+        await handler.Handle(new DownloadOfflinePackageCommand(student.Id, subject.Id, null, "installation-f3", "idem-f3"), CancellationToken.None);
+
+        using var document = JsonDocument.Parse(lifecycle.LastPlaintext!.Value.ToArray());
+        var shipped = document.RootElement[0];
+        shipped.GetProperty("omittedImageCount").GetInt32().Should().Be(0);
+        var optionUrl = shipped.GetProperty("options")[0].GetProperty("imageUrl").GetString();
+        optionUrl.Should().StartWith("data:image/png;base64,");
+    }
+
     // A tiny deterministic image service (no storage I/O in unit tests).
     private sealed class TestOfflineImageService : IPresignedUrlService
     {
         public const string TooBigMarker = "too-big";
+        /// "sized:<N>" — returns exactly N raw bytes (budget-accounting assertions).
+        public const string SizedMarker = "sized:";
 
         public Task<string> CreatePresignedUrlAsync(string objectKey, CancellationToken ct = default) =>
             Task.FromResult($"https://presigned.test/{objectKey}");
@@ -347,6 +447,14 @@ public sealed class OfflinePackageContentTests
             if (string.IsNullOrWhiteSpace(storedValue)) return Task.FromResult<OfflineImageBytes?>(null);
             if (storedValue.Contains(TooBigMarker, StringComparison.Ordinal))
                 return Task.FromResult<OfflineImageBytes?>(null); // over budget — omit
+            if (storedValue.Contains(SizedMarker, StringComparison.Ordinal) && storedValue.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                var digits = storedValue.Substring(storedValue.IndexOf(SizedMarker, StringComparison.Ordinal) + SizedMarker.Length);
+                digits = digits[..digits.IndexOf('.', StringComparison.Ordinal)];
+                var size = long.Parse(digits);
+                if (size > maxBytes) return Task.FromResult<OfflineImageBytes?>(null); // the bounded read refuses
+                return Task.FromResult<OfflineImageBytes?>(new OfflineImageBytes(new byte[size], "image/png"));
+            }
             if (!storedValue.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
                 return Task.FromResult<OfflineImageBytes?>(null); // not an inlineable image
             return Task.FromResult<OfflineImageBytes?>(new OfflineImageBytes(
