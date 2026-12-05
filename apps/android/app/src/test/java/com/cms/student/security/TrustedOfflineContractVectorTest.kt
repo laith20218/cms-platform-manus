@@ -42,6 +42,25 @@ class TrustedOfflineContractVectorTest {
         assertArrayEquals(Base64.getDecoder().decode(vector.expectedPlaintextBase64), plaintext)
     }
 
+    @Test fun `F11 negative vector - the current server output does NOT unwrap with MGF1-SHA-256`() {
+        // The pre-F11 parameter set (MGF1-SHA-256, what .NET OaepSHA256 produces)
+        // must fail on the CURRENT server's wrapped key: only the SHA-256 main +
+        // MGF1-SHA-1 contract decrypts (the cross-version compatibility F11 fixed).
+        val vector = vector(); val envelope = envelope(vector)
+        val revocations = CachedOfflineRevocationStatusProvider().apply { applyConfirmedStatus(envelope.manifest.packageId, RevocationStatus.ACTIVE) }
+        val wrongMgf1 = OfflinePackageVerifier(
+            true,
+            PinnedEcdsaManifestSignatureVerifier(vector.manifestSigningPublicKeySpkiBase64),
+            OpaqueKeyReleaseReceiptVerifier,
+            revocations,
+            WrongMgf1RsaPackageKeyProvider(vector.testOnlyDevicePrivateKeyPkcs8Base64)
+        )
+        assertNull(
+            "MGF1-SHA-256 must NOT unwrap the current server's wrapped key",
+            wrongMgf1.verifyAndDecrypt(envelope, envelope.manifest.userId, envelope.manifest.installationId, envelope.manifest.allowedSubjects.single(), envelope.manifest.issuedAt)
+        )
+    }
+
     @Test fun `trusted verifier fails closed for tampered signature or unknown revocation`() {
         val vector = vector(); val envelope = envelope(vector)
         val verifier = OfflinePackageVerifier(true, PinnedEcdsaManifestSignatureVerifier(vector.manifestSigningPublicKeySpkiBase64), OpaqueKeyReleaseReceiptVerifier, CachedOfflineRevocationStatusProvider(), TestRsaPackageKeyProvider(vector.testOnlyDevicePrivateKeyPkcs8Base64))
@@ -61,7 +80,26 @@ class TrustedOfflineContractVectorTest {
     }
 }
 
+/**
+ * F11 — the checked-in contract vector is produced by the CURRENT server
+ * (OfflinePackageCryptoService: RSA-OAEP SHA-256 main digest + MGF1-SHA-1 —
+ * the only MGF1 digest AndroidKeyStore supports across API 29-35). The JVM
+ * consumer mirrors the PRODUCTION AndroidKeystorePackageKeyProvider's exact
+ * parameter set; a stale vector wrapped with the pre-F11 MGF1-SHA-256 set
+ * would fail here loudly instead of validating a removed contract.
+ */
 private class TestRsaPackageKeyProvider(privateKeyPkcs8Base64: String) : PackageKeyProvider {
+    private val privateKey: PrivateKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(privateKeyPkcs8Base64)))
+    override fun withPackageKey(envelope: OfflinePackageEnvelope, use: (ByteArray) -> ByteArray): ByteArray? = runCatching {
+        val key = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").apply {
+            init(Cipher.DECRYPT_MODE, privateKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT))
+        }.doFinal(Base64.getUrlDecoder().decode(envelope.wrappedKeyBase64Url))
+        try { use(key) } finally { key.fill(0) }
+    }.getOrNull()
+}
+
+/** The NEGATIVE F11 vector: the pre-fix MGF1-SHA-256 unwrap must FAIL on the current server output. */
+private class WrongMgf1RsaPackageKeyProvider(privateKeyPkcs8Base64: String) : PackageKeyProvider {
     private val privateKey: PrivateKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(privateKeyPkcs8Base64)))
     override fun withPackageKey(envelope: OfflinePackageEnvelope, use: (ByteArray) -> ByteArray): ByteArray? = runCatching {
         val key = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").apply {
