@@ -367,11 +367,17 @@ class MediaCacheService(
             val bytes = downloadWithRotation(state, contentId)
             if (state.canceled) throw MediaDownloadCanceledException()
 
+            // Review finding 12: the entitlement expiry (a bounded network call
+            // when online) resolves BEFORE the monitor — never inside it, where
+            // it would block a concurrent wipe()/clearCache() for the HTTP
+            // timeout budget.
+            val entitlementExpiresAt = transport.currentEntitlementExpiresAt()
+
             // F7 remediation (M3): the index insert + trim + READY publish are
             // ATOMIC with wipe() under the service monitor, gated on the wipe
             // generation — a wipe racing this window rejects the entry instead
             // of resurrecting a ghost row after the wipe.
-            val accepted = commitEntryUnderWipeGuard(state, contentId, kind, hints, bytes)
+            val accepted = commitEntryUnderWipeGuard(state, contentId, kind, hints, bytes, entitlementExpiresAt)
             if (!accepted) {
                 runCatching { fileStore.delete(contentId) }
                 abandon(state, contentId, CacheStatus.CANCELED)
@@ -403,7 +409,14 @@ class MediaCacheService(
      * and answers CANCELED.
      */
     @Synchronized
-    private fun commitEntryUnderWipeGuard(state: DownloadState, contentId: String, kind: MediaKind, hints: Hints, bytes: Long): Boolean {
+    internal fun commitEntryUnderWipeGuard(
+        state: DownloadState,
+        contentId: String,
+        kind: MediaKind,
+        hints: Hints,
+        bytes: Long,
+        entitlementExpiresAt: Instant?,
+    ): Boolean {
         if (state.canceled) return false
         if (wipeGeneration != state.runWipeGeneration) return false
         val now = clock()
@@ -419,7 +432,7 @@ class MediaCacheService(
                 lastAccessAt = now,
                 displayName = hints.title?.takeIf { it.isNotBlank() },
                 subjectId = hints.subjectId?.takeIf { it.isNotBlank() },
-                entitlementExpiresAt = transport.currentEntitlementExpiresAt()
+                entitlementExpiresAt = entitlementExpiresAt
             )
         )
         return true
@@ -552,7 +565,7 @@ class MediaCacheService(
     // Hints parsing (lenient: garbage JSON degrades to empty hints, never fails)
     // =====================================================================
 
-    private data class Hints(val title: String?, val subjectId: String?)
+    internal data class Hints(val title: String?, val subjectId: String?)
 
     private fun parseHints(raw: String?): Hints = runCatching {
         if (raw.isNullOrBlank()) return Hints(null, null)

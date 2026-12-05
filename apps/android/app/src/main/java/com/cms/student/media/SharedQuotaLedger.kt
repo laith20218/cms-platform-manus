@@ -125,8 +125,11 @@ class QuotaCheckedDownloadOutput(
     }
 
     private inner class QuotaCheckedStream(target: OutputStream) : FilterOutputStream(target) {
+        /** Total bytes written through this stream so far. */
         private var staged = 0L
-        private var sinceRecheck = 0L
+
+        /** Bytes already reserved through the ledger (review finding 8: exact accounting — the pre-fix bookkeeping re-added the just-grown write every cycle and over-reserved by up to a buffer per recheck). */
+        private var reserved = 0L
 
         override fun write(b: Int) {
             write(byteArrayOf(b.toByte()), 0, 1)
@@ -134,16 +137,19 @@ class QuotaCheckedDownloadOutput(
 
         override fun write(source: ByteArray, offset: Int, length: Int) {
             if (length <= 0) return
-            // The very first staged byte triggers a growth check; afterwards the
-            // budget is re-verified every GROWTH_RECHECK_BYTES of landed bytes.
-            val checkNow = staged == 0L || (sinceRecheck + length) >= SharedQuotaLedger.GROWTH_RECHECK_BYTES
-            if (checkNow && !ledger.grow(reservationId, if (staged == 0L) 1L else sinceRecheck + length)) {
+            // Reserve BEFORE the bytes land: the first write reserves its full
+            // length; afterwards every GROWTH_RECHECK_BYTES of UNRESERVED staged
+            // bytes triggers the next incremental growth. `staged + length -
+            // reserved` is exactly the not-yet-reserved share of this write —
+            // never double-counted.
+            val unreserved = staged + length - reserved
+            val checkNow = staged == 0L || unreserved >= SharedQuotaLedger.GROWTH_RECHECK_BYTES
+            if (checkNow && !ledger.grow(reservationId, unreserved)) {
                 throw MediaQuotaExceededException()
             }
-            if (checkNow) sinceRecheck = 0L
+            if (checkNow) reserved = staged + length
             out.write(source, offset, length)
             staged += length
-            sinceRecheck += length
         }
     }
 }
@@ -160,19 +166,20 @@ class QuotaCheckedChunkWriter(
     private val reservationId: String,
 ) : ChunkWriter {
 
+    /** Total bytes written so far / already reserved (review finding 8: exact accounting). */
     private var staged = 0L
-    private var sinceRecheck = 0L
+    private var reserved = 0L
 
     override fun write(buffer: ByteArray, length: Int) {
         if (length <= 0) return
-        val checkNow = staged == 0L || (sinceRecheck + length) >= SharedQuotaLedger.GROWTH_RECHECK_BYTES
-        if (checkNow && !ledger.grow(reservationId, if (staged == 0L) 1L else sinceRecheck + length)) {
+        val unreserved = staged + length - reserved
+        val checkNow = staged == 0L || unreserved >= SharedQuotaLedger.GROWTH_RECHECK_BYTES
+        if (checkNow && !ledger.grow(reservationId, unreserved)) {
             throw MediaQuotaExceededException()
         }
-        if (checkNow) sinceRecheck = 0L
+        if (checkNow) reserved = staged + length
         delegate.write(buffer, length)
         staged += length
-        sinceRecheck += length
     }
 
     override fun finish(): ChunkSequenceMeta? = delegate.finish()

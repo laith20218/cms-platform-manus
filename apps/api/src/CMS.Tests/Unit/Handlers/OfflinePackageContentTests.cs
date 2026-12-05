@@ -401,6 +401,34 @@ public sealed class OfflinePackageContentTests
     }
 
     [Fact]
+    public async Task BlankWhitespaceOptionImageUrl_IsCountedAsAnOmission_NeverSilent()
+    {
+        // Review finding 15: a whitespace-only reference is broken content —
+        // counted, symmetric with the question-image path (null = no image intended).
+        var admin = Guid.NewGuid();
+        var question = Question.Create("سؤال مرجع صورة فارغ", QuestionType.ImageBased, Guid.NewGuid(), null, Difficulty.Easy, new List<string>(), admin);
+        question.AddOption("خيار", true);
+        question.AddOption("خيار آخر", false);
+        question.UpdateExplanation("شرح");
+
+        var (handler, lifecycle, db, student, subject) = CreateHandler();
+        db.Entry(question).Property(q => q.SubjectId).CurrentValue = subject.Id;
+        question.Publish();
+        db.Questions.Add(question);
+        db.SaveChanges();
+        var option = db.Entry(question).Collection(q => q.Options).Query().OrderBy(o => o.SortOrder).First();
+        db.Entry(option).Property(o => o.ImageUrl).CurrentValue = "   ";
+        db.SaveChanges();
+
+        await handler.Handle(new DownloadOfflinePackageCommand(student.Id, subject.Id, null, "installation-f3", "idem-f3"), CancellationToken.None);
+
+        using var document = JsonDocument.Parse(lifecycle.LastPlaintext!.Value.ToArray());
+        var shipped = document.RootElement[0];
+        shipped.GetProperty("omittedImageCount").GetInt32().Should().Be(1);
+        shipped.GetProperty("options")[0].GetProperty("imageUrl").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
     public async Task OptionImage_InlinesAsDataUrl_WithinBudget()
     {
         // F3 — the positive path: an option image that fits inlines as a data: URL
