@@ -143,6 +143,88 @@ class OfflineExamBridgeTest {
         assertEquals(OfflineExamBridge.DENIED, root.get("code").asString)
     }
 
+    @Test
+    fun `payload json carries the f3 content-complete fields camelCase and never synthesizes matching`() {
+        val payload = ExamPayload(
+            packageId = packageId,
+            subjectIds = listOf(subjectId),
+            expiresAt = "2027-01-01T00:00:00Z",
+            questions = listOf(
+                ExamQuestionPayload(
+                    id = questionIdString,
+                    text = "سؤال غني",
+                    type = "Mcq",
+                    difficulty = "Hard",
+                    tags = listOf("cardiology"),
+                    options = listOf(
+                        ExamQuestionOptionPayload(optionIdString, "A", "ألم صدري ضاغط", textHtml = "<b>ألم</b>", imageUrl = "data:image/png;base64,AAAA"),
+                        ExamQuestionOptionPayload(otherOptionIdString, "B", "طنين في الأذن")
+                    ),
+                    textHtml = "<p>نص غني</p>",
+                    year = 2024,
+                    paragraphTag = "الفصل الأول",
+                    reference = "مرجع",
+                    explanation = "شرح عادي",
+                    explanationHtml = "<p>شرح غني</p>",
+                    matching = ExamMatchingPayload(
+                        prompts = listOf(ExamMatchingItemPayload("p1", "الأول", 0), ExamMatchingItemPayload("p2", "الثاني", 1)),
+                        targets = listOf(ExamMatchingItemPayload("t1", "الأولى", 0), ExamMatchingItemPayload("t2", "الثانية", 1)),
+                        allowMultiMap = true,
+                        promptNumbering = "digits",
+                        targetNumbering = "arabicLetters"
+                    ),
+                    images = listOf(
+                        ExamQuestionImagePayload("img1", "data:image/png;base64,iVBORw0KGgo", altText = "وصف بديل", caption = "تعليق", sortOrder = 3)
+                    ),
+                    omittedImageCount = 2
+                ),
+                // An Essay row: no optional fields, no matching — the serializer must
+                // not synthesize keys the question never carried.
+                ExamQuestionPayload(
+                    id = UUID.randomUUID().toString(),
+                    text = "اكتب مقالاً",
+                    type = "Essay",
+                    difficulty = "Easy",
+                    tags = emptyList(),
+                    options = emptyList()
+                )
+            ),
+            pendingAnswers = emptyList()
+        )
+        val root = JsonParser.parseString(serializeExamPayload(payload)).asJsonObject
+        val rich = root.get("questions").asJsonArray[0].asJsonObject
+        assertEquals("<p>نص غني</p>", rich.get("textHtml").asString)
+        assertEquals(2024, rich.get("year").asInt)
+        assertEquals("الفصل الأول", rich.get("paragraphTag").asString)
+        assertEquals("مرجع", rich.get("reference").asString)
+        assertEquals("شرح عادي", rich.get("explanation").asString)
+        assertEquals("<p>شرح غني</p>", rich.get("explanationHtml").asString)
+        val matchingPayload = rich.get("matching").asJsonObject
+        assertTrue(matchingPayload.get("allowMultiMap").asBoolean)
+        assertEquals("digits", matchingPayload.get("promptNumbering").asString)
+        assertEquals("arabicLetters", matchingPayload.get("targetNumbering").asString)
+        assertEquals("الأول", matchingPayload.get("prompts").asJsonArray[0].asJsonObject.get("text").asString)
+        assertEquals(1, matchingPayload.get("prompts").asJsonArray[1].asJsonObject.get("sortOrder").asInt)
+        assertEquals(2, matchingPayload.get("targets").asJsonArray.size())
+        val option = rich.get("options").asJsonArray[0].asJsonObject
+        assertEquals("<b>ألم</b>", option.get("textHtml").asString)
+        assertEquals("data:image/png;base64,AAAA", option.get("imageUrl").asString)
+        val image = rich.get("images").asJsonArray.single().asJsonObject
+        assertEquals("img1", image.get("id").asString)
+        assertEquals("data:image/png;base64,iVBORw0KGgo", image.get("imageUrl").asString)
+        assertEquals("وصف بديل", image.get("altText").asString)
+        assertEquals("تعليق", image.get("caption").asString)
+        assertEquals(3, image.get("sortOrder").asInt)
+        assertEquals(2, rich.get("omittedImageCount").asInt)
+
+        val essay = root.get("questions").asJsonArray[1].asJsonObject
+        assertFalse("matching must never be synthesized", essay.has("matching"))
+        assertFalse("null fields must be omitted, not serialized", essay.has("textHtml"))
+        assertFalse(essay.has("year"))
+        assertEquals(0, essay.get("images").asJsonArray.size())
+        assertEquals(0, essay.get("omittedImageCount").asInt)
+    }
+
     // ------------------------------------------------------------------
     // Origin guard — every method fails closed outside the allowlist
     // ------------------------------------------------------------------

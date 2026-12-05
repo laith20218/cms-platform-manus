@@ -11,17 +11,31 @@ import java.util.UUID
  * The decrypted exam payload served to the offline-exam page. Pure data, JVM-only
  * (no Android types) so the runner and its tests can build/assert it directly.
  *
- * W3 web CONTRACT — the exact JSON field names the student-web wrapper validates:
+ * W3 web CONTRACT — the exact JSON field names the student-web wrapper validates.
+ * F3 (2026-12) extends the question rows with the contentVersion 2 fields (all
+ * camelCase, all optional — the wrapper ignores fields it does not know yet):
  *
  * ```
  * { "packageId": "…", "subjectIds": ["…"], "expiresAt": "…",
- *   "questions": [ { "id": "…", "text": "…", "type": "…", "difficulty": "…",
- *                    "tags": ["…"], "options": [ { "id": "…", "letter": "…", "text": "…" } ] } ],
+ *   "questions": [ { "id": "…", "text": "…", "textHtml": "…|null", "type": "…",
+ *                    "difficulty": "…", "year": 2024, "tags": ["…"],
+ *                    "paragraphTag": "…|null", "reference": "…|null",
+ *                    "explanation": "…", "explanationHtml": "…|null",
+ *                    "matching": { "prompts": [{"id":"…","text":"…","sortOrder":0}],
+ *                                 "targets": [ … ], "allowMultiMap": false,
+ *                                 "promptNumbering": "…|null", "targetNumbering": "…|null" } | absent,
+ *                    "options": [ { "id": "…", "letter": "…", "text": "…",
+ *                                    "textHtml": "…|null", "imageUrl": "data:…|null" } ],
+ *                    "images": [ { "id": "…", "imageUrl": "data:…", "altText": "…|null",
+ *                                   "caption": "…|null", "sortOrder": 0 } ],
+ *                    "omittedImageCount": 0 } ],
  *   "pendingAnswers": [ { "questionId": "…", "selectedOptionId": "…" } ] }
  * ```
  *
  * Rows carry ONLY decrypted question display fields plus the local pending-answer
- * restoration map — never envelope material, paths, key bytes, or tokens.
+ * restoration map — never envelope material, paths, key bytes, tokens, or correct
+ * answers. The matching payload is the STUDENT surface (prompts + targets) and is
+ * never synthesized when the question did not carry one.
  */
 data class ExamPayload(
     val packageId: String,
@@ -37,10 +51,45 @@ data class ExamQuestionPayload(
     val type: String,
     val difficulty: String,
     val tags: List<String>,
-    val options: List<ExamQuestionOptionPayload>
+    val options: List<ExamQuestionOptionPayload>,
+    val textHtml: String? = null,
+    val year: Int? = null,
+    val paragraphTag: String? = null,
+    val reference: String? = null,
+    val explanation: String? = null,
+    val explanationHtml: String? = null,
+    val matching: ExamMatchingPayload? = null,
+    val images: List<ExamQuestionImagePayload> = emptyList(),
+    val omittedImageCount: Int = 0
 )
 
-data class ExamQuestionOptionPayload(val id: String, val letter: String, val text: String)
+data class ExamQuestionOptionPayload(
+    val id: String,
+    val letter: String,
+    val text: String,
+    val textHtml: String? = null,
+    val imageUrl: String? = null
+)
+
+/** The matching STUDENT surface — prompts + targets, never a pairs map (grading key). */
+data class ExamMatchingPayload(
+    val prompts: List<ExamMatchingItemPayload>,
+    val targets: List<ExamMatchingItemPayload>,
+    val allowMultiMap: Boolean = false,
+    val promptNumbering: String? = null,
+    val targetNumbering: String? = null
+)
+
+data class ExamMatchingItemPayload(val id: String, val text: String, val sortOrder: Int = 0)
+
+/** A question image inlined as a data: URL — renders with no network. */
+data class ExamQuestionImagePayload(
+    val id: String,
+    val imageUrl: String,
+    val altText: String? = null,
+    val caption: String? = null,
+    val sortOrder: Int = 0
+)
 
 data class ExamPendingAnswerPayload(val questionId: String, val selectedOptionId: String)
 
@@ -61,7 +110,13 @@ sealed interface ExamPayloadState {
     class Ready(val payload: ExamPayload, val json: String = serializeExamPayload(payload)) : ExamPayloadState
 }
 
-/** Gson tree-builder serialization — explicit field names, no reflection surprises. */
+/**
+ * Gson tree-builder serialization — explicit field names, no reflection surprises.
+ * F3: the new question fields serialize camelCase exactly as the frozen contract
+ * pins them; nullable fields are OMITTED when null (never serialized as JSON null)
+ * so v1-shaped rows stay indistinguishable from a legacy payload, and images +
+ * omittedImageCount are always present (both are non-nullable with defaults).
+ */
 internal fun serializeExamPayload(payload: ExamPayload): String {
     val root = JsonObject()
     root.addProperty("packageId", payload.packageId)
@@ -75,9 +130,28 @@ internal fun serializeExamPayload(payload: ExamPayload): String {
                     JsonObject().apply {
                         addProperty("id", question.id)
                         addProperty("text", question.text)
+                        question.textHtml?.let { addProperty("textHtml", it) }
                         addProperty("type", question.type)
                         addProperty("difficulty", question.difficulty)
+                        question.year?.let { addProperty("year", it) }
                         add("tags", JsonArray().apply { question.tags.forEach { add(it) } })
+                        question.paragraphTag?.let { addProperty("paragraphTag", it) }
+                        question.reference?.let { addProperty("reference", it) }
+                        question.explanation?.let { addProperty("explanation", it) }
+                        question.explanationHtml?.let { addProperty("explanationHtml", it) }
+                        question.matching?.let { matching ->
+                            add("matching", JsonObject().apply {
+                                add("prompts", JsonArray().apply {
+                                    matching.prompts.forEach { item -> add(matchingItemJson(item)) }
+                                })
+                                add("targets", JsonArray().apply {
+                                    matching.targets.forEach { item -> add(matchingItemJson(item)) }
+                                })
+                                addProperty("allowMultiMap", matching.allowMultiMap)
+                                matching.promptNumbering?.let { addProperty("promptNumbering", it) }
+                                matching.targetNumbering?.let { addProperty("targetNumbering", it) }
+                            })
+                        }
                         add(
                             "options",
                             JsonArray().apply {
@@ -87,11 +161,27 @@ internal fun serializeExamPayload(payload: ExamPayload): String {
                                             addProperty("id", option.id)
                                             addProperty("letter", option.letter)
                                             addProperty("text", option.text)
+                                            option.textHtml?.let { addProperty("textHtml", it) }
+                                            option.imageUrl?.let { addProperty("imageUrl", it) }
                                         }
                                     )
                                 }
                             }
                         )
+                        add("images", JsonArray().apply {
+                            question.images.forEach { image ->
+                                add(
+                                    JsonObject().apply {
+                                        addProperty("id", image.id)
+                                        addProperty("imageUrl", image.imageUrl)
+                                        image.altText?.let { addProperty("altText", it) }
+                                        image.caption?.let { addProperty("caption", it) }
+                                        addProperty("sortOrder", image.sortOrder)
+                                    }
+                                )
+                            }
+                        })
+                        addProperty("omittedImageCount", question.omittedImageCount)
                     }
                 )
             }
@@ -112,6 +202,14 @@ internal fun serializeExamPayload(payload: ExamPayload): String {
     )
     return root.toString()
 }
+
+/** One matching prompt/target row — id, text, sortOrder, camelCase pinned. */
+private fun matchingItemJson(item: ExamMatchingItemPayload): JsonObject =
+    JsonObject().apply {
+        addProperty("id", item.id)
+        addProperty("text", item.text)
+        addProperty("sortOrder", item.sortOrder)
+    }
 
 /**
  * W3 (UX 2A) — the DEDICATED `@JavascriptInterface` bridge of the offline-exam

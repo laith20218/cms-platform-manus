@@ -2,7 +2,9 @@ package com.cms.student.bridge
 
 import com.cms.student.security.IOfflinePackageStore
 import com.cms.student.security.OfflineAnswer
+import com.cms.student.security.OfflineMatchingItem
 import com.cms.student.security.OfflineQuestion
+import com.cms.student.security.OfflineRuntimeCoordinator
 import com.cms.student.security.OfflineSession
 import com.cms.student.security.OfflineSyncDisposition
 import com.cms.student.security.OfflineSyncOutcome
@@ -73,6 +75,13 @@ class OfflineExamSessionRunner(
             .getOrNull()
             ?: return ExamPayloadState.Denied(DENIED_ABSENT)
         val manifest = stored.envelope.manifest
+        // F3 — a package whose content contract is NEWER than this build can parse
+        // denies with the honest unsupported_version code (same store-first pattern
+        // as DENIED_ABSENT): the coordinator fails closed on it anyway, so surfacing
+        // the reason here is the only honest distinct outcome.
+        if (manifest.contentVersion !in 1..OfflineRuntimeCoordinator.MAX_SUPPORTED_CONTENT_VERSION) {
+            return ExamPayloadState.Denied(DENIED_UNSUPPORTED_VERSION)
+        }
         val subjectId = manifest.allowedSubjects.firstOrNull()
             ?: return ExamPayloadState.Denied(DENIED_PACKAGE)
         // Honest pre-gate: an already-expired manifest needs no decrypt attempt —
@@ -105,14 +114,50 @@ class OfflineExamSessionRunner(
                 difficulty = question.difficulty,
                 tags = question.tags,
                 options = question.options.map { option ->
-                    ExamQuestionOptionPayload(option.id.toString(), option.letter, option.text)
-                }
+                    ExamQuestionOptionPayload(
+                        id = option.id.toString(),
+                        letter = option.letter,
+                        text = option.text,
+                        textHtml = option.textHtml,
+                        imageUrl = option.imageUrl
+                    )
+                },
+                textHtml = question.textHtml,
+                year = question.year,
+                paragraphTag = question.paragraphTag,
+                reference = question.reference,
+                explanation = question.explanation,
+                explanationHtml = question.explanationHtml,
+                // NEVER synthesized: a matching payload exists in the payload only
+                // when the decrypted question carried one (no fabrication from options).
+                matching = question.matching?.let { matching ->
+                    ExamMatchingPayload(
+                        prompts = matching.prompts.orEmpty().map(::matchingItemPayload),
+                        targets = matching.targets.orEmpty().map(::matchingItemPayload),
+                        allowMultiMap = matching.allowMultiMap,
+                        promptNumbering = matching.promptNumbering,
+                        targetNumbering = matching.targetNumbering
+                    )
+                },
+                images = question.images.orEmpty().map { image ->
+                    ExamQuestionImagePayload(
+                        id = image.id.toString(),
+                        imageUrl = image.imageUrl,
+                        altText = image.altText,
+                        caption = image.caption,
+                        sortOrder = image.sortOrder
+                    )
+                },
+                omittedImageCount = question.omittedImageCount
             )
         },
         pendingAnswers = pending.map { answer ->
             ExamPendingAnswerPayload(answer.questionId.toString(), answer.selectedOptionId.toString())
         }
     )
+
+    private fun matchingItemPayload(item: OfflineMatchingItem): ExamMatchingItemPayload =
+        ExamMatchingItemPayload(id = item.id.toString(), text = item.text, sortOrder = item.sortOrder)
 
     /**
      * Records one selection via the runtime on [executor] and returns its boolean
@@ -148,6 +193,9 @@ class OfflineExamSessionRunner(
         const val DENIED_SESSION = "denied_session"
         const val DENIED_PACKAGE = "denied_package"
         const val DENIED_ABSENT = "absent"
+
+        /** F3 — the stored package's content contract is newer than this build can parse. */
+        const val DENIED_UNSUPPORTED_VERSION = "unsupported_version"
 
         /** Sync status codes outside the disposition set. */
         const val SYNC_IDLE = "idle"

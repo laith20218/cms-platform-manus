@@ -56,14 +56,95 @@ fun interface IOfflinePackageDecryptor {
     ): ByteArray?
 }
 
-data class OfflineQuestionOption(val id: UUID, val letter: String, val text: String)
+/**
+ * F3 (2026-12) — offline question type names EXACTLY as the contentVersion 2
+ * contract serializes them (`q.Type.ToString()` on the server). Gson is
+ * case-sensitive: these literals are the frozen camelCase/Pascal wire forms,
+ * never re-cased locally.
+ */
+object OfflineQuestionTypes {
+    const val MCQ = "Mcq"
+    const val TRUE_FALSE = "TrueFalse"
+    const val MULTIPLE_SELECT = "MultipleSelect"
+    const val ORDERING = "Ordering"
+    const val MATCHING = "Matching"
+    const val CLINICAL = "Clinical"
+    const val IMAGE_BASED = "ImageBased"
+    const val INTERACTIVE = "Interactive"
+    const val ESSAY = "Essay"
+}
+
+/**
+ * F3 — the matching STUDENT surface of a Matching question: ordered prompts and
+ * targets plus display flags. The server STRIPS the correct-pairs map before
+ * serialization (it is a grading key); this payload never contains it either.
+ *
+ * NOTE (Gson semantics): every field is nullable-or-primitive with a Kotlin
+ * default ONLY for constructor ergonomics — Gson builds these classes through
+ * Unsafe (no no-arg constructor exists), so a field absent from the JSON stays
+ * NULL even when a Kotlin default is declared. Consume with `orEmpty()`/`?:`
+ * everywhere; never assume the Kotlin default ran after a Gson parse.
+ */
+data class OfflineMatchingPayload(
+    val prompts: List<OfflineMatchingItem>? = null,
+    val targets: List<OfflineMatchingItem>? = null,
+    val allowMultiMap: Boolean = false,
+    val promptNumbering: String? = null,
+    val targetNumbering: String? = null
+)
+
+data class OfflineMatchingItem(val id: UUID, val text: String, val sortOrder: Int = 0)
+
+/**
+ * F3 — a question image/attachment inlined as a `data:<mediatype>;base64,` URL
+ * (bounded by the server) so it renders with no network. [altText]/[caption]
+ * are optional display text; [sortOrder] pins the render order.
+ */
+data class OfflineQuestionImage(
+    val id: UUID,
+    val imageUrl: String,
+    val altText: String? = null,
+    val caption: String? = null,
+    val sortOrder: Int = 0
+)
+
+data class OfflineQuestionOption(
+    val id: UUID,
+    val letter: String,
+    val text: String,
+    val textHtml: String? = null,
+    val imageUrl: String? = null
+)
+
+/**
+ * A decrypted offline question. The field names are the FROZEN camelCase wire
+ * contract of the server package plaintext (contentVersion 2) — Gson is
+ * case-sensitive and matches them EXACTLY (the v1 package was shipped
+ * PascalCase, which never parsed here; that bug is why the contract pins
+ * camelCase now). Every v2 field beyond the v1 six (id/text/type/difficulty/
+ * tags/options) is optional so v1 packages keep parsing.
+ *
+ * Gson + defaults: v1 JSON simply leaves the new fields null — they are
+ * declared nullable (or a primitive whose Unsafe default is 0/false) and must
+ * be consumed null-safely. Correct answers are NEVER part of this payload:
+ * grading stays server-authoritative at sync time.
+ */
 data class OfflineQuestion(
     val id: UUID,
     val text: String,
     val type: String,
     val difficulty: String,
     val tags: List<String>,
-    val options: List<OfflineQuestionOption>
+    val options: List<OfflineQuestionOption>,
+    val textHtml: String? = null,
+    val year: Int? = null,
+    val paragraphTag: String? = null,
+    val reference: String? = null,
+    val explanation: String? = null,
+    val explanationHtml: String? = null,
+    val matching: OfflineMatchingPayload? = null,
+    val images: List<OfflineQuestionImage>? = null,
+    val omittedImageCount: Int = 0
 )
 
 data class OfflineAnswer(

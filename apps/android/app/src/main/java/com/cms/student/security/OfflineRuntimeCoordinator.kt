@@ -125,6 +125,7 @@ class OfflineRuntimeCoordinator(
     private fun decryptAndParse(session: OfflineSession, packageId: UUID, subjectId: UUID): List<OfflineQuestion>? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val stored = packageStore.load(packageId, session.studentId, session.installationId) ?: return null
+        if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
         val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, Instant.now()) ?: return null
         try {
             val questions: List<OfflineQuestion> = gson.fromJson(
@@ -147,19 +148,55 @@ class OfflineRuntimeCoordinator(
     private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID): Boolean =
         manifest.userId == session.studentId &&
             manifest.installationId == session.installationId &&
-            manifest.contentVersion >= 1 &&
+            supportedContentVersion(manifest.contentVersion) &&
             subjectId in manifest.allowedSubjects &&
             manifest.expiresAt.isAfter(Instant.now())
 
+    /** F3 — package content contract versions this build can parse: v1 legacy and v2 content-complete. */
+    private fun supportedContentVersion(contentVersion: Int): Boolean =
+        contentVersion in 1..MAX_SUPPORTED_CONTENT_VERSION
+
+    /**
+     * F3 — per-type validation. The old rule (every question needs options) wrongly
+     * excluded option-less Matching and Essay questions. Now:
+     *  - text non-blank ALWAYS;
+     *  - Mcq/TrueFalse/MultipleSelect/Ordering/Clinical/ImageBased/Interactive (and any
+     *    unknown/legacy type name, fail-closed) need at least two options with distinct
+     *    ids and non-blank letter+text (as before, plus the >=2 floor);
+     *  - Matching needs a matching payload with >=2 prompts and >=2 targets — options
+     *    may be empty (targets are the answer surface);
+     *  - Essay needs no options (free-text capture).
+     */
     private fun validQuestions(questions: List<OfflineQuestion>): Boolean =
         questions.isNotEmpty() &&
             questions.map(OfflineQuestion::id).distinct().size == questions.size &&
-            questions.all { question ->
-                question.text.isNotBlank() &&
-                    question.options.isNotEmpty() &&
-                    question.options.map(OfflineQuestionOption::id).distinct().size == question.options.size &&
-                    question.options.all { it.letter.isNotBlank() && it.text.isNotBlank() }
-            }
+            questions.all(::validQuestion)
+
+    private fun validQuestion(question: OfflineQuestion): Boolean {
+        if (question.text.isBlank()) return false
+        return when (question.type) {
+            OfflineQuestionTypes.MATCHING -> validMatchingPayload(question.matching)
+            OfflineQuestionTypes.ESSAY -> true
+            else -> validOptions(question.options)
+        }
+    }
+
+    private fun validOptions(options: List<OfflineQuestionOption>): Boolean =
+        options.size >= 2 &&
+            options.map(OfflineQuestionOption::id).distinct().size == options.size &&
+            options.all { it.letter.isNotBlank() && it.text.isNotBlank() }
+
+    private fun validMatchingPayload(matching: OfflineMatchingPayload?): Boolean {
+        if (matching == null) return false
+        val prompts = matching.prompts.orEmpty()
+        val targets = matching.targets.orEmpty()
+        return prompts.size >= 2 &&
+            targets.size >= 2 &&
+            prompts.map(OfflineMatchingItem::id).distinct().size == prompts.size &&
+            targets.map(OfflineMatchingItem::id).distinct().size == targets.size &&
+            prompts.all { it.text.isNotBlank() } &&
+            targets.all { it.text.isNotBlank() }
+    }
 
     private fun stableSyncIdempotencyKey(packageId: UUID, answers: List<OfflineAnswer>): String {
         val material = buildString {
@@ -176,5 +213,17 @@ class OfflineRuntimeCoordinator(
         429 -> OfflineSyncDisposition.RATE_LIMITED
         null -> OfflineSyncDisposition.NETWORK_FAILURE
         else -> OfflineSyncDisposition.RETRYABLE_FAILURE
+    }
+
+    companion object {
+        /**
+         * F3 — the highest offline package content contract this build understands.
+         * contentVersion 1 = the legacy six-field payload, 2 = the content-complete
+         * payload (rich text, explanations, matching, inlined images). A manifest
+         * carrying a NEWER version fails closed at download AND at open: this build
+         * cannot parse its questions, and the exam surfaces report the honest
+         * `unsupported_version` outcome instead of a decrypt/parse denial.
+         */
+        const val MAX_SUPPORTED_CONTENT_VERSION = 2
     }
 }

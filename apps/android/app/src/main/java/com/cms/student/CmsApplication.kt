@@ -192,6 +192,22 @@ class CmsApplication : Application() {
     /** The shared encrypted package store (subject resolution in the exam runner). */
     fun offlinePackageStoreForExams(): IOfflinePackageStore = offlinePackageStore
 
+    /**
+     * F3 — the stored manifest's contentVersion for the CURRENT native session, or
+     * null when there is no session / no bound record / an unreadable store. Lets
+     * the native fallback exam screen distinguish "this package uses a content
+     * contract newer than this build" (honest unsupported-version message) from a
+     * generic open rejection — the native twin of the runner's
+     * `unsupported_version` deny code.
+     */
+    fun storedOfflinePackageContentVersion(packageId: UUID): Int? {
+        val session = activeSession ?: return null
+        return runCatching {
+            offlinePackageStore.load(packageId, session.studentId, session.installationId)
+                ?.envelope?.manifest?.contentVersion
+        }.getOrNull()
+    }
+
 
     /** Local encrypted read only — safe on the main thread; used to decide whether to attempt a restore. */
     fun hasStoredNativeSession(): Boolean = tokenStore.read() != null
