@@ -28,9 +28,12 @@ import java.util.concurrent.TimeUnit
  *  1. [start] resolves the package's subject from the encrypted store FIRST
  *     (manifest.allowedSubjects.first()) — no record → denied "absent".
  *  2. No session (native or last web-bound) → denied "denied_session".
- *  3. `openOnline` (fresh revocation refresh) ?: `continueOffline` (already-confirmed
+ *  3. An UNCERTAIN trusted clock (F12: never anchored, or the device wall clock
+ *     contradicts the persisted server anchor beyond the ±301 s tolerance) →
+ *     denied "denied_clock" — reconnect to obtain a fresh server anchor.
+ *  4. `openOnline` (fresh revocation refresh) ?: `continueOffline` (already-confirmed
  *     ACTIVE package inside the manifest window) — both null → denied "denied_package".
- *  4. Ready publishes the decrypted payload + the pending-answer restoration map;
+ *  5. Ready publishes the decrypted payload + the pending-answer restoration map;
  *     answers survive process death through the encrypted store (pendingAnswers).
  *
  * Threading: [start] and [requestSubmit] enqueue onto [executor] (single-threaded in
@@ -56,7 +59,12 @@ class OfflineExamSessionRunner(
     private val pendingAnswers: (packageId: UUID) -> List<OfflineAnswer>,
     private val sync: (packageId: UUID) -> OfflineSyncOutcome,
     private val executor: Executor,
-    private val clock: () -> Instant = Instant::now,
+    /**
+     * F12 — trusted time for the pre-gate expiry check ([TrustedClock.now] in
+     * production). Null/absent = UNCERTAIN clock → denied "denied_clock"
+     * (fail closed; the raw wall clock is never a fallback).
+     */
+    private val clock: () -> Instant? = { null },
     private val structuredCapture: (packageId: UUID, questionId: UUID, capture: ExamAnswerCapture, durationSeconds: Int) -> Boolean = { _, _, _, _ -> false }
 ) {
 
@@ -100,8 +108,11 @@ class OfflineExamSessionRunner(
         val subjectId = manifest.allowedSubjects.firstOrNull()
             ?: return ExamPayloadState.Denied(DENIED_PACKAGE)
         // Honest pre-gate: an already-expired manifest needs no decrypt attempt —
-        // both open paths reject it anyway (the verifier re-checks with its own clock).
-        if (!manifest.expiresAt.isAfter(clock())) return ExamPayloadState.Denied(DENIED_PACKAGE)
+        // both open paths reject it anyway (the verifier re-checks with the SAME
+        // trusted clock). F12: an UNCERTAIN trusted clock denies closed with the
+        // honest denied_clock code — the device clock cannot be trusted yet.
+        val trustedNow = clock() ?: return ExamPayloadState.Denied(DENIED_CLOCK)
+        if (!manifest.expiresAt.isAfter(trustedNow)) return ExamPayloadState.Denied(DENIED_PACKAGE)
         // Online opening refreshes revocation. If disconnected, only an
         // already-confirmed ACTIVE package inside the policy window may continue;
         // no retry loop is created (same contract as OfflineExamActivity).
@@ -257,6 +268,9 @@ class OfflineExamSessionRunner(
 
         /** F3 — the stored package's content contract is newer than this build can parse. */
         const val DENIED_UNSUPPORTED_VERSION = "unsupported_version"
+
+        /** F12 — the trusted clock is uncertain (never anchored / wall clock jumped): fail closed. */
+        const val DENIED_CLOCK = "denied_clock"
 
         /** Sync status codes outside the disposition set. */
         const val SYNC_IDLE = "idle"

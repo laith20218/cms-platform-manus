@@ -21,7 +21,6 @@ import com.cms.student.security.OfflineSyncOutcome
 import com.cms.student.shell.ShellError
 import com.cms.student.shell.ShellUrlPolicy
 import com.cms.student.shell.WebViewHost
-import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -90,7 +89,10 @@ class OfflineExamWebActivity : AppCompatActivity() {
                     ?: OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
             },
             executor = executor,
-            clock = Instant::now,
+            // F12 — the pre-gate expiry check consumes TRUSTED time only; an
+            // uncertain clock (never anchored / wall clock jumped beyond the
+            // ±301 s tolerance) denies with the honest denied_clock code.
+            clock = { app.trustedClock().now() },
             // F4 — the structured per-type capture (single option / option SET /
             // matching pairs / essay text) over the same runtime facade.
             structuredCapture = { pkg, question, capture, duration ->

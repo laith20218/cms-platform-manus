@@ -243,6 +243,12 @@ class OfflineRuntimeCoordinatorTest {
         val store = InMemoryStore()
         val syncRequests = mutableListOf<OfflineSyncRequest>()
         private val cache = CachedOfflineRevocationStatusProvider()
+        /** F12 — the trusted clock anchored at this fixture's `now` (elapsed frozen). */
+        private val trustedClock = TrustedClock(
+            FakeTrustedClockAnchorStore(),
+            wallClock = { now },
+            elapsedRealtime = { 0L }
+        ).apply { anchor(now) }
         private val envelope = envelope(validitySeconds = manifestValiditySeconds, contentVersion = contentVersion)
         private val client = object : IOfflinePackageClient, ISyncClient {
             override fun issueEntitlement(session: OfflineSession) = "entitlement"
@@ -268,6 +274,7 @@ class OfflineRuntimeCoordinatorTest {
             packageStore = store,
             revocationCache = cache,
             revocationRefresher = OfflineRevocationRefresher(statusApi, cache),
+            trustedClock = trustedClock,
             publicKeyProvider = { "test-device-public-key" }
         )
     }

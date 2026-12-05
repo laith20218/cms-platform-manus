@@ -7,7 +7,14 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 class OfflinePackageVerifier(private val enabled: Boolean, private val manifestSignatureVerifier: ManifestSignatureVerifier, private val keyReleaseTokenVerifier: KeyReleaseTokenVerifier, private val revocationStatusProvider: RevocationStatusProvider, private val packageKeyProvider: PackageKeyProvider) : IOfflinePackageDecryptor {
  override fun decrypt(e: OfflinePackageEnvelope, user: UUID, installation: String, subject: UUID, now: Instant): ByteArray? = verifyAndDecrypt(e, user, installation, subject, now)
- fun verifyAndDecrypt(e: OfflinePackageEnvelope, user: UUID, installation: String, subject: UUID, now: Instant = Instant.now()): ByteArray? { if (!enabled) return null; val m=e.manifest; if(m.packageId==UUID(0,0)||m.userId!=user||m.installationId!=installation||m.contentVersion<1||now<m.issuedAt||now>=m.expiresAt||m.expiresAt.isAfter(m.issuedAt.plusSeconds(604800))||subject !in m.allowedSubjects||e.keyReleaseToken.isBlank()||!keyReleaseTokenVerifier.verify(e)||revocationStatusProvider.status(m.packageId)!=RevocationStatus.ACTIVE||!manifestSignatureVerifier.verify(m)) return null; return packageKeyProvider.withPackageKey(e){ decrypt(e,it) } }
+ /**
+  * F12 — every time argument in production is TRUSTED time ([TrustedClock.now], server-anchored, never the raw wall clock).
+  * The ±[TrustedClock.CLOCK_SKEW_TOLERANCE_SECONDS] tolerance applies ONLY to future issuance ([OfflinePackageManifest.issuedAt]):
+  * a manifest issued within the tolerance ahead of trusted time (HTTP Date headers truncate to whole seconds) stays valid,
+  * one issued beyond it fails closed. The EXPIRY side ([OfflinePackageManifest.expiresAt]) gets NO tolerance extension —
+  * a package is dead the instant trusted time reaches it.
+  */
+ fun verifyAndDecrypt(e: OfflinePackageEnvelope, user: UUID, installation: String, subject: UUID, now: Instant = Instant.now()): ByteArray? { if (!enabled) return null; val m=e.manifest; if(m.packageId==UUID(0,0)||m.userId!=user||m.installationId!=installation||m.contentVersion<1||now.isBefore(m.issuedAt.minusSeconds(TrustedClock.CLOCK_SKEW_TOLERANCE_SECONDS))||!now.isBefore(m.expiresAt)||m.expiresAt.isAfter(m.issuedAt.plusSeconds(604800))||subject !in m.allowedSubjects||e.keyReleaseToken.isBlank()||!keyReleaseTokenVerifier.verify(e)||revocationStatusProvider.status(m.packageId)!=RevocationStatus.ACTIVE||!manifestSignatureVerifier.verify(m)) return null; return packageKeyProvider.withPackageKey(e){ decrypt(e,it) } }
  private fun decrypt(e: OfflinePackageEnvelope,key:ByteArray):ByteArray { require(key.size==32); val n=d(e.manifest.nonceBase64Url); val c=d(e.ciphertextBase64Url); val t=d(e.tagBase64Url); require(n.size==12&&t.size==16&&c.isNotEmpty()); val aad=Phase36CanonicalManifest.serialize(e.manifest.copy(signatureBase64Url="")).toByteArray(StandardCharsets.UTF_8); return Cipher.getInstance("AES/GCM/NoPadding").run{init(Cipher.DECRYPT_MODE,SecretKeySpec(key,"AES"),GCMParameterSpec(128,n));updateAAD(aad);doFinal(c+t)} }
  private fun d(s:String)=java.util.Base64.getUrlDecoder().decode(s)
 }

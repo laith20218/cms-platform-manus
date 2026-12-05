@@ -14,6 +14,15 @@ import javax.net.ssl.HttpsURLConnection
  * HTTPS-only implementation of every backend endpoint consumed by the Android Offline flow.
  * Callers must invoke it off the Android main thread. Tokens and envelopes are never logged.
  *
+ * F12 — a non-null [trustedClock] is ANCHORED after EVERY successful server response
+ * (2xx + valid JSON), so every offline expiry decision downstream consumes
+ * server-anchored time instead of the device wall clock. The server's HTTP `Date`
+ * header is used when present; otherwise the RESPONSE-ARRIVAL wall reading anchors,
+ * with the documented tolerance: arrival may differ from the server's time by
+ * network latency plus the device↔server skew, both bounded by the ±301 s policy
+ * tolerance ([TrustedClock.CLOCK_SKEW_TOLERANCE_SECONDS]) — the anchor's accuracy
+ * is within that window on either path.
+ *
  * @param certificatePins SPKI SHA-256 pins (Batch 2); empty disables pinning so
  *   debug builds against placeholder domains keep working, non-empty enforces
  *   fail-closed. Release pipelines set OFFLINE_API_SPKI_PINS_MANDATORY=true so an
@@ -21,7 +30,8 @@ import javax.net.ssl.HttpsURLConnection
  */
 class HttpsOfflinePackageClient(
     baseApiUrl: String,
-    certificatePins: Set<String> = emptySet()
+    certificatePins: Set<String> = emptySet(),
+    private val trustedClock: TrustedClock? = null
 ) : IOfflinePackageClient, ISyncClient {
     private val baseUri: URI = normalizeBaseUri(baseApiUrl)
     private val gson = Gson()
@@ -182,8 +192,10 @@ class HttpsOfflinePackageClient(
                 throw OfflineTransportException(code, "Authentication endpoint rejected request with HTTP $code")
             }
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            val parsed = JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw OfflineTransportException(code, "Authentication endpoint returned invalid JSON")
+            anchorFromServerResponse(connection)
+            return parsed
         } catch (error: OfflineTransportException) {
             throw error
         } catch (error: Exception) {
@@ -236,8 +248,10 @@ class HttpsOfflinePackageClient(
             val contentType = connection.contentType.orEmpty().lowercase()
             if (!contentType.startsWith("application/json")) throw OfflineTransportException(code, "Offline endpoint returned an unexpected content type")
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            val parsed = JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw OfflineTransportException(code, "Offline endpoint returned an invalid JSON object")
+            anchorFromServerResponse(connection)
+            return parsed
         } catch (error: OfflineTransportException) {
             throw error
         } catch (error: Exception) {
@@ -245,6 +259,25 @@ class HttpsOfflinePackageClient(
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * F12 — anchors the trusted clock after every successful server response.
+     * Server `Date` header when present (whole-second resolution — within the
+     * ±301 s policy tolerance); else the response-arrival wall reading with the
+     * same documented tolerance. Never throws: an anchoring failure must not
+     * fail an otherwise-successful interaction; an un-anchored clock simply
+     * denies the offline paths closed until the next anchor succeeds.
+     */
+    private fun anchorFromServerResponse(connection: HttpsURLConnection) {
+        val clock = trustedClock ?: return
+        val serverDateMillis = connection.date
+        val serverTime = if (serverDateMillis > 0) {
+            Instant.ofEpochMilli(serverDateMillis)
+        } else {
+            Instant.now()
+        }
+        runCatching { clock.anchor(serverTime) }
     }
 
     private fun parseEnvelope(response: JsonObject): OfflinePackageEnvelope {

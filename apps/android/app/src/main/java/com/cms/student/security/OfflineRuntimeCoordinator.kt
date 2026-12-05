@@ -18,9 +18,20 @@ class OfflineRuntimeCoordinator(
     private val packageStore: IOfflinePackageStore,
     private val revocationCache: CachedOfflineRevocationStatusProvider,
     private val revocationRefresher: OfflineRevocationRefresher,
+    private val trustedClock: TrustedClock,
     private val publicKeyProvider: () -> String
 ) {
     private val gson = Gson()
+
+    /**
+     * F12 — trusted 'now' for every expiry/freshness decision, or null when the
+     * server-anchored clock is UNCERTAIN (never anchored, or the device wall
+     * clock contradicts the persisted anchor beyond the ±301 s tolerance).
+     * Every caller DENIES on null — a device clock set backwards must never keep
+     * an expired package open, and an unknown server time must never authorize
+     * anything. The raw wall clock (`Instant.now()`) is never a fallback here.
+     */
+    private fun trustedNow(): Instant? = trustedClock.now()
 
     /**
      * Authenticated online download. A server-confirmed active status is required before the
@@ -31,11 +42,15 @@ class OfflineRuntimeCoordinator(
         val entitlement = packageClient.issueEntitlement(session)
         val request = OfflinePackageRequest(subjectId, examId, UUID.randomUUID().toString())
         val envelope = packageClient.download(session, entitlement, request, publicKeyProvider())
-        if (!manifestMatches(envelope.manifest, session, subjectId)) return null
+        // F12: the download interactions above just re-anchored the trusted
+        // clock (production wires the anchor into every HTTPS response) — an
+        // uncertain clock here fails the download closed.
+        val now = trustedNow() ?: return null
+        if (!manifestMatches(envelope.manifest, session, subjectId, now)) return null
         packageStore.saveEnvelope(envelope, session.studentId, session.installationId)
-        if (!refreshStatus(session, envelope.manifest.packageId)) return null
+        if (!refreshStatus(session, envelope.manifest.packageId, now)) return null
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, Instant.now()) == null) {
+        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, now) == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
         }
@@ -58,12 +73,15 @@ class OfflineRuntimeCoordinator(
      * next online contact (openOnline / sync always force a fresh status check).
      * UNKNOWN, REVOKED, expired, mismatched, or stale packages are rejected.
      */
-    fun continueOffline(session: OfflineSession, packageId: UUID, subjectId: UUID, now: Instant = Instant.now()): List<OfflineQuestion>? {
+    fun continueOffline(session: OfflineSession, packageId: UUID, subjectId: UUID, now: Instant? = null): List<OfflineQuestion>? {
+        // F12: explicit `now` (tests / deterministic callers) wins; otherwise
+        // the TRUSTED clock — an uncertain clock denies continuation closed.
+        val effectiveNow = now ?: trustedNow() ?: return null
         val stored = packageStore.load(packageId, session.studentId, session.installationId) ?: return null
         val confirmedAt = stored.lastConfirmedAt ?: return null
         if (
             stored.lastConfirmedStatus != RevocationStatus.ACTIVE ||
-            !stored.envelope.manifest.expiresAt.isAfter(now)
+            !stored.envelope.manifest.expiresAt.isAfter(effectiveNow)
         ) return null
         revocationCache.applyConfirmedStatus(packageId, RevocationStatus.ACTIVE)
         return decryptAndParse(session, packageId, subjectId)
@@ -178,11 +196,12 @@ class OfflineRuntimeCoordinator(
         }
     }
 
-    /** Returns false and invalidates local envelope on revoke, expiry, mismatch, or transport error. */
-    fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant = Instant.now()): Boolean {
-        val active = revocationRefresher.refresh(packageId, session.installationId, now)
+    /** Returns false and invalidates local envelope on revoke, expiry, mismatch, or transport error. An UNCERTAIN trusted clock (F12) also fails closed. */
+    fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant? = null): Boolean {
+        val effectiveNow = now ?: trustedNow() ?: return false
+        val active = revocationRefresher.refresh(packageId, session.installationId, effectiveNow)
         val state = revocationCache.status(packageId)
-        packageStore.updateConfirmedStatus(packageId, state, if (active) now else null, session.studentId, session.installationId)
+        packageStore.updateConfirmedStatus(packageId, state, if (active) effectiveNow else null, session.studentId, session.installationId)
         if (!active && state == RevocationStatus.REVOKED) packageStore.invalidate(packageId, session.studentId, session.installationId)
         return active
     }
@@ -191,7 +210,7 @@ class OfflineRuntimeCoordinator(
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val stored = packageStore.load(packageId, session.studentId, session.installationId) ?: return null
         if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
-        val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, Instant.now()) ?: return null
+        val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, trustedNow() ?: return null) ?: return null
         try {
             val questions: List<OfflineQuestion> = gson.fromJson(
                 plaintext.toString(StandardCharsets.UTF_8),
@@ -210,12 +229,12 @@ class OfflineRuntimeCoordinator(
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =
         if (trustConfiguration.offlineEnabled) verifier else null
 
-    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID): Boolean =
+    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID, now: Instant): Boolean =
         manifest.userId == session.studentId &&
             manifest.installationId == session.installationId &&
             supportedContentVersion(manifest.contentVersion) &&
             subjectId in manifest.allowedSubjects &&
-            manifest.expiresAt.isAfter(Instant.now())
+            manifest.expiresAt.isAfter(now)
 
     /** F3 — package content contract versions this build can parse: v1 legacy and v2 content-complete. */
     private fun supportedContentVersion(contentVersion: Int): Boolean =

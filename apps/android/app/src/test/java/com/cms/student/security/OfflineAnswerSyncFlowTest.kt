@@ -257,6 +257,12 @@ class OfflineAnswerSyncFlowTest {
         var syncResults: List<OfflineAnswerResult>? = null
         var legacySyncResult: OfflineSyncResult? = null
         private val cache = CachedOfflineRevocationStatusProvider()
+        /** F12 — the trusted clock anchored at this fixture's `now` (elapsed frozen). */
+        private val trustedClock = TrustedClock(
+            FakeTrustedClockAnchorStore(),
+            wallClock = { now },
+            elapsedRealtime = { 0L }
+        ).apply { anchor(now) }
         private val envelope = OfflinePackageEnvelope(
             OfflinePackageManifest(packageId, userId, session.installationId, 2, listOf(subjectId), now.minusSeconds(10), now.plusSeconds(600), "nonce", "aad", "signature"),
             "ciphertext", "tag", "wrapped", "release"
@@ -284,6 +290,7 @@ class OfflineAnswerSyncFlowTest {
             packageStore = store,
             revocationCache = cache,
             revocationRefresher = OfflineRevocationRefresher(statusApi, cache),
+            trustedClock = trustedClock,
             publicKeyProvider = { "test-device-public-key" }
         )
 

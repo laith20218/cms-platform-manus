@@ -38,6 +38,8 @@
     <string name="offline_exam_verifying">Verifying the protected package…</string>
     <string name="offline_exam_session_unavailable">No session available; protected offline content cannot open.</string>
     <string name="offline_exam_rejected">The package was rejected or its allowed usage window has ended.</string>
+    <!-- F12: the trusted (server-anchored) clock is uncertain — device clock jumped/never anchored. -->
+    <string name="offline_exam_denied_clock">The device clock could not be trusted — connect to the internet once and try again.</string>
     <string name="offline_exam_unsupported_version">This package uses a newer content version; update the app to open it.</string>
     <string name="offline_exam_progress_fmt">Question %1$d of %2$d — package verified.</string>
     <string name="offline_exam_capture_failed">Could not save the answer because the package is no longer valid.</string>

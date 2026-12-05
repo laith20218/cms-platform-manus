@@ -25,12 +25,14 @@ import com.cms.student.security.AndroidOfflineBuildConfiguration
 import com.cms.student.security.AuthenticatedOfflinePackageStatusApi
 import com.cms.student.security.CachedOfflineRevocationStatusProvider
 import com.cms.student.security.EncryptedOfflinePackageStore
+import com.cms.student.security.EncryptedTrustedClockAnchorStore
 import com.cms.student.security.HttpsOfflinePackageClient
 import com.cms.student.security.OfflineKeystoreKeyManager
 import com.cms.student.security.OfflineRuntimeCoordinator
 import com.cms.student.security.OfflineSession
 import com.cms.student.security.OfflineTransportException
 import com.cms.student.security.OfflineTrustConfiguration
+import com.cms.student.security.TrustedClock
 import com.cms.student.security.TrustedOfflineVerifierFactory
 import com.cms.student.session.EncryptedInstallationIdStore
 import com.cms.student.session.EncryptedTokenStore
@@ -83,9 +85,28 @@ class CmsApplication : Application() {
         AndroidOfflineBuildConfiguration
             .apiBaseUrl(BuildConfig.OFFLINE_API_BASE_URL, BuildConfig.API_BASE_URL)
             .takeIf(String::isNotBlank)?.let { baseUrl ->
-            HttpsOfflinePackageClient(baseUrl, apiCertificatePins)
+            // F12 — every successful response of this client re-anchors the
+            // trusted clock, so every offline expiry decision downstream uses
+            // server-anchored time instead of the device wall clock.
+            HttpsOfflinePackageClient(baseUrl, apiCertificatePins, trustedClock)
         }
     }
+
+    /**
+     * F12 — the single server-time-anchored clock for every offline expiry
+     * decision. Anchored after every successful server response (see
+     * [apiClient]); the anchor is persisted (encrypted) so a process restart
+     * re-derives trusted time from the LAST server confirmation, and a device
+     * clock that contradicts it beyond the ±301 s policy tolerance makes the
+     * clock UNCERTAIN (fail closed) until the next server contact.
+     */
+    private val trustedClock: TrustedClock by lazy { TrustedClock(EncryptedTrustedClockAnchorStore(this)) }
+
+    /** The trusted clock (server-anchored time source) behind the offline graph. */
+    fun trustedClock(): TrustedClock = trustedClock
+
+    /** Trusted 'now', or null when the clock is uncertain (F12) — callers must deny closed on null. */
+    fun trustedNow(): Instant? = trustedClock.now()
 
     override fun onCreate() {
         super.onCreate()
@@ -392,6 +413,7 @@ class CmsApplication : Application() {
                 AuthenticatedOfflinePackageStatusApi(client) { activeSession },
                 cache
             ),
+            trustedClock = trustedClock,
             publicKeyProvider = { OfflineKeystoreKeyManager.getOrCreatePublicKeySpki(alias) }
         )
     }

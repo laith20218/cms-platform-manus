@@ -163,9 +163,20 @@ class OfflineExamActivity : AppCompatActivity() {
             val openedOnline = runCatching { runtime.openOnline(packageId, subjectId) }.getOrNull()
             val opened = openedOnline ?: runtime.continueOffline(packageId, subjectId)
             val savedAnswers = runtime.pendingAnswers(packageId)
+            // F12 — resolve the trusted-clock uncertainty on the background thread
+            // (the encrypted anchor store must never be touched on the UI thread).
+            val clockUncertain = application?.trustedNow() == null
             runOnUiThread {
                 if (opened.isNullOrEmpty()) {
-                    status.text = getString(R.string.offline_exam_rejected)
+                    // F12 — an uncertain trusted clock (never anchored, or the
+                    // device wall clock contradicts the persisted server anchor
+                    // beyond the ±301 s tolerance) gets its honest reason; every
+                    // other rejection keeps the generic message.
+                    status.text = if (clockUncertain) {
+                        getString(R.string.offline_exam_denied_clock)
+                    } else {
+                        getString(R.string.offline_exam_rejected)
+                    }
                 } else {
                     questions = opened
                     currentQuestionIndex = currentQuestionIndex.coerceIn(0, questions.lastIndex)
