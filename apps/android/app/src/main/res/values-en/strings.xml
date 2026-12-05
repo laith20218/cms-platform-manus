@@ -90,4 +90,11 @@
     <string name="media_audio_error">Could not play the saved audio.</string>
     <string name="media_zoom_in">Zoom in</string>
     <string name="media_zoom_out">Zoom out</string>
+    <!-- F1 (recon fix 2026-12): chunked offline course-episode playback via
+         MediaDataSource (the cleartext loopback server is gone). -->
+    <string name="course_playback_unavailable">This file is no longer available offline — re-download it from the course page.</string>
+    <string name="course_playback_error">Could not play the offline file — try again.</string>
+    <string name="course_playback_audio_fallback">Offline audio file</string>
+    <string name="course_playback_audio_note">Playback runs from the local encrypted copy — stop the player when you are done.</string>
+    <string name="course_playback_overlay">Offline playback</string>
 </resources>

@@ -347,9 +347,10 @@ class CmsApplication : Application() {
             // Honest combined cap: the library cache bytes + the chunked episode
             // bytes share the 5 GiB CachePolicy.MAX_CACHE_BYTES budget.
             mediaBytesUsed = { mediaCache().catalogEntries().sumOf { it.bytes } },
-            // W5b-ii: the chunked loopback player launches on the MAIN thread
-            // (FLAG_SECURE OfflineCoursePlayerActivity; the in-process
-            // reassembly server lives inside that activity and dies with it).
+            // W5b-ii (F1 recon fix): the chunked player activity launches on the
+            // MAIN thread (FLAG_SECURE OfflineCoursePlayerActivity; its
+            // in-process MediaDataSource over the encrypted chunks lives inside
+            // that activity and dies with it).
             playerLauncher = { episodeId ->
                 Handler(Looper.getMainLooper()).post {
                     runCatching {
