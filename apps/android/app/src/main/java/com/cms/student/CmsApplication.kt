@@ -43,6 +43,7 @@ import com.cms.student.session.StoredNativeSession
 import com.cms.student.session.TokenSeal
 import com.cms.student.session.TokenStore
 import com.cms.student.security.IOfflinePackageStore
+import java.io.File
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -313,9 +314,17 @@ class CmsApplication : Application() {
             clock = Instant::now,
             sessionProvider = ::activeSessionForMedia,
             sessionRefresher = ::rotateNativeSessionForMedia,
-            onAuthDead = ::onNativeAuthRejected
+            onAuthDead = ::onNativeAuthRejected,
+            // F5 (recon fix): the device's own free storage joins the 10 GiB budget.
+            availableDiskBytes = { availableDeviceStorageBytes() }
         )
     }
+
+    /** F5 (recon fix): real free-storage probe via StatFs on the app's files volume. */
+    private fun availableDeviceStorageBytes(): Long = runCatching {
+        val stats = android.os.StatFs(filesDir.absolutePath)
+        stats.availableBlocksLong * stats.blockSizeLong
+    }.getOrDefault(Long.MAX_VALUE)
 
     /** The bridge-facing cache API (window.CmsNative Batch-4 methods). */
     fun mediaCache(): MediaCacheService = mediaCacheService
@@ -344,9 +353,15 @@ class CmsApplication : Application() {
             installationId = { installationId },
             executor = courseExecutor,
             clock = Instant::now,
-            // Honest combined cap: the library cache bytes + the chunked episode
-            // bytes share the 5 GiB CachePolicy.MAX_CACHE_BYTES budget.
-            mediaBytesUsed = { mediaCache().catalogEntries().sumOf { it.bytes } },
+            // F5 (recon fix): the HONEST combined cap counts EVERY offline store
+            // — library cache bytes + course-episode chunks + question-package
+            // envelopes (including their temporary replacement files) — against
+            // the owner-approved 10 GiB CachePolicy.MAX_CACHE_BYTES budget.
+            mediaBytesUsed = {
+                mediaCache().catalogEntries().sumOf { it.bytes } +
+                    offlinePackageStoreDirectoryBytes() +
+                    courseChunkStoreDirectoryBytes()
+            },
             // W5b-ii (F1 recon fix): the chunked player activity launches on the
             // MAIN thread (FLAG_SECURE OfflineCoursePlayerActivity; its
             // in-process MediaDataSource over the encrypted chunks lives inside
@@ -366,6 +381,22 @@ class CmsApplication : Application() {
 
     /** The encrypted chunked episode store — shared by the bridge service and the W5b-ii player. */
     fun courseEpisodeStore(): com.cms.student.media.ChunkedFileStore = courseChunkStore
+
+    // =====================================================================
+    // F5 (recon fix) — shared 10 GiB budget accounting: every offline store's
+    // on-disk bytes count against CachePolicy.MAX_CACHE_BYTES, including
+    // indexes, metadata and temporary replacement files.
+    // =====================================================================
+
+    /** Bytes used by the encrypted offline package envelopes (incl. tmp leftovers + records). */
+    private fun offlinePackageStoreDirectoryBytes(): Long = directorySize(File(filesDir, "offline-envelopes"))
+
+    /** Bytes used by the encrypted course-episode chunks (incl. staging + aside leftovers). */
+    private fun courseChunkStoreDirectoryBytes(): Long = directorySize(File(filesDir, "media-chunks"))
+
+    private fun directorySize(root: File): Long = runCatching {
+        root.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+    }.getOrDefault(0L)
 
     /** Native session for media downloads: the in-memory session, else the stored pair. */
     private fun activeSessionForMedia(): OfflineSession? {
