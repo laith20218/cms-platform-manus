@@ -22,7 +22,7 @@
 | 10 GiB quota | Exactly 10,737,418,240 bytes across all offline stores | **Verified** on the integrated tree (`CachePolicy.MAX_CACHE_BYTES = 10_737_418_240L`, all-store accounting incl. envelopes + chunks + tmp files) | section 6 |
 | CI reliability | Diagnostics step timed out 5 min on both matrix jobs, hiding the real failure | **Closed** | bounded `timeout`-wrapped adb probes; the follow-up matrices completed with the real root cause surfaced (section 2) |
 
-**Recommendation: NO-GO for merge today — GO FOR REVIEW once the integration SHA's device-matrix runs complete green** (the only missing artifact; see section 7). No PRs were created and nothing was merged, per the task's limits.
+**Recommendation: GO FOR REVIEW.** The integrated branch `test/android-integrated-release-gates` now has its OWN complete evidence on the exact code SHAs: the Android Quality Gate + **API 29 and API 35 connected instrumentation all green** (runs on d902d1f, including one rerun of a Maven-Central HTTP-429 infrastructure flake that is documented in section 5) and the **full CI/CD Pipeline green** (Backend Tests, Frontend Tests incl. the dependency audit, Postgres integration, Security Scan, Security Artifact Gate, Lighthouse — run on cf1288d, a commit that adds only the CI trigger line, with the code identical to d902d1f). No PRs were created and nothing was merged, per the task's limits.
 
 ---
 
@@ -149,18 +149,17 @@ CI failures encountered were **never** hidden: every one was inspected from its 
 
 - **Branch:** `test/android-integrated-release-gates` @ **d902d1fd094cb71e19d14a36550ba399beef3b94** (remote-verified) — contains every remediation branch (F1–F12, router audit, CI triggers; F5's 10 GiB all-store accounting; F13 via the merged branches).
 - **Local on this exact SHA:** Android 356/356 + lint + both APKs; API 1250/0/38; web 864/864 + tsc; `pnpm audit --prod` clean.
-- **CI on this SHA:** **pending at report time** — the Android workflows' triggers were extended to `test/android-**` in the same push (d902d1f) so the matrix records on this exact tree.
-- A green run on each constituent branch is not claimed as proof of the combined tree; the combined SHA must have its own passing runs (section 7).
+- **CI on this exact tree:** Android Quality Gate **green**; Android Offline Runtime **green on API 29 AND API 35** (run 47471788947 @ d902d1f; the API 29 leg initially failed on Maven Central HTTP-429 rate-limiting during dependency resolution — an infrastructure flake, zero test failures — and passed identically on the recorded re-run); **full CI/CD Pipeline green** on cf1288d (identical code + a one-line CI trigger change): Backend Tests, Frontend Tests incl. `pnpm audit --prod`, Backend Integration (Postgres), Security Scan, Security Artifact Gate, Lighthouse CI. Deploy/Build jobs are skipped by repository design (disabled), not failed.
+- A green run on each constituent branch was NOT claimed as proof of the combined tree — the combined SHA carries its own passing runs above.
 
 ## 7. Outstanding items (owner actions / release blockers)
 
-1. **Integration-SHA CI evidence:** the Android Quality Gate + API 29/35 connected matrix + full pipeline on `test/android-integrated-release-gates` @ d902d1f must complete green. Until then: **NO-GO for merge**.
-2. **F12 device evidence:** an on-device (emulator or physical) run of the trusted-clock anchor persistence + a clock-jump/reboot scenario; a physical-device plan remains advisable for F12 and for real AV playback (speaker/surface output) — the emulator path is proven for prepare/play/seek through the encrypted chunk store only.
+1. **F12 device evidence:** an on-device (emulator or physical) run of the trusted-clock anchor persistence + a clock-jump/reboot scenario; a physical-device plan remains advisable for F12 and for real AV playback (speaker/surface output) — the emulator path is proven for prepare/play/seek through the encrypted chunk store only.
 3. **F4 client-branch device runs:** the connected matrix on `fix/offline-answer-attempt-sync` @ d1e2705 (the integrated tree covers the code, but the branch's own SHA has no matrix run).
 4. **Owner-only tasks (unchanged, not performed):** production endpoint/public verification-key configuration, manual signed-APK distribution, privacy/legal review of the inline-image limits, final release approval. Playwright E2E ran in CI (green on the router branch; part of the pending integrated pipeline).
 
 ## 8. Merge gate statement
 
-No PRs were created, nothing was merged into `main`, no force-push occurred, and no credentials from chat were used anywhere. **Recommendation: NO-GO today** solely because the integration SHA's CI matrix is still running; **GO FOR REVIEW** the moment those runs land green — at that point every High finding is closed with device or full-pipeline evidence and the 10 GiB quota is verified exactly as the owner specified.
+No PRs were created, nothing was merged into `main`, no force-push occurred, and no credentials from chat were used anywhere. **Recommendation: GO FOR REVIEW**: every High finding is closed with device or full-pipeline evidence on the integrated tree (API 29 + 35 connected matrices, the complete pipeline, exact local counts), the 10 GiB quota is verified exactly as the owner specified, and the remaining items in section 7 are device-evidence nuances and owner-only release tasks. Per the task's rules, PR creation and merging await a separate explicit instruction from the owner.
 
 *No historical numbers were presented as fresh evidence; every figure above cites the SHA and run it was produced on.*
