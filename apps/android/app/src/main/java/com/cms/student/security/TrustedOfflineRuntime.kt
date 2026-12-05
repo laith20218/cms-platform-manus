@@ -42,6 +42,18 @@ class OfflineRevocationRefresher(
          * disposition instead.
          */
         data class Unreachable(val statusCode: Int? = null) : Outcome
+
+        /**
+         * F12 (integrated): the server ANSWERED but the verdict failed the freshness
+         * window (a confirmedAt older than the policy window, a future-issued
+         * confirmation, or a mismatched package). Distinct from [Unreachable]:
+         * a transport failure keeps the persisted confirmation untouched (F2 —
+         * airplane mode must not destroy offline continuation), while a stale
+         * response degrades the persisted state to UNKNOWN so continuation fails
+         * closed — without invalidating the envelope (a later fresh confirmation
+         * can still re-activate it).
+         */
+        data class Stale(val statusCode: Int? = null) : Outcome
     }
 
     fun refresh(packageId: UUID, installationId: String, now: Instant = Instant.now()): Outcome {
@@ -62,7 +74,7 @@ class OfflineRevocationRefresher(
             status.confirmedAt.isAfter(now.plusSeconds(maximumConfirmationAgeSeconds))
         ) {
             cache.applyConfirmedStatus(packageId, RevocationStatus.UNKNOWN)
-            return Outcome.Unreachable(null)
+            return Outcome.Stale(null)
         }
 
         val active = status.status.equals("active", ignoreCase = true) &&

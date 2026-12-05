@@ -48,7 +48,12 @@ class TrustedOfflineRuntimeTest {
         val now = Instant.parse("2026-08-20T12:00:00Z")
         val cache = CachedOfflineRevocationStatusProvider()
         val staleApi = OfflinePackageStatusApi { id, _ -> OfflinePackageStatus(id, "active", now.plusSeconds(600), null, now.minusSeconds(301)) }
-        assertTrue(OfflineRevocationRefresher(staleApi, cache).refresh(packageId, "installation", now) == OfflineRevocationRefresher.Outcome.Unreachable(null))
+        // Integrated F2+F12 semantics: a stale confirmation is a distinct
+        // Outcome.Stale — the server ANSWERED, but the verdict failed the
+        // freshness window, so it is not a trustworthy confirmation (and must
+        // not be conflated with a transport Unreachable, which preserves the
+        // persisted confirmation per F2).
+        assertTrue(OfflineRevocationRefresher(staleApi, cache).refresh(packageId, "installation", now) == OfflineRevocationRefresher.Outcome.Stale(null))
         assertTrue(cache.status(packageId) == RevocationStatus.UNKNOWN)
     }
 }

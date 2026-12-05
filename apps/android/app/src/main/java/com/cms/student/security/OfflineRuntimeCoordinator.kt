@@ -46,7 +46,6 @@ class OfflineRuntimeCoordinator(
      * must then still carry a non-empty subject scope (fail-closed), while the
      * per-subject membership check only applies when the caller KNEW a subject.
      */
-     */
     fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val entitlement = packageClient.issueEntitlement(session)
@@ -63,6 +62,8 @@ class OfflineRuntimeCoordinator(
                 packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
                 return null
             }
+            is OfflineRevocationRefresher.Outcome.Stale ->
+                throwStaleDownload(envelope.manifest.packageId, session)
             is OfflineRevocationRefresher.Outcome.Unreachable -> {
                 // No server verdict — the download cannot complete, but the failure
                 // must surface honestly (network/auth), never as a silent rejection.
@@ -76,6 +77,12 @@ class OfflineRuntimeCoordinator(
             return null
         }
         return envelope.manifest.packageId
+    }
+
+    /** F12 (integrated): a stale status confirmation also fails the download honestly. */
+    private fun throwStaleDownload(packageId: UUID, session: OfflineSession): Nothing {
+        packageStore.invalidate(packageId, session.studentId, session.installationId)
+        throw OfflineTransportException(null, message = "Offline package status confirmation is stale")
     }
 
     /** Online package opening forces a fresh status confirmation before decrypting. */
@@ -199,6 +206,9 @@ class OfflineRuntimeCoordinator(
             is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
                 return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
             }
+            is OfflineRevocationRefresher.Outcome.Stale ->
+                // A stale verdict is no verdict: keep every pending answer and retry.
+                return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
             is OfflineRevocationRefresher.Outcome.Unreachable -> when (refresh.statusCode) {
                 401 -> return OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
                 403 -> return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
@@ -260,9 +270,16 @@ class OfflineRuntimeCoordinator(
                 packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
                 if (!outcome.active) packageStore.invalidate(packageId, session.studentId, session.installationId)
             }
+            is OfflineRevocationRefresher.Outcome.Stale -> {
+                // F12 (integrated): the server answered but the verdict failed the
+                // freshness window — degrade the persisted confirmation to UNKNOWN so
+                // offline continuation fails closed, WITHOUT invalidating the envelope
+                // (this is not a revocation; a fresh confirmation can re-activate it).
+                packageStore.updateConfirmedStatus(packageId, RevocationStatus.UNKNOWN, null, session.studentId, session.installationId)
+            }
             is OfflineRevocationRefresher.Outcome.Unreachable -> {
-                // No server verdict: keep the persisted confirmation untouched — a transport
-                // failure must never look like (or cause) a revocation (F2).
+                // No server verdict (transport): keep the persisted confirmation untouched —
+                // a transport failure must never look like (or cause) a revocation (F2).
             }
         }
         return outcome

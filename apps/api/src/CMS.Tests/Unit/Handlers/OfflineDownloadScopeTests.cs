@@ -56,8 +56,8 @@ public sealed class OfflineDownloadScopeTests
         result.ExamId.Should().Be(exam.Id);
         result.ExamTitle.Should().Be(exam.TitleAr);
         issued.Should().HaveCount(1);
-        var payload = JsonDocument.Parse(issued[0]).RootElement;
-        var questionIds = payload.EnumerateArray().Select(row => row.GetProperty("Id").GetString()).ToList();
+        var payload = JsonDocument.Parse(issued[0]).RootElement; // F3 integrated contract: camelCase serialization
+        var questionIds = payload.EnumerateArray().Select(row => row.GetProperty("id").GetString()).ToList();
         questionIds.Should().Contain(examQuestionRow.Id.ToString());
         questionIds.Should().NotContain(otherQuestion.Id.ToString());
     }
@@ -186,6 +186,6 @@ public sealed class OfflineDownloadScopeTests
             ["Features:OfflinePackageIssuanceImplemented"] = "true"
         }).Build();
 
-        return new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, lifecycle.Object, new Mock<ISecurityAuditWriter>().Object);
+        return new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, lifecycle.Object, new Mock<ISecurityAuditWriter>().Object, new Mock<IPresignedUrlService>().Object);
     }
 }
