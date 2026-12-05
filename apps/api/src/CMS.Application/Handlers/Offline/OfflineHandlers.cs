@@ -662,7 +662,27 @@ public class OfflineHandlers :
         for (var i = 0; i < answerResults.Length; i++)
             acknowledgments.Add(answerResults[i] ?? new OfflineAnswerResultDto(req.Answers[i].QuestionId, false, "الإجابة لم تُعالج"));
 
-        await _unitOfWork.SaveChangesAsync(ct);
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (Microsoft.EntityFrameworkCore.DbUpdateException ex)
+        {
+            // F4 idempotency is enforced by the partial UNIQUE index
+            // ix_attempt_logs_student_id_attempt_key (WHERE attempt_key IS NOT
+            // NULL): a CONCURRENT duplicate delivery of the same (student,
+            // attempt_key) races past the check-then-act dedup above and is
+            // rejected HERE by the database itself. The single SaveChanges is
+            // the batch's atomic transaction — nothing is committed, nothing is
+            // double-graded, and the client (which treats every non-2xx as a
+            // retryable transport failure, keeping its answers pending) retries;
+            // the retry's AnyAsync dedup then acks the already-persisted attempt
+            // WITHOUT re-grading it. "Never grade twice" holds under concurrency.
+            throw new DomainException(
+                "تعارض مزامنة متزامنة: سُجّلت هذه المحاولة بالفعل من طلب آخر؛ أعد المحاولة وستُعتمد دون تصحيح مزدوج",
+                ex,
+                "OFFLINE_SYNC_CONCURRENT_DUPLICATE");
+        }
 
         return new SyncResultDto(
             req.Answers.Count,

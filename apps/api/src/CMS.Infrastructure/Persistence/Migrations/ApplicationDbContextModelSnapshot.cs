@@ -413,7 +413,9 @@ namespace CMS.Infrastructure.Persistence.Migrations
                         .HasFilter("exam_session_id IS NOT NULL");
 
                     b.HasIndex("StudentId", "AttemptKey")
-                        .HasDatabaseName("ix_attempt_logs_student_id_attempt_key");
+                        .IsUnique()
+                        .HasDatabaseName("ix_attempt_logs_student_id_attempt_key")
+                        .HasFilter("attempt_key IS NOT NULL");
 
                     b.ToTable("attempt_logs");
                 });
