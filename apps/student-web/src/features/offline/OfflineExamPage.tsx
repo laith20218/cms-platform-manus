@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { toast } from 'sonner';
-import { AlertTriangle, Clock, CloudOff, Flag, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, BookOpen, Clock, CloudOff, Flag, ImageOff, Loader2, XCircle } from 'lucide-react';
 import { QuestionRow, type QuestionRowData } from '@/components/QuestionRow';
+import { isMatchingType } from '@/features/questions/services/matching';
 // D-24 parity — the submit confirm rides the shared Radix CenteredDialog
 // (focus-trapped + ESC), exactly like the online ExamPage.
 import { CenteredDialog } from '@/components/ui/Overlays';
@@ -69,6 +70,23 @@ export default function OfflineExamPage() {
   const [denyCode, setDenyCode] = useState('');
   const [payload, setPayload] = useState<OfflineExamPayload | null>(null);
   const [selection, setSelection] = useState<Record<string, string[]>>({});
+  /**
+   * F3 — the structured drafts for the non-single answer types. The bridge's
+   * ONE capture method (captureOfflineAnswer) carries a single optionId per
+   * call, so until the per-type sync protocol lands (workstream F4) these maps
+   * are the page's complete structured record:
+   *  - MultipleSelect: the full checked set ALSO lives in `selection` (the
+   *    row renders it); the bridge records its FIRST element as the pending
+   *    answer.
+   *  - Essay: the free-text draft (free text cannot ride an optionId field).
+   *  - وصل (Matching): the promptId → targetId pairing maps (the bridge
+   *    records the first selected target).
+   * Nothing is faked into the encrypted store — the drafts above stay in this
+   * page state and per-type sync grading lands with F4.
+   */
+  const [essayDrafts, setEssayDrafts] = useState<Record<string, string>>({});
+  const [matchingPairs, setMatchingPairs] = useState<Record<string, Record<string, string>>>({});
+  const [matchingMultiPairs, setMatchingMultiPairs] = useState<Record<string, Record<string, string[]>>>({});
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [syncPhase, setSyncPhase] = useState<SyncPhase>('idle');
   const [resultMessage, setResultMessage] = useState<string | null>(null);
@@ -132,28 +150,128 @@ export default function OfflineExamPage() {
     if (syncTimer.current != null) window.clearInterval(syncTimer.current);
   }, []);
 
-  const answeredCount = useMemo(
-    () => Object.values(selection).filter((answer) => answer.length > 0).length,
-    [selection],
-  );
+  // F3 — per-type answered counting: an option set, a non-empty essay draft or
+  // any وصل pairing each count as answered (the وصل semantics mirror the online
+  // ExamPage: any saved pair = answered).
+  const answeredCount = useMemo(() => {
+    if (!payload) return 0;
+    let count = 0;
+    for (const question of payload.questions) {
+      if (isMatchingType(question.type)) {
+        const hasPairs = question.matching?.allowMultiMap
+          ? Object.values(matchingMultiPairs[question.id] ?? {}).some((targets) => targets.length > 0)
+          : Object.keys(matchingPairs[question.id] ?? {}).length > 0;
+        if (hasPairs) count++;
+      } else if (question.type.toLowerCase() === 'essay') {
+        if ((essayDrafts[question.id] ?? '').trim().length > 0) count++;
+      } else if ((selection[question.id] ?? []).length > 0) {
+        count++;
+      }
+    }
+    return count;
+  }, [payload, selection, essayDrafts, matchingPairs, matchingMultiPairs]);
   const total = payload?.questions.length ?? 0;
 
-  // ---- Selection: optimistic set + synchronous native capture (deny → revert). ----
-  const handleSelect = useCallback((question: OfflineExamQuestionPayload, optionId: string) => {
-    const previous = selection[question.id] ?? [];
-    setSelection((prev) => ({ ...prev, [question.id]: [optionId] }));
-    const startedAt = questionStartedAt.current[question.id] ?? Date.now();
+  /** Think-time since this question's last captured answer (floored + bridge-capped). */
+  const takeDurationSeconds = useCallback((questionId: string) => {
+    const startedAt = questionStartedAt.current[questionId] ?? Date.now();
     const durationSeconds = Math.min(
       OFFLINE_EXAM_MAX_DURATION_SECONDS,
       Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
     );
-    questionStartedAt.current[question.id] = Date.now();
-    const code = captureOfflineAnswer(question.id, optionId, durationSeconds);
-    if (code !== 'recorded') {
-      toast.error(CAPTURE_DENY_MESSAGE);
-      setSelection((prev) => ({ ...prev, [question.id]: previous }));
-    }
-  }, [selection]);
+    questionStartedAt.current[questionId] = Date.now();
+    return durationSeconds;
+  }, []);
+
+  /** Records one single-optionId capture; false → the caller reverts + toasts. */
+  const recordCapture = useCallback(
+    (questionId: string, optionId: string) =>
+      captureOfflineAnswer(questionId, optionId, takeDurationSeconds(questionId)) === 'recorded',
+    [takeDurationSeconds],
+  );
+
+  // ---- Selection: optimistic set + synchronous native capture (deny → revert). ----
+  const handleSelect = useCallback(
+    (question: OfflineExamQuestionPayload, optionId: string) => {
+      const previous = selection[question.id] ?? [];
+      // MultipleSelect TOGGLES inside the set (the full set renders as checked
+      // checkboxes); every other choice type replaces the set (single answer).
+      const next = question.type === 'MultipleSelect'
+        ? (previous.includes(optionId) ? previous.filter((id) => id !== optionId) : [...previous, optionId])
+        : [optionId];
+      setSelection((prev) => ({ ...prev, [question.id]: next }));
+      // The bridge's capture contract takes ONE optionId per call: the FIRST
+      // element of the current set records the pending answer (the structured
+      // set itself stays in `selection` — per-type sync grading lands with F4).
+      // An emptied set has nothing to record — the bridge exposes no clear
+      // method, so the last captured answer stays in the encrypted store.
+      const capturedOptionId = next[0];
+      if (!capturedOptionId) return;
+      if (!recordCapture(question.id, capturedOptionId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setSelection((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [selection, recordCapture],
+  );
+
+  // ---- Essay: the structured free-text draft (the row's essayDraft surface). ----
+  // Free text cannot ride the single-optionId capture method (an id is capped
+  // at 256 chars and is not prose); the draft stays in this page state until
+  // the per-type sync protocol (F4) carries it — no fake capture is recorded.
+  const handleEssayChange = useCallback((questionId: string, value: string) => {
+    setEssayDrafts((prev) => ({ ...prev, [questionId]: value }));
+  }, []);
+
+  // ---- وصل pairing: optimistic map + capture of the first selected target. ----
+  const handleMatchingPairsChange = useCallback(
+    (question: OfflineExamQuestionPayload, pairs: Record<string, string>) => {
+      const previous = matchingPairs[question.id] ?? {};
+      setMatchingPairs((prev) => ({ ...prev, [question.id]: pairs }));
+      // Same single-optionId bridge contract: the FIRST selected target records
+      // the answer event; the full structured pairing stays in the map above.
+      const firstTargetId = Object.values(pairs)[0];
+      if (!firstTargetId) return;
+      if (!recordCapture(question.id, firstTargetId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setMatchingPairs((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [matchingPairs, recordCapture],
+  );
+
+  // ---- وصل multi-map pairing: promptId → the selected target set. ----
+  const handleMatchingMultiPairsChange = useCallback(
+    (question: OfflineExamQuestionPayload, multi: Record<string, string[]>) => {
+      const previous = matchingMultiPairs[question.id] ?? {};
+      setMatchingMultiPairs((prev) => ({ ...prev, [question.id]: multi }));
+      const firstTargetId = Object.values(multi).flat()[0];
+      if (!firstTargetId) return;
+      if (!recordCapture(question.id, firstTargetId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setMatchingMultiPairs((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [matchingMultiPairs, recordCapture],
+  );
+
+  /**
+   * Per-row answered gate for the SHARED row. Single-choice types keep today's
+   * behavior (the row locks after the first captured answer). MultipleSelect,
+   * Essay and وصل rows stay interactive while their structured drafts grow —
+   * the row's `answered` flag disables its controls, which would make
+   * multi-answer capture impossible after the first toggle/keystroke/pair.
+   * (The header's answered count is computed per-type above, not from this.)
+   */
+  const isRowAnswered = useCallback(
+    (question: OfflineExamQuestionPayload) => {
+      if (question.type === 'MultipleSelect' || isMatchingType(question.type) || question.type.toLowerCase() === 'essay') {
+        return false;
+      }
+      return (selection[question.id] ?? []).length > 0;
+    },
+    [selection],
+  );
 
   // ---- Submit: confirm dialog → enqueue sync → poll the disposition. ----
   const submit = useCallback(() => {
@@ -238,9 +356,23 @@ export default function OfflineExamPage() {
     // «السؤال N من M» rides every row header (the shared row renders it), while
     // the page header carries the answered count + the package expiry window.
     number: index + 1,
+    // The shared row renders the PLAIN text (it exposes no rich-text prop);
+    // textHtml/explanationHtml stay wrapper-parsed for contract parity only.
     text: question.text,
     type: question.type,
-    options: question.options.map((option) => ({ id: option.id, letter: option.letter, text: option.text })),
+    paragraphTag: question.paragraphTag ?? null,
+    options: question.options.map((option) => ({
+      id: option.id,
+      letter: option.letter,
+      text: option.text,
+      imageUrl: option.imageUrl ?? null,
+    })),
+    images: (question.images ?? []).map((image) => ({
+      id: image.id,
+      imageUrl: image.imageUrl,
+      altText: image.altText ?? null,
+    })),
+    matching: question.matching ?? null,
   });
 
   return (
@@ -303,16 +435,62 @@ export default function OfflineExamPage() {
         data-testid="offline-exam-list"
       >
         {payload.questions.map((question, index) => (
-          <QuestionRow
-            key={question.id}
-            testIdPrefix="offline-exam"
-            question={rowData(question, index)}
-            index={index}
-            total={total}
-            isAnswered={(selection[question.id] ?? []).length > 0}
-            selected={selection[question.id] ?? []}
-            onSelect={(optionId) => handleSelect(question, optionId)}
-          />
+          <Fragment key={question.id}>
+            {/* NOTE: the row's essay capture rides essayDraft/onEssayChange (its
+                controlled textarea surface). Its onConfirm button is practice-only
+                UI («التصحيح فوري — إجابتك تُحفظ على الخادم») — that immediate
+                server-grading claim is never true offline, so it stays unwired. */}
+            <QuestionRow
+              testIdPrefix="offline-exam"
+              question={rowData(question, index)}
+              index={index}
+              total={total}
+              isAnswered={isRowAnswered(question)}
+              selected={selection[question.id] ?? []}
+              onSelect={(optionId) => handleSelect(question, optionId)}
+              essayDraft={essayDrafts[question.id] ?? ''}
+              onEssayChange={(value) => handleEssayChange(question.id, value)}
+              matchingPairs={matchingPairs[question.id] ?? {}}
+              onMatchingPairsChange={(pairs) => handleMatchingPairsChange(question, pairs)}
+              matchingMultiPairs={matchingMultiPairs[question.id] ?? {}}
+              onMatchingMultiPairsChange={(multi) => handleMatchingMultiPairsChange(question, multi)}
+            />
+            {/* F3 — honest per-question note: the server OMITTED images it could
+                not inline (unfetchable/oversized); the question itself stays valid. */}
+            {(question.omittedImageCount ?? 0) > 0 && (
+              <p
+                role="note"
+                data-testid={`offline-exam-omitted-images-${question.id}`}
+                className="flex items-center gap-1.5 pb-3 text-xs text-[var(--cms-text-muted)]"
+              >
+                <ImageOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                بعض الصور غير متاحة دون اتصال
+              </p>
+            )}
+            {/* F3 — the post-submit explanation reveal. The shared row's feedback
+                prop cannot carry it (its banner claims immediate server grading,
+                which never happens offline), so a collapsed <details> below the
+                row reveals the plain explanation + reference once the exam's
+                sync settles. Correct answers NEVER ship in the payload. */}
+            {syncPhase === 'done' && (question.explanation || question.reference) && (
+              <details
+                data-testid={`offline-exam-explanation-${question.id}`}
+                className="mb-3 rounded-xl border border-[var(--cms-line)] p-3.5"
+              >
+                <summary className="flex cursor-pointer items-center gap-1.5 text-xs font-bold text-[var(--cms-teal-800)]">
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" /> الشرح
+                </summary>
+                {question.explanation && (
+                  <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--cms-text-soft)]">
+                    {question.explanation}
+                  </p>
+                )}
+                {question.reference && (
+                  <p className="mt-2 text-xs text-[var(--cms-text-muted)]">المرجع: {question.reference}</p>
+                )}
+              </details>
+            )}
+          </Fragment>
         ))}
       </div>
 
