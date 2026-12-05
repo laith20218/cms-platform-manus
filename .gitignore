@@ -162,3 +162,7 @@ apps/student-web/public/e2e-test-doc.pdf
 apps/student-web/e2e/screenshots/*
 !apps/student-web/e2e/screenshots/w14.4-*.png
 apps/student-web/public/e2e-test-doc-1111.pdf
+
+# === Kotlin / Gradle local session + build artifacts ===
+.kotlin/
+sessions/
