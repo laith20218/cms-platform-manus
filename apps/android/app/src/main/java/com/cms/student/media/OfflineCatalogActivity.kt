@@ -31,6 +31,9 @@ class OfflineCatalogActivity : MediaViewerActivity() {
     private var emptyLabel: TextView? = null
     private var loginRow: LinearLayout? = null
 
+    /** F6 (recon fix): in-flight async cache operations — cancelled on destroy. */
+    private val pendingOperations = java.util.concurrent.CopyOnWriteArrayList<CacheOperation>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         rootLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -45,9 +48,20 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         val clearButton = Button(this).apply {
             setText(R.string.offline_catalog_clear)
             setOnClickListener {
-                mediaService()?.clearCache()
-                Toast.makeText(this@OfflineCatalogActivity, R.string.offline_catalog_cleared, Toast.LENGTH_SHORT).show()
-                refreshList()
+                // F6 (recon fix): the wipe (encrypted store + index writes) runs on the
+                // cache executor; the toast + refresh land back on the main thread.
+                val service = mediaService()
+                if (service == null) {
+                    refreshList()
+                    return@setOnClickListener
+                }
+                val operation = service.clearCacheAsync {
+                    runOnUiThread {
+                        Toast.makeText(this@OfflineCatalogActivity, R.string.offline_catalog_cleared, Toast.LENGTH_SHORT).show()
+                        refreshList()
+                    }
+                }
+                pendingOperations.add(operation)
             }
         }
         header.addView(clearButton)
@@ -101,7 +115,21 @@ class OfflineCatalogActivity : MediaViewerActivity() {
 
     private fun open(entry: MediaCacheEntry) {
         val service = mediaService() ?: return
-        when (val code = service.openLocal(entry.contentId)) {
+        // F6 (recon fix): the bounded entitlement re-check is a REAL network call when
+        // the device is online — it runs on the cache executor now, never on the UI
+        // thread (where Android forbids networking; the old swallowed
+        // NetworkOnMainThreadException silently degraded every online open into
+        // UNAVAILABLE and could surface a false denied_stale). The verdict marshals
+        // back to the main thread; destruction cancels the pending operation.
+        val operation = service.openLocalAsync(entry.contentId) { code ->
+            runOnUiThread { showOpenResult(code) }
+        }
+        pendingOperations.add(operation)
+    }
+
+    /** Maps one async open result code to its user-facing toast (main thread). */
+    private fun showOpenResult(code: String) {
+        when (code) {
             CacheStatus.OPENED -> Unit
             CacheStatus.DENIED_AUTH -> Toast.makeText(this, R.string.media_open_denied_auth, Toast.LENGTH_LONG).show()
             CacheStatus.DENIED_STALE -> Toast.makeText(this, R.string.media_open_denied_stale, Toast.LENGTH_LONG).show()
@@ -130,6 +158,15 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             service.progressBus().unregister(progressListener)
         }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        // F6 (recon fix): a destroyed catalog must never be called back (its window is
+        // gone); pending entitlement checks are cancelled so their callbacks are
+        // suppressed instead of touching a dead Activity.
+        pendingOperations.forEach { it.cancel() }
+        pendingOperations.clear()
+        super.onDestroy()
     }
 
     /** Two-line rows: title; kind label + size + offline-availability badge. */

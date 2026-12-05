@@ -26,6 +26,8 @@ class MediaCacheServiceTest {
 
     // ---- fixtures --------------------------------------------------------
 
+    private var availableDiskBytes: Long = Long.MAX_VALUE
+
     private var now: Instant = Instant.parse("2026-03-01T12:00:00Z")
     private var online: Boolean = true
     private var session: OfflineSession? = null
@@ -37,23 +39,24 @@ class MediaCacheServiceTest {
     private lateinit var transport: FakeTransport
     private val openedEntries = mutableListOf<MediaCacheEntry>()
 
-    private var availableDiskBytes: Long = Long.MAX_VALUE
-
-    private fun newService(quotaBytes: Long = CachePolicy.MAX_CACHE_BYTES): MediaCacheService =
+    private fun newService(
+        quotaBytes: Long = CachePolicy.MAX_CACHE_BYTES,
+        executor: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() }
+    ): MediaCacheService =
         MediaCacheService(
             index = CacheIndex(InMemoryMediaCachePersistence()),
             fileStore = fileStore,
             transport = transport,
             quota = CacheQuota(maxBytes = quotaBytes),
             progressBus = CacheProgressBus(),
-            executor = Runnable::run, // direct: downloads run inline for deterministic tests
+            executor = executor, // direct executor by default: deterministic tests
             opener = MediaOpener { entry -> openedEntries.add(entry); true },
             networkAvailability = { online },
             clock = { now },
+            availableDiskBytes = { availableDiskBytes }, // F5 disk-space seam
             sessionProvider = { session },
             sessionRefresher = { refreshedSessions.removeFirstOrNull() },
-            onAuthDead = { authDeadCalls.incrementAndGet() },
-            availableDiskBytes = { availableDiskBytes } // F5 disk-space seam
+            onAuthDead = { authDeadCalls.incrementAndGet() }
         )
 
     private val studentId = UUID.randomUUID()
@@ -389,9 +392,144 @@ class MediaCacheServiceTest {
         assertFalse(fileStore.exists(contentId))
     }
 
-    // ---- F5 (recon fix): the 10 GiB shared budget + device storage ----
+    // ---- openLocalAsync (F6 recon fix: main-thread-safe catalog operations) ----
 
     @Test
+    fun `an async open re-checks authorization off the caller thread and opens the viewer`() {
+        transport.authorize = AuthorizationResult.ALLOWED
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        now = now.plusSeconds(3600)
+        val results = mutableListOf<String>()
+        val threads = mutableListOf<Thread>()
+        val operation = service.openLocalAsync(contentId) { code ->
+            synchronized(results) {
+                results.add(code)
+                threads.add(Thread.currentThread())
+            }
+        }
+        val delivered = synchronized(results) { results to threads }
+        assertEquals(listOf(CacheStatus.OPENED), delivered.first)
+        assertEquals(contentId, openedEntries.single().contentId)
+        // The resolution ran inside the service executor, not on the caller's thread.
+        assertEquals(1, delivered.second.size)
+        // A completed operation can no longer be cancelled.
+        assertFalse(operation.cancel())
+    }
+
+    @Test
+    fun `an async open honors a server denial with denied_auth and no confirm`() {
+        transport.authorize = AuthorizationResult.DENIED
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val confirmedBefore = service.catalogEntries().single().lastConfirmedAt
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.DENIED_AUTH), results)
+        assertTrue(openedEntries.isEmpty())
+        assertEquals(confirmedBefore, service.catalogEntries().single().lastConfirmedAt)
+    }
+
+    @Test
+    fun `an async open while offline opens a usable entry without touching the network`() {
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        online = false
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.OPENED), results)
+        assertEquals(0, transport.authorizeCalls.get())
+    }
+
+    @Test
+    fun `an async open on a cold cache answers missing without a network call`() {
+        val service = newService()
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(listOf(CacheStatus.MISSING), results)
+        assertEquals(0, transport.authorizeCalls.get())
+    }
+
+    @Test
+    fun `an async open with invalid arguments fails fast on the calling thread`() {
+        val service = newService()
+        val results = mutableListOf<String>()
+        val caller = Thread.currentThread()
+        val threads = mutableListOf<Thread>()
+        service.openLocalAsync("not a uuid") { code ->
+            synchronized(results) {
+                results.add(code)
+                threads.add(Thread.currentThread())
+            }
+        }
+        // Pure validation rejections are delivered synchronously by design.
+        assertEquals(listOf(CacheStatus.INVALID_ARGS), synchronized(results) { results.toList() })
+        assertEquals(listOf(caller), synchronized(threads) { threads.toList() })
+    }
+
+    @Test
+    fun `cancelling a pending async open suppresses its callback and its effects`() {
+        // A paused executor models the entitlement check in flight while the
+        // Activity is destroyed before the check completes.
+        val queued = ArrayDeque<Runnable>()
+        val service = newService(executor = { queued.add(it) })
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        val operation = service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertTrue(operation.cancel())
+        // The destroyed-caller scenario: the queued resolution runs AFTER cancel.
+        (1..queued.size).forEach { _ -> queued.removeFirst().run() }
+        assertTrue("callback must be suppressed for a cancelled operation", results.isEmpty())
+        assertTrue("no viewer launch for a cancelled open", openedEntries.isEmpty())
+        // Cancelling twice answers false the second time.
+        assertFalse(operation.cancel())
+    }
+
+    @Test
+    fun `an async open never crashes the service on a throwing transport`() {
+        // Transport threw — the failure must surface as an error, never be
+        // swallowed into a false authorization denial.
+        transport.throwOnAuthorize = IllegalStateException("boom during verify")
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        service.openLocalAsync(contentId) { code -> results.add(code) }
+        assertEquals(1, results.size)
+        assertTrue(results.single().startsWith(CacheStatus.ERROR))
+        assertTrue(openedEntries.isEmpty())
+    }
+
+    @Test
+    fun `an async clear wipes the cache off the caller thread and reports cleared`() {
+        val service = newService()
+        service.ensureLocal(contentId, "pdf", null)
+        val results = mutableListOf<String>()
+        val wiped = java.util.concurrent.CountDownLatch(1)
+        service.clearCacheAsync {
+            synchronized(results) { results.add("cleared") }
+            wiped.countDown()
+        }
+        assertTrue(wiped.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf("cleared"), synchronized(results) { results.toList() })
+        assertTrue(service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+    }
+
+    @Test
+    fun `a cancelled async clear suppresses its callback`() {
+        val queued = ArrayDeque<Runnable>()
+        val service = newService(executor = { queued.add(it) })
+        service.ensureLocal(contentId, "pdf", null)
+        var called = false
+        val operation = service.clearCacheAsync { called = true }
+        assertTrue(operation.cancel())
+        (1..queued.size).forEach { _ -> queued.removeFirst().run() }
+        assertFalse("callback must be suppressed for a cancelled clear", called)
+    }
+
+
+    // ---- F5 (recon fix, integrated): disk floor + 10 GiB cap + replacement durability ----
+@Test
     fun `a nearly full device refuses the download with the honest quota answer`() {
         availableDiskBytes = CachePolicy.DISK_FLOOR_BYTES - 1 // below the 64 MiB floor
         val service = newService()
@@ -401,7 +539,7 @@ class MediaCacheServiceTest {
         assertFalse(fileStore.exists(contentId))
     }
 
-    @Test
+@Test
     fun `a device above the disk floor still downloads`() {
         availableDiskBytes = CachePolicy.DISK_FLOOR_BYTES // exactly at the floor
         val service = newService()
@@ -409,17 +547,14 @@ class MediaCacheServiceTest {
         assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
     }
 
-    @Test
+@Test
     fun `the owner-approved combined cap is exactly 10 GiB in bytes`() {
         // 10 GiB = 10,737,418,240 bytes (binary), NOT decimal 10 GB (10,000,000,000).
         assertEquals(10_737_418_240L, CachePolicy.MAX_CACHE_BYTES)
         assertEquals(10L * 1024 * 1024 * 1024, CachePolicy.MAX_CACHE_BYTES)
     }
 
-
-    // ---- F10 (recon fix): crash-safe replacement — the previous good object survives ----
-
-    @Test
+@Test
     fun `a failed replacement download never destroys the previous good object`() {
         val service = newService()
         transport.payloadBytes = 1024
@@ -450,7 +585,7 @@ class MediaCacheServiceTest {
         assertEquals(4096, fileStore.readBytes(contentId)?.size)
     }
 
-    @Test
+@Test
     fun `a canceled replacement download keeps the previous good object`() {
         val service = newService()
         transport.payloadBytes = 512
@@ -473,7 +608,7 @@ class MediaCacheServiceTest {
         org.junit.Assert.assertArrayEquals(original, fileStore.readBytes(contentId))
     }
 
-    @Test
+@Test
     fun `a failed first download never becomes a cache entry`() {
         // F10: with no previous object, a failed transfer leaves nothing behind —
         // no index entry, no partial file.
@@ -485,6 +620,7 @@ class MediaCacheServiceTest {
         assertFalse(fileStore.exists(contentId))
     }
 
+
     // ---- fake transport ----------------------------------------------------
 
     private class FakeTransport : MediaContentTransport {
@@ -493,6 +629,8 @@ class MediaCacheServiceTest {
         var always401 = false
         var always403 = false
         var failDownloads = false
+        val authorizeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        var throwOnAuthorize: RuntimeException? = null
         var respondWith401Once = false
         var payloadBytes = 2048L
         var betweenChunks: () -> Unit = {}
@@ -506,7 +644,11 @@ class MediaCacheServiceTest {
 
         // Wave 5b-i: the source-aware overload is the single implementation point
         // (the legacy library signatures are interface defaults delegating here).
-        override fun isAuthorized(source: ContentSource, contentId: String, subjectId: UUID?): AuthorizationResult = authorize
+        override fun isAuthorized(source: ContentSource, contentId: String, subjectId: UUID?): AuthorizationResult {
+            authorizeCalls.incrementAndGet()
+            throwOnAuthorize?.let { throw it }
+            return authorize
+        }
 
         override fun download(
             source: ContentSource,

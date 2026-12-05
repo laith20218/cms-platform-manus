@@ -186,7 +186,10 @@ class OfflineRuntimeCoordinator(
      * the encrypted pending answers — a failed sync never destroys or marks them.
      */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
-        when (val refresh = refreshStatusInternal(session, packageId)) {
+        // F12: trusted time only — an UNCERTAIN clock is an honest no-verdict:
+        // answers stay pending and the retry re-anchors on the server response.
+        val now = trustedNow() ?: return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
+        when (val refresh = refreshStatusInternal(session, packageId, now)) {
             is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
                 return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
             }
@@ -257,7 +260,6 @@ class OfflineRuntimeCoordinator(
             }
         }
         return outcome
-    }
     }
 
     private fun decryptAndParse(session: OfflineSession, packageId: UUID, subjectId: UUID): List<OfflineQuestion>? {
