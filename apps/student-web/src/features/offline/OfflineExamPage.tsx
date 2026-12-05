@@ -88,6 +88,21 @@ function pairsFromMap(map: Record<string, string>): Array<{ promptId: string; ta
   return pairs.length > 0 ? pairs : null;
 }
 
+/**
+ * F3 — the offline server contract grades MultipleSelect, Ordering, Clinical,
+ * ImageBased and Interactive by OPTION-SET equality (`OfflineHandlers.GradeAnswer`
+ * accepts `selectedOptionIds` ONLY for these five types; a single-option shape is
+ * rejected with "هذا النوع من الأسئلة يقبل مجموعة خيارات فقط"). The web player
+ * must therefore capture TOGGLED SETS for all five — exactly like the Android
+ * native fallback — or every answer for the four non-MultipleSelect types is
+ * silently unanswerable (captured single, then rejected at sync). Mcq/TrueFalse
+ * stay single-choice (their server branch requires exactly one option).
+ */
+const SET_ANSWER_TYPES = new Set(['multipleselect', 'ordering', 'clinical', 'imagebased', 'interactive']);
+function isSetAnswerType(type: string): boolean {
+  return SET_ANSWER_TYPES.has(type.trim().toLowerCase());
+}
+
 export default function OfflineExamPage() {
   // The route param is display/context only — the bridge owns the package identity.
   const { packageId: routePackageId } = useParams<{ packageId: string }>();
@@ -297,14 +312,18 @@ export default function OfflineExamPage() {
   const handleSelect = useCallback(
     (question: OfflineExamQuestionPayload, optionId: string) => {
       const previous = selection[question.id] ?? [];
-      // MultipleSelect TOGGLES inside the set (the full set renders as checked
-      // checkboxes); every other choice type replaces the set (single answer).
-      const isMulti = question.type === 'MultipleSelect';
+      // F3 — every set-graded type (MultipleSelect + Ordering/Clinical/
+      // ImageBased/Interactive) TOGGLES inside the set (the full set renders as
+      // checked checkboxes); the single-choice types replace the set. The set
+      // types ride the structured SET capture (exact set-equality grading); a
+      // single-choice captures its one option. An emptied set has nothing to
+      // record — the last captured answer honestly stays pending.
+      const isMulti = isSetAnswerType(question.type);
       const next = isMulti
         ? (previous.includes(optionId) ? previous.filter((id) => id !== optionId) : [...previous, optionId])
         : [optionId];
       setSelection((prev) => ({ ...prev, [question.id]: next }));
-      // F4 — MultipleSelect captures the FULL checked set (exact set-equality
+      // F4 — set types capture the FULL checked set (exact set-equality
       // grading); a single-choice captures its one option. An emptied set has
       // nothing to record — the last captured answer honestly stays pending.
       if (isMulti) {
@@ -388,15 +407,15 @@ export default function OfflineExamPage() {
 
   /**
    * Per-row answered gate for the SHARED row. Single-choice types keep today's
-   * behavior (the row locks after the first captured answer). MultipleSelect,
-   * Essay and وصل rows stay interactive while their structured drafts grow —
+   * behavior (the row locks after the first captured answer). Set-graded types
+   * (F3), Essay and وصل rows stay interactive while their structured drafts grow —
    * the row's `answered` flag disables its controls, which would make
    * multi-answer capture impossible after the first toggle/keystroke/pair.
    * (The header's answered count is computed per-type above, not from this.)
    */
   const isRowAnswered = useCallback(
     (question: OfflineExamQuestionPayload) => {
-      if (question.type === 'MultipleSelect' || isMatchingType(question.type) || question.type.toLowerCase() === 'essay') {
+      if (isSetAnswerType(question.type) || isMatchingType(question.type) || question.type.toLowerCase() === 'essay') {
         return false;
       }
       return (selection[question.id] ?? []).length > 0;
@@ -610,6 +629,10 @@ export default function OfflineExamPage() {
               isAnswered={isRowAnswered(question)}
               selected={selection[question.id] ?? []}
               onSelect={(optionId) => handleSelect(question, optionId)}
+              /* F3 — the offline server contract grades all five set types by
+                 set equality; the row must render checkbox semantics for them
+                 (online pages keep their own MultipleSelect-only default). */
+              multi={isSetAnswerType(question.type)}
               essayDraft={essayDrafts[question.id] ?? ''}
               onEssayChange={(value) => handleEssayChange(question.id, value)}
               matchingPairs={matchingPairs[question.id] ?? {}}
