@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using CMS.Application.Commands.Offline;
 using CMS.Application.DTOs.Offline;
@@ -14,7 +15,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using Moq;
 
 using CMS.Tests.Infrastructure;
 
@@ -29,6 +29,19 @@ namespace CMS.Tests.Integration;
 /// ix_attempt_logs_student_id_attempt_key (WHERE attempt_key IS NOT NULL) makes
 /// the database itself reject the second grade — never two AttemptLogs, never
 /// double-counted stats.
+///
+/// CI-hardened after run 47530669765 (2026-12-05): the suite runs in the plain
+/// Backend Tests job too (Testcontainers starts Docker-postgres when
+/// CMS_PHASE34_TEST_POSTGRES is unset), and the first version of this fixture
+/// failed there for two REAL fixture defects, both now fixed:
+///  1. the Moq cache double answered every GetAsync with null, so the sync path
+///     rejected the package as PACKAGE_EXPIRED before the race could start —
+///     the issuance-to-sync cache CONTRACT is now emulated by a shared in-memory
+///     ICacheService (SetAsync→GetAsync round-trip, production key shapes);
+///  2. the first ContinueWith read task.Result unconditionally — but the race is
+///     symmetric, EITHER handler may be the loser — both outcomes now capture
+///     faults, and any faulting outcome must be the honest F4
+///     OFFLINE_SYNC_CONCURRENT_DUPLICATE DomainException (never a silent crash).
 /// </summary>
 [Trait("Category", "PostgresIntegration")]
 [Collection("PostgresIntegration")]
@@ -61,6 +74,9 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
         // commits first wins; the loser either hits the dedup on a retry-later
         // read or is rejected by the unique index — the INVARIANT either way is
         // exactly one AttemptLog for the key and one grade worth of stats.
+        // Both handlers share the fixture's in-memory cache: production issuance
+        // (SetAsync) and sync (GetAsync) hit the SAME distributed cache, so the
+        // cache double must round-trip exactly that contract.
         await using var fixture = await CreateFixtureAsync();
         var package = await fixture.Handler.Handle(new DownloadOfflinePackageCommand(
             fixture.Student.Id, fixture.Subject.Id, null, "f4-concurrency-issue", fixture.InstallationId, fixture.DevicePublicKeySpki), CancellationToken.None);
@@ -74,12 +90,17 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
             IsCorrect: false,
             AttemptKey: attemptKey);
 
-        var firstHandler = BuildHandler(fixture.ConnectionString);
-        var secondHandler = BuildHandler(fixture.ConnectionString);
+        var firstHandler = BuildHandler(fixture.ConnectionString, fixture.Cache);
+        var secondHandler = BuildHandler(fixture.ConnectionString, fixture.Cache);
 
+        // The race is SYMMETRIC: either handler may be the loser. Every outcome
+        // is captured (faulted tasks surface their base exception) so the test
+        // asserts on the INVARIANT, never on which side happened to win.
+        object? CaptureOutcome(Task<SyncResultDto> task) =>
+            task.IsFaulted ? task.Exception!.GetBaseException() : task.Result;
         var outcomes = await Task.WhenAll(
-            firstHandler.Handle(new SyncOfflineAnswersCommand(fixture.Student.Id, package.PackageId, null, new List<OfflineAnswerDto> { answer }), CancellationToken.None).ContinueWith(task => (object?)task.Result),
-            secondHandler.Handle(new SyncOfflineAnswersCommand(fixture.Student.Id, package.PackageId, null, new List<OfflineAnswerDto> { answer }), CancellationToken.None).ContinueWith(task => task.IsFaulted ? (object?)task.Exception!.GetBaseException() : (object?)task.Result));
+            firstHandler.Handle(new SyncOfflineAnswersCommand(fixture.Student.Id, package.PackageId, null, new List<OfflineAnswerDto> { answer }), CancellationToken.None).ContinueWith(task => CaptureOutcome(task)),
+            secondHandler.Handle(new SyncOfflineAnswersCommand(fixture.Student.Id, package.PackageId, null, new List<OfflineAnswerDto> { answer }), CancellationToken.None).ContinueWith(task => CaptureOutcome(task)));
 
         // Whatever the interleaving, the invariant: exactly ONE attempt row with
         // that key, and it graded the answer exactly once.
@@ -93,8 +114,11 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
         totalForQuestion.Should().Be(1); // never graded twice
         // Either one request acked and the other threw the honest concurrent-duplicate
         // DomainException, or the second read the committed row and acked via dedup —
-        // but never a silent double grade.
+        // but never a silent double grade and never ANY OTHER failure mode.
         outcomes.Should().OnlyContain(outcome => outcome != null);
+        foreach (var outcome in outcomes.OfType<Exception>())
+            outcome.Should().BeAssignableTo<DomainException>()
+                .Which.ErrorCode.Should().Be("OFFLINE_SYNC_CONCURRENT_DUPLICATE");
     }
 
     private static AttemptLog NewAttemptLog(ConcurrencyFixture fixture, string attemptKey) => new()
@@ -115,19 +139,15 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
         GradedAt = DateTime.UtcNow
     };
 
-    private static OfflineHandlers BuildHandler(string connectionString)
+    private static OfflineHandlers BuildHandler(string connectionString, ICacheService cache)
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString).Options;
         var db = new ApplicationDbContext(options);
         var configuration = OfflineTestConfiguration.Build();
-        var cache = new Mock<ICacheService>();
-        cache.Setup(service => service.SetAsync(It.IsAny<string>(), It.IsAny<object>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
-        cache.Setup(service => service.SetAsync(It.IsAny<string>(), It.IsAny<Dictionary<Guid, string>>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
-        cache.Setup(service => service.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
-        var audit = new SecurityService(db, cache.Object, new SecurityEventBatchService(
+        var audit = new SecurityService(db, cache, new SecurityEventBatchService(
             new ServiceCollection().AddDbContext<ApplicationDbContext>(builder => builder.UseNpgsql(connectionString)).BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
             configuration, NullLogger<SecurityEventBatchService>.Instance), new CorrelationContext { CorrelationId = Guid.NewGuid().ToString("N") }, configuration);
-        return new OfflineHandlers(db, new UnitOfWork(db), cache.Object, configuration,
+        return new OfflineHandlers(db, new UnitOfWork(db), cache, configuration,
             new OfflinePackageLifecycleService(db, new OfflinePackageCryptoService(configuration)), audit, new TestPresignedUrlService());
     }
 
@@ -158,14 +178,20 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
         await db.SaveChangesAsync();
         using var deviceKey = RSA.Create(2048);
         var devicePublicKeySpki = Convert.ToBase64String(deviceKey.ExportSubjectPublicKeyInfo());
-        var handler = BuildHandler(connectionString);
-        return new ConcurrencyFixture(db, options, connectionString, student, subject, question, handler, installationId, devicePublicKeySpki);
+        // ONE shared cache across issuance and every sync handler: production
+        // issuance (SetAsync offline:{id} + offline:{id}:answers) and sync
+        // (GetAsync of both keys) hit the same distributed cache — the double
+        // must round-trip that contract or the sync path rejects the package.
+        var cache = new InMemoryOfflineTestCache();
+        var handler = BuildHandler(connectionString, cache);
+        return new ConcurrencyFixture(db, options, connectionString, cache, student, subject, question, handler, installationId, devicePublicKeySpki);
     }
 
     private sealed record ConcurrencyFixture(
         ApplicationDbContext Db,
         DbContextOptions<ApplicationDbContext> Options,
         string ConnectionString,
+        ICacheService Cache,
         Student Student,
         Subject Subject,
         Question Question,
@@ -174,6 +200,65 @@ public sealed class OfflineSyncConcurrencyPostgresIntegrationTests
         string DevicePublicKeySpki) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Db.DisposeAsync();
+    }
+
+    /// <summary>
+    /// The production-faithful cache double for the concurrency suite: a real
+    /// in-memory SetAsync/GetAsync round-trip (including RemoveAsync, exercised
+    /// by the revocation path). The first version of this fixture used a Moq
+    /// stub whose GetAsync always returned null — CI run 47530669765 caught it:
+    /// the sync handler read the package metadata from the cache, missed, and
+    /// rejected the package as PACKAGE_EXPIRED before the concurrency race
+    /// could even start.
+    /// </summary>
+    private sealed class InMemoryOfflineTestCache : ICacheService
+    {
+        private readonly ConcurrentDictionary<string, object?> _entries = new();
+
+        public Task<T?> GetAsync<T>(string key, CancellationToken ct = default)
+        {
+            // dynamic resolves to object at the call site; a stored anonymous
+            // metadata object satisfies `is object` and round-trips honestly.
+            if (_entries.TryGetValue(key, out var value) && value is T typed)
+                return Task.FromResult<T?>(typed);
+            return Task.FromResult<T?>(default);
+        }
+
+        public Task<T?> GetAndRemoveAsync<T>(string key, CancellationToken ct = default)
+        {
+            _entries.TryRemove(key, out var value);
+            return Task.FromResult<T?>(value is T typed ? typed : default);
+        }
+
+        public Task SetAsync<T>(string key, T value, TimeSpan? expiry = null, CancellationToken ct = default)
+        {
+            _entries[key] = value;
+            return Task.CompletedTask;
+        }
+
+        public Task<long> IncrementAsync(string key, TimeSpan? expiry = null, CancellationToken ct = default)
+        {
+            var value = _entries.AddOrUpdate(
+                key,
+                addValue: (object)1L,
+                updateValueFactory: (_, current) => current is long count ? (object)(count + 1L) : (object)1L);
+            return Task.FromResult(value is long next ? next : 1L);
+        }
+
+        public Task RemoveAsync(string key, CancellationToken ct = default)
+        {
+            _entries.TryRemove(key, out _);
+            return Task.CompletedTask;
+        }
+
+        public Task RemoveByPatternAsync(string pattern, CancellationToken ct = default)
+        {
+            var prefix = pattern.TrimEnd('*');
+            foreach (var key in _entries.Keys)
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                    _entries.TryRemove(key, out _);
+            return Task.CompletedTask;
+        }
     }
 }
 
