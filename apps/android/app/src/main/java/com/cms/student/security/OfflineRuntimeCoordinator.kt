@@ -122,7 +122,8 @@ class OfflineRuntimeCoordinator(
         questionId: UUID,
         selectedOptionId: UUID,
         durationSeconds: Int,
-        answeredAt: Instant = Instant.now()
+        /** F12 (L3): null → stamped with the TRUSTED clock at capture time (never raw wall). */
+        answeredAt: Instant? = null
     ): Boolean {
         if (durationSeconds < 0) return false
         return captureStructuredAnswer(
@@ -148,20 +149,28 @@ class OfflineRuntimeCoordinator(
         packageId: UUID,
         questionId: UUID,
         durationSeconds: Int,
-        answeredAt: Instant = Instant.now(),
+        /** F12 (L3): null → stamped with the TRUSTED clock at capture time (never raw wall). */
+        answeredAt: Instant? = null,
         singleOptionId: UUID? = null,
         selectedOptionIds: List<UUID>? = null,
         matchingPairs: List<OfflineAnswerPair>? = null,
         essayText: String? = null
     ): Boolean {
         if (durationSeconds < 0) return false
+        // F12 remediation (M1/L3): capture consumes TRUSTED time. An uncertain
+        // clock (never anchored, or the wall clock contradicting the persisted
+        // anchor beyond ±301 s) DENIES capture — fail closed, never a wall-clock
+        // stamp that the server would reject as future-dated or that a rewound
+        // clock could sneak past the expiry window.
+        val trustedNow = trustedClock.now() ?: return false
+        val stampedAnsweredAt = answeredAt ?: trustedNow
         val cappedEssay = essayText?.trim()?.takeIf(String::isNotBlank)?.take(OfflineAnswerLimits.MAX_ESSAY_TEXT_LENGTH)
         val draft = OfflineAnswer(
             localAttemptId = pendingAttemptId(session, packageId, questionId),
             packageId = packageId,
             questionId = questionId,
             selectedOptionId = singleOptionId,
-            answeredAt = answeredAt,
+            answeredAt = stampedAnsweredAt,
             durationSeconds = durationSeconds,
             installationId = session.installationId,
             selectedOptionIds = selectedOptionIds?.takeIf { it.isNotEmpty() }?.distinct(),

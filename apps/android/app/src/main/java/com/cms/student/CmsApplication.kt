@@ -528,8 +528,12 @@ class CmsApplication : Application() {
     // W2 (UX 3C) — offline question packages bridge graph
     // =====================================================================
 
-    /** ONE shared encrypted envelope store — the runtime AND the packages bridge read the same bytes. */
-    private val offlinePackageStore by lazy { EncryptedOfflinePackageStore(this) }
+    /**
+     * ONE shared encrypted envelope store — the runtime AND the packages bridge
+     * read the same bytes. F12 remediation (M1): its answer-capture expiry gate
+     * consumes TRUSTED time (an uncertain clock denies capture, fail closed).
+     */
+    private val offlinePackageStore by lazy { EncryptedOfflinePackageStore(this) { trustedClock().now() } }
 
     /** Dedicated single-thread executor for package downloads (never the media executor). */
     private val packageExecutor by lazy { Executors.newSingleThreadExecutor() }
@@ -548,7 +552,13 @@ class CmsApplication : Application() {
             sessionProvider = ::activeSessionForMedia,
             installationId = { installationId },
             executor = packageExecutor,
-            clock = Instant::now,
+            // F12 remediation (audit M2): the packages bridge's expiry decisions
+            // (READY / DENIED_STALE / the store fast path) consume TRUSTED time.
+            // An uncertain clock maps to the epoch — every `expiresAt.isAfter`
+            // then fails CLOSED (not ready / denied-stale) instead of a rewound
+            // wall clock presenting expired packages as ready. The final open
+            // remains trusted-gated downstream in the coordinator.
+            clock = { trustedClock().now() ?: Instant.EPOCH },
             // W3 (UX 2A): mirror the service's web-student binding into the
             // application so the exam webview can resolve a token-less session.
             onWebStudentBound = { lastWebStudentId = it },

@@ -24,7 +24,17 @@ import java.util.UUID
  * fsync), keeping the previous good record until the new one is durable.
  * No legacy data exists to migrate — the old format was never readable.
  */
-class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
+class EncryptedOfflinePackageStore(
+    context: Context,
+    /**
+     * F12 remediation (audit M1): the answer-capture expiry gate consumes
+     * TRUSTED time, not the raw wall clock — the production wiring injects
+     * `trustedClock().now()` (nullable: an uncertain clock DENIES capture, fail
+     * closed), while the default keeps the legacy wall-clock behavior for the
+     * JVM fakes that construct the store without a clock.
+     */
+    private val clock: () -> Instant? = { Instant.now() }
+) : IOfflinePackageStore {
     private val appContext = context.applicationContext
     private val directory = File(appContext.filesDir, "offline-envelopes").apply { mkdirs() }
     private val gson = Gson()
@@ -75,13 +85,17 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
     override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
         val record = read(packageFile(answer.packageId), answer.packageId) ?: return false
         val packageRecord = record.toDomainOrNull() ?: return false
+        // F12 (M1): an UNCERTAIN clock (null) fails closed — no capture past a
+        // window whose validity cannot be established; a rewound wall clock can
+        // no longer keep accepting answers past the trusted expiry.
+        val trustedNow = clock() ?: return false
         if (
             record.userId != userId.toString() ||
             record.installationId != installationId ||
             answer.installationId != installationId ||
             answer.packageId != packageRecord.envelope.manifest.packageId ||
             answer.questionId.toString() !in record.questionIds ||
-            !packageRecord.envelope.manifest.expiresAt.isAfter(Instant.now()) ||
+            !packageRecord.envelope.manifest.expiresAt.isAfter(trustedNow) ||
             packageRecord.lastConfirmedStatus != RevocationStatus.ACTIVE ||
             // F4 — the server's exactly-one-shape contract: a draft with NO payload
             // shape is a client bug, fail closed instead of persisting an empty answer.

@@ -246,6 +246,39 @@ class OfflineAnswerSyncFlowTest {
         assertEquals(listOf(OfflineAnswerPair(promptId, targetId)), pairsAnswer.matchingPairs)
     }
 
+    @Test
+    fun `an uncertain trusted clock denies capture - fail closed, never a wall-clock stamp (F12)`() {
+        // Pre-fix: capture stamped answeredAt with the RAW wall clock and the
+        // store's expiry gate used it too — a rewound device clock kept accepting
+        // answers past the trusted expiry and an unanchored clock never denied.
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        val uncertain = fixture.coordinatorWith(fixture.uncertainClock())
+        assertFalse(
+            "capture must fail closed while trusted time is uncertain",
+            uncertain.captureStructuredAnswer(session, packageId, questionId, 10, singleOptionId = optionId)
+        )
+        assertTrue(
+            "no answer may be persisted from a denied capture",
+            fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty()
+        )
+    }
+
+    @Test
+    fun `answeredAt is stamped from the trusted clock when the caller passes none (F4)`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // The coordinator stamps the TRUSTED now (this fixture's clock is anchored
+        // at `now` with elapsed frozen at 0 → trustedNow == now), never raw wall.
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, singleOptionId = optionId))
+        val persisted = fixture.store.pendingAnswers(packageId, userId, session.installationId).single()
+        assertEquals(now, persisted.answeredAt)
+    }
+
     // ------------------------------------------------------------------
     // Fixture — the coordinator graph over an honest store fake
     // ------------------------------------------------------------------
@@ -282,7 +315,10 @@ class OfflineAnswerSyncFlowTest {
             if (active) OfflinePackageStatus(id, "active", now.plusSeconds(600), null, now)
             else OfflinePackageStatus(id, "revoked", now.plusSeconds(600), now, now)
         }
-        val coordinator = OfflineRuntimeCoordinator(
+        val coordinator = coordinatorWith(trustedClock)
+
+        /** F12 (M1) tests: a second coordinator over the SAME graph but a different clock. */
+        fun coordinatorWith(clock: TrustedClock): OfflineRuntimeCoordinator = OfflineRuntimeCoordinator(
             trustConfiguration = OfflineTrustConfiguration(true, "test-public-key", "test-alias"),
             verifier = IOfflinePackageDecryptor { _, _, _, _, _ -> questionsJson().toByteArray(StandardCharsets.UTF_8) },
             packageClient = client,
@@ -290,9 +326,16 @@ class OfflineAnswerSyncFlowTest {
             packageStore = store,
             revocationCache = cache,
             revocationRefresher = OfflineRevocationRefresher(statusApi, cache),
-            trustedClock = trustedClock,
+            trustedClock = clock,
             publicKeyProvider = { "test-device-public-key" }
         )
+
+        /** F12 (M1): a clock that never anchored — trusted time is UNCERTAIN (null → fail closed). */
+        fun uncertainClock(): TrustedClock = TrustedClock(
+            FakeTrustedClockAnchorStore(),
+            wallClock = { now },
+            elapsedRealtime = { 0L }
+        ) // no anchor: now() answers null
 
         /** Two indexed questions (Mcq + Essay) — the index is what recordAnswer validates. */
         private fun questionsJson() =
