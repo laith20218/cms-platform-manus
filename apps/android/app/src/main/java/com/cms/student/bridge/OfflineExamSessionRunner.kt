@@ -2,6 +2,7 @@ package com.cms.student.bridge
 
 import com.cms.student.security.IOfflinePackageStore
 import com.cms.student.security.OfflineAnswer
+import com.cms.student.security.OfflineAnswerResult
 import com.cms.student.security.OfflineMatchingItem
 import com.cms.student.security.OfflineQuestion
 import com.cms.student.security.OfflineRuntimeCoordinator
@@ -9,6 +10,8 @@ import com.cms.student.security.OfflineSession
 import com.cms.student.security.OfflineSyncDisposition
 import com.cms.student.security.OfflineSyncOutcome
 import com.cms.student.security.StoredOfflinePackage
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -31,14 +34,17 @@ import java.util.concurrent.TimeUnit
  *     answers survive process death through the encrypted store (pendingAnswers).
  *
  * Threading: [start] and [requestSubmit] enqueue onto [executor] (single-threaded in
- * production — the same contract OfflineExamActivity used). [captureAnswer] runs the
- * encrypted-store write on [executor] too and waits a BOUNDED interval for its
- * boolean: the wait can only queue behind the initial load or one in-flight sync,
- * and on timeout/interruption it fails closed to "denied" (the page reverts the
- * selection with its honest Arabic message — never a fake success).
+ * production — the same contract OfflineExamActivity used). [captureAnswer] and
+ * [captureStructured] run the encrypted-store write on [executor] too and wait a
+ * BOUNDED interval for their boolean: the wait can only queue behind the initial
+ * load or one in-flight sync, and on timeout/interruption it fails closed to
+ * "denied" (the page reverts the selection with its honest Arabic message — never
+ * a fake success).
  *
  * Sync dispositions surface as [OfflineSyncDisposition] names, lowercase — the exact
- * contract the student-web OFFLINE_EXAM_SYNC_MESSAGES map consumes.
+ * contract the student-web OFFLINE_EXAM_SYNC_MESSAGES map consumes. F4: the
+ * per-answer acknowledgments of the last sync surface as an ACK JSON
+ * ([syncAck]) — `[{"questionId","accepted","reason"},…]` in submission order.
  */
 class OfflineExamSessionRunner(
     private val packageId: UUID,
@@ -50,17 +56,26 @@ class OfflineExamSessionRunner(
     private val pendingAnswers: (packageId: UUID) -> List<OfflineAnswer>,
     private val sync: (packageId: UUID) -> OfflineSyncOutcome,
     private val executor: Executor,
-    private val clock: () -> Instant = Instant::now
+    private val clock: () -> Instant = Instant::now,
+    private val structuredCapture: (packageId: UUID, questionId: UUID, capture: ExamAnswerCapture, durationSeconds: Int) -> Boolean = { _, _, _, _ -> false }
 ) {
 
     @Volatile private var state: ExamPayloadState = ExamPayloadState.Loading
     @Volatile private var syncCode: String = SYNC_IDLE
+    @Volatile private var lastAckJson: String = ""
 
     /** The bridge reads this (JavaBridge thread); volatile for cross-thread publication. */
     fun stateSnapshot(): ExamPayloadState = state
 
     /** "idle" | "submitting" | lowercase disposition names. */
     fun syncStatus(): String = syncCode
+
+    /**
+     * F4 — the per-answer acknowledgments of the LAST sync (submission order) as the
+     * ack JSON the page consumes, or "" when the last sync produced none (a network
+     * failure, no pending answers, or a pre-F4 server without AnswerResults).
+     */
+    fun syncAck(): String = lastAckJson
 
     /** Resolves and publishes the payload state on [executor]; safe to call once per activity. */
     fun start() {
@@ -152,7 +167,15 @@ class OfflineExamSessionRunner(
             )
         },
         pendingAnswers = pending.map { answer ->
-            ExamPendingAnswerPayload(answer.questionId.toString(), answer.selectedOptionId.toString())
+            ExamPendingAnswerPayload(
+                questionId = answer.questionId.toString(),
+                selectedOptionId = answer.selectedOptionId?.toString(),
+                selectedOptionIds = answer.selectedOptionIds?.takeIf { it.isNotEmpty() }?.map(UUID::toString),
+                matchingPairs = answer.matchingPairs?.takeIf { it.isNotEmpty() }?.map { pair ->
+                    ExamPendingPairPayload(pair.promptId.toString(), pair.targetId.toString())
+                },
+                essayText = answer.essayText
+            )
         }
     )
 
@@ -178,6 +201,26 @@ class OfflineExamSessionRunner(
         }
     }
 
+    /**
+     * F4 — records one STRUCTURED answer draft (single option / option-id SET /
+     * matching pairs / essay text) via the runtime, same bounded-wait contract as
+     * [captureAnswer]. LATEST-WINS downstream: the store merges on the pending
+     * attempt identity, so a re-capture under the same attemptKey REPLACES the
+     * earlier draft.
+     */
+    fun captureStructured(questionId: UUID, capture: ExamAnswerCapture, durationSeconds: Int): Boolean {
+        if (durationSeconds !in 0..MAX_DURATION_SECONDS) return false
+        val task = FutureTask {
+            runCatching { structuredCapture(packageId, questionId, capture, durationSeconds) }.getOrDefault(false)
+        }
+        return try {
+            executor.execute(task)
+            task.get(CAPTURE_WAIT_SECONDS, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** Enqueues the package sync; the disposition lands on [syncStatus] when done. */
     fun requestSubmit() {
         executor.execute {
@@ -185,7 +228,25 @@ class OfflineExamSessionRunner(
             val outcome = runCatching { sync(packageId) }.getOrNull()
             syncCode = outcome?.disposition?.name?.lowercase()
                 ?: OfflineSyncDisposition.RETRYABLE_FAILURE.name.lowercase()
+            // F4 — publish the per-answer acknowledgments of THIS sync (or none).
+            lastAckJson = outcome?.result?.answerResults?.takeIf { it.isNotEmpty() }
+                ?.let(::serializeAck) ?: ""
         }
+    }
+
+    /** The F4 ack JSON the page maps onto its questions (submission order). */
+    private fun serializeAck(results: List<OfflineAnswerResult>): String {
+        val array = JsonArray()
+        results.forEach { result ->
+            array.add(
+                JsonObject().apply {
+                    addProperty("questionId", result.questionId.toString())
+                    addProperty("accepted", result.accepted)
+                    result.reason?.let { addProperty("reason", it) }
+                }
+            )
+        }
+        return array.toString()
     }
 
     companion object {

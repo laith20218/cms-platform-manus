@@ -79,26 +79,73 @@ class OfflineRuntimeCoordinator(
         answeredAt: Instant = Instant.now()
     ): Boolean {
         if (durationSeconds < 0) return false
-        return packageStore.recordAnswer(
-            OfflineAnswer(
-                localAttemptId = UUID.randomUUID(),
-                packageId = packageId,
-                questionId = questionId,
-                selectedOptionId = selectedOptionId,
-                answeredAt = answeredAt,
-                durationSeconds = durationSeconds,
-                installationId = session.installationId
-            ),
-            session.studentId,
-            session.installationId
+        return captureStructuredAnswer(
+            session, packageId, questionId, durationSeconds, answeredAt,
+            singleOptionId = selectedOptionId
         )
+    }
+
+    /**
+     * F4 — captures one STRUCTURED answer draft (single option / option-id SET /
+     * matching pairs / essay text — exactly one shape per capture). LATEST-WINS: the
+     * attempt identity of the question's current PENDING answer is REUSED, so a
+     * re-answer of the same question replaces its draft under the SAME attemptKey
+     * (the store merges on it); only a question with no pending draft (never
+     * answered, or the previous attempt already acknowledged) generates a NEW
+     * localAttemptId — an intentional retake with a fresh attempt identity.
+     * On app death mid-sync nothing is lost: the draft is persisted (encrypted)
+     * BEFORE any sync request, and only an explicit per-answer acknowledgment
+     * removes it.
+     */
+    fun captureStructuredAnswer(
+        session: OfflineSession,
+        packageId: UUID,
+        questionId: UUID,
+        durationSeconds: Int,
+        answeredAt: Instant = Instant.now(),
+        singleOptionId: UUID? = null,
+        selectedOptionIds: List<UUID>? = null,
+        matchingPairs: List<OfflineAnswerPair>? = null,
+        essayText: String? = null
+    ): Boolean {
+        if (durationSeconds < 0) return false
+        val cappedEssay = essayText?.trim()?.takeIf(String::isNotBlank)?.take(OfflineAnswerLimits.MAX_ESSAY_TEXT_LENGTH)
+        val draft = OfflineAnswer(
+            localAttemptId = pendingAttemptId(session, packageId, questionId),
+            packageId = packageId,
+            questionId = questionId,
+            selectedOptionId = singleOptionId,
+            answeredAt = answeredAt,
+            durationSeconds = durationSeconds,
+            installationId = session.installationId,
+            selectedOptionIds = selectedOptionIds?.takeIf { it.isNotEmpty() }?.distinct(),
+            matchingPairs = matchingPairs?.takeIf { it.isNotEmpty() },
+            essayText = cappedEssay
+        )
+        if (!draft.hasPayload()) return false
+        return packageStore.recordAnswer(draft, session.studentId, session.installationId)
+    }
+
+    /** The stable attempt identity for the question's current PENDING answer, or a fresh retake id. */
+    private fun pendingAttemptId(session: OfflineSession, packageId: UUID, questionId: UUID): UUID {
+        val existing = runCatching {
+            packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+        }.getOrNull()
+        return existing?.firstOrNull { it.questionId == questionId }?.localAttemptId ?: UUID.randomUUID()
     }
 
     /** Returns encrypted-store answers for Activity recreation; the caller receives no plaintext package key. */
     fun pendingAnswers(session: OfflineSession, packageId: UUID): List<OfflineAnswer> =
         packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
 
-    /** Refreshes revocation before any online sync and uses a stable per-batch idempotency key. */
+    /**
+     * F4 — reliable acknowledgments. Refreshes revocation first (same contract as
+     * before), delivers EVERY pending answer with its per-type payload + attemptKey,
+     * then removes ONLY the answers the server explicitly acknowledged
+     * (AnswerResults, submission order). A network failure keeps everything pending;
+     * a partial acknowledgment keeps the rejected answers retryable (a retry
+     * redelivers them under the SAME attemptKey — the server acks idempotently).
+     */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
         if (!refreshStatus(session, packageId)) return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
         val answers = packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
@@ -106,10 +153,28 @@ class OfflineRuntimeCoordinator(
         val idempotencyKey = stableSyncIdempotencyKey(packageId, answers)
         return try {
             val result = syncClient.sync(session, OfflineSyncRequest(packageId, examSessionId, idempotencyKey, answers))
-            packageStore.markAnswersSynced(packageId, answers.map(OfflineAnswer::localAttemptId), session.studentId, session.installationId)
+            packageStore.acknowledgeAnswers(acceptedAnswers(answers, result), session.studentId, session.installationId)
             OfflineSyncOutcome(OfflineSyncDisposition.SYNCED, result)
         } catch (error: OfflineTransportException) {
             OfflineSyncOutcome(error.toSyncDisposition())
+        }
+    }
+
+    /**
+     * Maps the per-answer acknowledgments back onto the submitted answers. The F4
+     * server returns one entry per answer IN SUBMISSION ORDER; an entry is honored
+     * only when its questionId matches the answer at that position (defensive — a
+     * mismatched or missing entry keeps the answer pending, never drops it
+     * unacknowledged). A pre-F4 server sends no AnswerResults at all: fall back to
+     * the legacy all-or-nothing contract (ack everything only when nothing failed —
+     * redelivery of already-persisted answers is idempotent server-side).
+     */
+    internal fun acceptedAnswers(answers: List<OfflineAnswer>, result: OfflineSyncResult): List<OfflineAnswer> {
+        val results = result.answerResults ?: return if (result.failedCount == 0) answers else emptyList()
+        if (results.isEmpty()) return emptyList()
+        return answers.filterIndexed { index, answer ->
+            val acknowledgment = results.getOrNull(index)
+            acknowledgment != null && acknowledgment.accepted && acknowledgment.questionId == answer.questionId
         }
     }
 

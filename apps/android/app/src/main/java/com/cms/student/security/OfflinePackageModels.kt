@@ -147,16 +147,52 @@ data class OfflineQuestion(
     val omittedImageCount: Int = 0
 )
 
+/** One prompt→target pair of a Matching (وصل) offline answer (the F4 structured capture payload). */
+data class OfflineAnswerPair(val promptId: UUID, val targetId: UUID)
+
+/**
+ * F4 (2026-12) — one stored offline answer, encrypted at rest exactly as before.
+ * [selectedOptionId] stays the single-choice compat field (NULL for set/pairs/essay
+ * answers); the structured per-type payloads ride [selectedOptionIds] (set semantics
+ * — order never matters), [matchingPairs] and [essayText] (capped, see
+ * [OfflineAnswerLimits]). [attemptKey] is the client-generated stable identity of
+ * ONE attempt of ONE question ("$attemptId:$questionId" — [effectiveAttemptKey]
+ * derives it when the caller left it null): a re-capture under the same key REPLACES
+ * the earlier draft (LATEST-WINS, never a duplicate), and a re-delivery of the same
+ * key syncs idempotently (the server acks it without a duplicate attempt log). A NEW
+ * attemptId (an intentional retake) is a NEW attempt identity.
+ */
 data class OfflineAnswer(
     val localAttemptId: UUID,
     val packageId: UUID,
     val questionId: UUID,
-    val selectedOptionId: UUID,
+    val selectedOptionId: UUID?,
     val answeredAt: Instant,
     val durationSeconds: Int,
     val installationId: String,
-    val synced: Boolean = false
-)
+    val synced: Boolean = false,
+    val attemptKey: String? = null,
+    val selectedOptionIds: List<UUID>? = null,
+    val matchingPairs: List<OfflineAnswerPair>? = null,
+    val essayText: String? = null
+) {
+    /** The stable redelivery/dedup identity of THIS attempt of this question. */
+    val effectiveAttemptKey: String get() = attemptKey ?: "$localAttemptId:$questionId"
+
+    /** True when at least one answer payload shape is present (the server's exactly-one contract). */
+    fun hasPayload(): Boolean = selectedOptionId != null ||
+        !selectedOptionIds.isNullOrEmpty() ||
+        !matchingPairs.isNullOrEmpty() ||
+        !essayText.isNullOrBlank()
+}
+
+/** F4 — shared client-side capture bounds (the server enforces the same caps).
+ * The essay cap mirrors the server's MaxEssayTextLength; the structured payload
+ * bound covers a serialized set/pairs payload before it reaches the store. */
+object OfflineAnswerLimits {
+    const val MAX_ESSAY_TEXT_LENGTH = 8_000
+    const val MAX_STRUCTURED_PAYLOAD_CHARS = 16_384
+}
 
 data class OfflineSession(
     val studentId: UUID,
@@ -220,9 +256,22 @@ interface IOfflinePackageStore {
      */
     fun listAll(userId: UUID, installationId: String): List<StoredOfflinePackage>
     fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String)
+    /**
+     * F4 — records one answer draft. LATEST-WINS: an unsynced answer with the SAME
+     * effective attempt key (same (attemptKey, questionId)) is REPLACED, never
+     * duplicated — a re-answer after a sync/ack is a NEW attempt identity (a new
+     * localAttemptId from the caller) and appends as a new pending answer.
+     */
     fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean
     fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer>
     fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String)
+    /**
+     * F4 — reliable acknowledgment: removes ONLY the explicitly accepted answers
+     * (matched by local attempt id, across every package file the answers belong
+     * to). Rejected/ambiguous answers stay pending + retryable — HTTP 2xx never
+     * clears anything that the server did not explicitly acknowledge.
+     */
+    fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String)
     fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String)
     fun invalidate(packageId: UUID, userId: UUID, installationId: String)
 
@@ -240,7 +289,53 @@ interface IOfflinePackageStore {
 data class OfflinePackageRequest(val subjectId: UUID, val examId: UUID? = null, val idempotencyKey: String)
 data class OfflineSyncRequest(val packageId: UUID, val examSessionId: UUID?, val idempotencyKey: String, val answers: List<OfflineAnswer>)
 
-data class OfflineSyncResult(val totalSynced: Int, val successCount: Int, val failedCount: Int, val errors: List<String>)
+/**
+ * F4 — one per-answer acknowledgment from the server, IN SUBMISSION ORDER (the client
+ * maps acks back to its pending answers by position; a QuestionId alone is ambiguous
+ * when several attempts of one question ride in one batch). Only Accepted = true
+ * answers may be removed from the pending store; a rejection carries a localized
+ * [reason] and stays pending + retryable.
+ */
+data class OfflineAnswerResult(val questionId: UUID, val accepted: Boolean, val reason: String? = null)
+
+data class OfflineSyncResult(
+    val totalSynced: Int,
+    val successCount: Int,
+    val failedCount: Int,
+    val errors: List<String>,
+    /** F4 — per-answer acknowledgments (submission order); null on a pre-F4 server. */
+    val answerResults: List<OfflineAnswerResult>? = null
+)
+
+/**
+ * F4 — pure answer-list semantics shared by every store implementation (the encrypted
+ * store and the JVM test fakes), so the LATEST-WINS / dedup / acknowledgment contract
+ * has exactly one implementation:
+ *  - [mergeAnswerDraft]: a re-capture under the same effective attempt key REPLACES the
+ *    earlier draft (never appends a duplicate); a synced answer is never replaced (a
+ *    re-answer after an ack is a NEW attempt identity — the caller generates a new id);
+ *  - [removeAcknowledged]: removes ONLY the explicitly accepted answers (identified by
+ *    local attempt id) — rejected/ambiguous answers stay pending + retryable.
+ */
+object OfflineAnswerListOps {
+
+    /** LATEST-WINS: replace the unsynced draft with the same attempt key, else append. */
+    fun mergeAnswerDraft(answers: List<OfflineAnswer>, draft: OfflineAnswer): List<OfflineAnswer> {
+        val index = answers.indexOfFirst { !it.synced && it.questionId == draft.questionId && it.effectiveAttemptKey == draft.effectiveAttemptKey }
+        if (index < 0) return answers + draft
+        if (answers[index] == draft) return answers
+        val merged = answers.toMutableList()
+        merged[index] = draft
+        return merged
+    }
+
+    /** Remove ONLY the acknowledged answers (by local attempt id); everything else stays. */
+    fun removeAcknowledged(answers: List<OfflineAnswer>, acknowledged: Collection<OfflineAnswer>): List<OfflineAnswer> {
+        if (acknowledged.isEmpty()) return answers
+        val acknowledgedIds = acknowledged.map { it.localAttemptId }.toHashSet()
+        return answers.filterNot { it.localAttemptId in acknowledgedIds }
+    }
+}
 
 enum class OfflineSyncDisposition { SYNCED, AUTH_REJECTED, FORBIDDEN, CONFLICT, RATE_LIMITED, RETRYABLE_FAILURE, NETWORK_FAILURE, NO_PENDING_ANSWERS }
 data class OfflineSyncOutcome(val disposition: OfflineSyncDisposition, val result: OfflineSyncResult? = null)

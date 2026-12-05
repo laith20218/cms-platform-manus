@@ -470,6 +470,23 @@ class AuthenticatedOfflineRuntime internal constructor(
     fun continueOffline(packageId: UUID, subjectId: UUID) = coordinator.continueOffline(session, packageId, subjectId)
     fun captureAnswer(packageId: UUID, questionId: UUID, selectedOptionId: UUID, durationSeconds: Int) =
         coordinator.captureAnswer(session, packageId, questionId, selectedOptionId, durationSeconds)
+
+    /** F4 — the structured per-type capture (single option / option SET / matching pairs / essay). */
+    fun captureStructuredAnswer(
+        packageId: UUID,
+        questionId: UUID,
+        durationSeconds: Int,
+        singleOptionId: UUID? = null,
+        selectedOptionIds: List<UUID>? = null,
+        matchingPairs: List<com.cms.student.security.OfflineAnswerPair>? = null,
+        essayText: String? = null
+    ) = coordinator.captureStructuredAnswer(
+        session, packageId, questionId, durationSeconds,
+        singleOptionId = singleOptionId,
+        selectedOptionIds = selectedOptionIds,
+        matchingPairs = matchingPairs,
+        essayText = essayText
+    )
     fun pendingAnswers(packageId: UUID) = coordinator.pendingAnswers(session, packageId)
     fun sync(packageId: UUID, examSessionId: UUID? = null) = coordinator.sync(session, packageId, examSessionId)
     fun refreshStatus(packageId: UUID) = coordinator.refreshStatus(session, packageId)

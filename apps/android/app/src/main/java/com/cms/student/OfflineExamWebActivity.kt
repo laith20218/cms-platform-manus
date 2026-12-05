@@ -90,7 +90,22 @@ class OfflineExamWebActivity : AppCompatActivity() {
                     ?: OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
             },
             executor = executor,
-            clock = Instant::now
+            clock = Instant::now,
+            // F4 — the structured per-type capture (single option / option SET /
+            // matching pairs / essay text) over the same runtime facade.
+            structuredCapture = { pkg, question, capture, duration ->
+                binding?.runtime?.let {
+                    runCatching {
+                        it.captureStructuredAnswer(
+                            pkg, question, duration,
+                            singleOptionId = capture.singleOptionId,
+                            selectedOptionIds = capture.selectedOptionIds,
+                            matchingPairs = capture.matchingPairs,
+                            essayText = capture.essayText
+                        )
+                    }.getOrDefault(false)
+                } ?: false
+            }
         )
         runner.start()
 
@@ -105,7 +120,11 @@ class OfflineExamWebActivity : AppCompatActivity() {
                     runner.captureAnswer(questionId, optionId, durationSeconds)
                 },
                 submitRequest = { runner.requestSubmit() },
-                syncStatus = { runner.syncStatus() }
+                syncStatus = { runner.syncStatus() },
+                structuredAnswerCapture = { questionId, capture, durationSeconds ->
+                    runner.captureStructured(questionId, capture, durationSeconds)
+                },
+                syncAck = { runner.syncAck() }
             )
         )
 

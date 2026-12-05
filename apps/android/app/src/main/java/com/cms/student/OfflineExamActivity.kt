@@ -24,6 +24,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.text.HtmlCompat
+import com.cms.student.security.OfflineAnswerPair
 import com.cms.student.security.OfflineMatchingItem
 import com.cms.student.security.OfflineQuestion
 import com.cms.student.security.OfflineQuestionImage
@@ -51,16 +52,21 @@ import java.util.concurrent.Executors
  *    checked options are captured as a set (the online exam only auto-grades
  *    Mcq/TrueFalse/MultipleSelect/Matching; Ordering and friends are captured,
  *    not locally graded);
- *  - Essay → multiline text capture (no option ids exist to persist — the
- *    encrypted store records option selections only);
- *  - Matching → per-prompt dropdown of the target texts; each chosen pair is
- *    captured against the question id (the schema-bound store unit) while the
- *    full prompt→target map drives the UI;
+ *  - Essay → multiline text capture; the F4 structured answer carries the
+ *    free text itself (persisted when the student leaves the question or
+ *    submits — one write per settled draft, never per keystroke);
+ *  - Matching → per-prompt dropdown of the target texts; the full
+ *    prompt→target map is captured as the structured pairs payload;
  *  - question images (inlined data: URLs) render inline; an undecodable image
  *    shows a placeholder, never a crash, and omittedImageCount surfaces as a
  *    small note;
  *  - the explanation is revealed ONLY after the terminal submission completed —
  *    never alongside answering.
+ *
+ * F4 (2026-12) — every capture is STRUCTURED and per-type (single id / id set /
+ * pairs / essay text): the server's exactly-one-shape sync contract would
+ * reject the legacy "target id as a single option" capture, so the fallback
+ * records the honest payload shape for each type.
  */
 class OfflineExamActivity : AppCompatActivity() {
     private val executor = Executors.newSingleThreadExecutor()
@@ -79,7 +85,7 @@ class OfflineExamActivity : AppCompatActivity() {
     private val selectedOptionsByQuestion = mutableMapOf<UUID, MutableSet<UUID>>()
     /** Matching pair capture per question id: prompt id → target id. */
     private val matchingSelectionByQuestion = mutableMapOf<UUID, MutableMap<UUID, UUID>>()
-    /** Essay free-text capture per question id (UI capture; no option ids to persist). */
+    /** Essay free-text capture per question id (persisted through the F4 structured answer). */
     private val essayTextByQuestion = mutableMapOf<UUID, String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -164,11 +170,19 @@ class OfflineExamActivity : AppCompatActivity() {
                     questions = opened
                     currentQuestionIndex = currentQuestionIndex.coerceIn(0, questions.lastIndex)
                     // The encrypted store is the honest restore source: the recorded
-                    // option selections rebuild the radio pick AND the checkbox set.
+                    // structured answers rebuild the radio pick, the checkbox set, the
+                    // وصل pairing and the essay draft (a single-option record can only
+                    // be a pre-F4 capture — still restored).
                     savedAnswers.forEach { answer ->
-                        selectedOptionByQuestion[answer.questionId] = answer.selectedOptionId
-                        selectedOptionsByQuestion.getOrPut(answer.questionId) { mutableSetOf() }
-                            .add(answer.selectedOptionId)
+                        answer.selectedOptionId?.let { selectedOptionByQuestion[answer.questionId] = it }
+                        answer.selectedOptionIds?.takeIf { it.isNotEmpty() }?.let {
+                            selectedOptionsByQuestion.getOrPut(answer.questionId) { mutableSetOf() }.addAll(it)
+                        }
+                        answer.matchingPairs?.takeIf { it.isNotEmpty() }?.let { pairs ->
+                            matchingSelectionByQuestion.getOrPut(answer.questionId) { mutableMapOf() }
+                                .putAll(pairs.associate { it.promptId to it.targetId })
+                        }
+                        answer.essayText?.takeIf { it.isNotBlank() }?.let { essayTextByQuestion[answer.questionId] = it }
                     }
                     if (examSubmitted) renderSubmissionResult(runtime) else renderCurrentQuestion(runtime)
                 }
@@ -269,18 +283,17 @@ class OfflineExamActivity : AppCompatActivity() {
                 text = "${option.letter}. ${option.text}"
                 isChecked = option.id in selections
                 setOnCheckedChangeListener { _, checked ->
-                    if (checked) {
-                        selections.add(option.id)
-                        captureSelectedAnswer(runtime, question.id, option.id)
-                    } else {
-                        selections.remove(option.id)
-                    }
+                    if (checked) selections.add(option.id) else selections.remove(option.id)
+                    // F4 — the FULL checked set is the structured answer (the server
+                    // grades MultipleSelect by exact set equality; a single option id
+                    // would be a shape violation).
+                    captureSelectedSet(runtime, question.id, selections)
                 }
             })
         }
     }
 
-    /** Essay — multiline free-text capture; the store has no option ids to record for it. */
+    /** Essay — multiline free-text capture; the draft persists when the student leaves the question or submits. */
     private fun renderEssayInput(question: OfflineQuestion) {
         content.addView(EditText(this).apply {
             hint = getString(R.string.offline_exam_essay_hint)
@@ -328,10 +341,10 @@ class OfflineExamActivity : AppCompatActivity() {
                     val targetId = targetIds[position - 1]
                     if (pairs[prompt.id] == targetId) return
                     pairs[prompt.id] = targetId
-                    // Schema-conformant capture: the pair's target is recorded against
-                    // the question id (the encrypted store accepts indexed question ids
-                    // with a selected option id — prompt ids are not store-addressable).
-                    captureSelectedAnswer(runtime, question.id, targetId)
+                    // F4 — the FULL prompt→target map is the structured answer (the
+                    // server grades وصل by the submitted pairs against its own pairs
+                    // key; a single option id would be a shape violation).
+                    captureMatchingPairs(runtime, question.id, pairs)
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -347,7 +360,7 @@ class OfflineExamActivity : AppCompatActivity() {
         navigation.addView(Button(this).apply {
             text = getString(R.string.offline_exam_previous)
             isEnabled = currentQuestionIndex > 0
-            setOnClickListener { currentQuestionIndex--; renderCurrentQuestion(runtime) }
+            setOnClickListener { moveQuestion(runtime, currentQuestionIndex - 1) }
         })
         navigation.addView(Button(this).apply {
             text = if (currentQuestionIndex == questions.lastIndex) {
@@ -357,8 +370,7 @@ class OfflineExamActivity : AppCompatActivity() {
             }
             setOnClickListener {
                 if (currentQuestionIndex < questions.lastIndex) {
-                    currentQuestionIndex++
-                    renderCurrentQuestion(runtime)
+                    moveQuestion(runtime, currentQuestionIndex + 1)
                 } else {
                     finishExam(runtime)
                 }
@@ -369,6 +381,14 @@ class OfflineExamActivity : AppCompatActivity() {
             text = getString(R.string.offline_exam_sync_later)
             setOnClickListener { syncAnswers(runtime, finish = false) }
         })
+    }
+
+    /** Leaves the current question: the essay draft is persisted, then the neighbor renders. */
+    private fun moveQuestion(runtime: AuthenticatedOfflineRuntime, nextIndex: Int) {
+        val essayQuestion = questions.getOrNull(currentQuestionIndex)
+        essayQuestion?.let { captureEssayDraft(runtime, it) }
+        currentQuestionIndex = nextIndex
+        renderCurrentQuestion(runtime)
     }
 
     private fun captureSelectedAnswer(runtime: AuthenticatedOfflineRuntime, questionId: UUID, optionId: UUID) {
@@ -382,8 +402,55 @@ class OfflineExamActivity : AppCompatActivity() {
         }
     }
 
+    /** F4 — captures the full checked-option SET (a non-empty set is required; an emptied set is simply not re-captured). */
+    private fun captureSelectedSet(runtime: AuthenticatedOfflineRuntime, questionId: UUID, selections: Set<UUID>) {
+        if (selections.isEmpty()) return
+        val clickedAt = Instant.now()
+        val snapshot = selections.toList()
+        executor.execute {
+            val captured = runtime.captureStructuredAnswer(
+                packageId, questionId,
+                Duration.between(clickedAt, Instant.now()).seconds.toInt().coerceAtLeast(0),
+                selectedOptionIds = snapshot
+            )
+            if (!captured) runOnUiThread { status.text = getString(R.string.offline_exam_capture_failed) }
+        }
+    }
+
+    /** F4 — captures the full وصل prompt→target map as the structured pairs payload. */
+    private fun captureMatchingPairs(runtime: AuthenticatedOfflineRuntime, questionId: UUID, pairs: Map<UUID, UUID>) {
+        if (pairs.isEmpty()) return
+        val clickedAt = Instant.now()
+        val snapshot = pairs.map { OfflineAnswerPair(it.key, it.value) }
+        executor.execute {
+            val captured = runtime.captureStructuredAnswer(
+                packageId, questionId,
+                Duration.between(clickedAt, Instant.now()).seconds.toInt().coerceAtLeast(0),
+                matchingPairs = snapshot
+            )
+            if (!captured) runOnUiThread { status.text = getString(R.string.offline_exam_capture_failed) }
+        }
+    }
+
+    /** F4 — persists the essay draft (a blank draft is simply not re-captured). */
+    private fun captureEssayDraft(runtime: AuthenticatedOfflineRuntime, question: OfflineQuestion) {
+        val draft = essayTextByQuestion[question.id]?.trim().orEmpty()
+        if (draft.isBlank()) return
+        executor.execute {
+            val captured = runtime.captureStructuredAnswer(
+                packageId, question.id, 0,
+                essayText = draft
+            )
+            if (!captured) runOnUiThread { status.text = getString(R.string.offline_exam_capture_failed) }
+        }
+    }
+
     /** Terminal submission: after the sync attempt concludes, the explanations may be revealed. */
-    private fun finishExam(runtime: AuthenticatedOfflineRuntime) = syncAnswers(runtime, finish = true)
+    private fun finishExam(runtime: AuthenticatedOfflineRuntime) {
+        // The essay draft of the terminal question persists before its sync leaves.
+        questions.getOrNull(currentQuestionIndex)?.let { captureEssayDraft(runtime, it) }
+        syncAnswers(runtime, finish = true)
+    }
 
     private fun syncAnswers(runtime: AuthenticatedOfflineRuntime, finish: Boolean) {
         status.text = getString(R.string.offline_exam_sync_checking)

@@ -82,15 +82,20 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
             answer.packageId != packageRecord.envelope.manifest.packageId ||
             answer.questionId.toString() !in record.questionIds ||
             !packageRecord.envelope.manifest.expiresAt.isAfter(Instant.now()) ||
-            packageRecord.lastConfirmedStatus != RevocationStatus.ACTIVE
+            packageRecord.lastConfirmedStatus != RevocationStatus.ACTIVE ||
+            // F4 — the server's exactly-one-shape contract: a draft with NO payload
+            // shape is a client bug, fail closed instead of persisting an empty answer.
+            !answer.hasPayload()
         ) return false
 
-        val alreadyCaptured = packageRecord.answers.any { it.localAttemptId == answer.localAttemptId }
-        if (alreadyCaptured) return true
+        // F4 LATEST-WINS — an unsynced draft with the SAME effective attempt key
+        // (same attempt + question) REPLACES the earlier draft; never a duplicate.
+        // The pure semantics live in OfflineAnswerListOps (one implementation, tested
+        // on the JVM — the keystore-bound store itself cannot run off-device).
         write(
             packageFile(answer.packageId),
             answer.packageId,
-            record.copy(answers = record.answers + StoredAnswer.from(answer))
+            record.copy(answers = StoredAnswer.listFrom(OfflineAnswerListOps.mergeAnswerDraft(packageRecord.answers, answer)))
         )
         return true
     }
@@ -105,6 +110,24 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         write(packageFile(packageId), packageId, record.copy(answers = record.answers.map { answer ->
             if (answer.localAttemptId in completed) answer.copy(synced = true) else answer
         }))
+    }
+
+    override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) {
+        if (accepted.isEmpty()) return
+        // F4 — group the acknowledged answers by their package file, then remove ONLY
+        // the acknowledged ones from each (the rejected/ambiguous stay pending). An
+        // unreadable or unbound package file is left untouched (fail closed).
+        accepted
+            .groupBy(OfflineAnswer::packageId)
+            .forEach { (packageId, acknowledged) ->
+                val record = read(packageFile(packageId), packageId) ?: return@forEach
+                if (record.userId != userId.toString() || record.installationId != installationId) return@forEach
+                val current = record.toDomainOrNull()?.answers ?: return@forEach
+                val remaining = OfflineAnswerListOps.removeAcknowledged(current, acknowledged)
+                if (remaining.size != current.size) {
+                    write(packageFile(packageId), packageId, record.copy(answers = StoredAnswer.listFrom(remaining)))
+                }
+            }
     }
 
     override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
@@ -252,23 +275,53 @@ class EncryptedOfflinePackageStore(context: Context) : IOfflinePackageStore {
         val localAttemptId: String,
         val packageId: String,
         val questionId: String,
-        val selectedOptionId: String,
+        val selectedOptionId: String?,
         val answeredAt: String,
         val durationSeconds: Int,
         val installationId: String,
-        val synced: Boolean
+        val synced: Boolean,
+        val attemptKey: String? = null,
+        val selectedOptionIds: List<String>? = null,
+        val matchingPairs: List<StoredPair>? = null,
+        val essayText: String? = null
     ) {
         fun toDomain() = OfflineAnswer(
-            UUID.fromString(localAttemptId), UUID.fromString(packageId), UUID.fromString(questionId),
-            UUID.fromString(selectedOptionId), Instant.parse(answeredAt), durationSeconds, installationId, synced
+            localAttemptId = UUID.fromString(localAttemptId),
+            packageId = UUID.fromString(packageId),
+            questionId = UUID.fromString(questionId),
+            selectedOptionId = selectedOptionId?.let(UUID::fromString),
+            answeredAt = Instant.parse(answeredAt),
+            durationSeconds = durationSeconds,
+            installationId = installationId,
+            synced = synced,
+            attemptKey = attemptKey,
+            selectedOptionIds = selectedOptionIds?.mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() },
+            matchingPairs = matchingPairs?.mapNotNull { it.toDomainOrNull() },
+            essayText = essayText
         )
 
         companion object {
             fun from(answer: OfflineAnswer) = StoredAnswer(
                 answer.localAttemptId.toString(), answer.packageId.toString(), answer.questionId.toString(),
-                answer.selectedOptionId.toString(), answer.answeredAt.toString(), answer.durationSeconds,
-                answer.installationId, answer.synced
+                answer.selectedOptionId?.toString(), answer.answeredAt.toString(), answer.durationSeconds,
+                answer.installationId, answer.synced, answer.attemptKey,
+                answer.selectedOptionIds?.map(UUID::toString),
+                answer.matchingPairs?.map { StoredPair.from(it) },
+                answer.essayText
             )
+
+            fun listFrom(answers: List<OfflineAnswer>) = answers.map(::from)
+        }
+    }
+
+    /** One persisted prompt→target pair of a structured Matching answer (F4). */
+    private data class StoredPair(val promptId: String, val targetId: String) {
+        fun toDomainOrNull(): OfflineAnswerPair? = runCatching {
+            OfflineAnswerPair(UUID.fromString(promptId), UUID.fromString(targetId))
+        }.getOrNull()
+
+        companion object {
+            fun from(pair: OfflineAnswerPair) = StoredPair(pair.promptId.toString(), pair.targetId.toString())
         }
     }
 

@@ -93,15 +93,32 @@ class HttpsOfflinePackageClient(
         val body = JsonObject().apply {
             addProperty("packageId", request.packageId.toString())
             request.examSessionId?.let { addProperty("examSessionId", it.toString()) }
+            // F4 — every pending answer rides with its per-type payload (exactly ONE
+            // shape per answer, the server's contract) + its stable AttemptKey: an
+            // idempotent redelivery acks without a duplicate attempt log, and a new
+            // attemptId (an intentional retake) is a new attempt identity.
             add("answers", gson.toJsonTree(request.answers.map { answer ->
-                mapOf(
-                    "questionId" to answer.questionId.toString(),
-                    "selectedOptionId" to answer.selectedOptionId.toString(),
-                    "durationSeconds" to answer.durationSeconds,
-                    "answeredAt" to answer.answeredAt.toString(),
+                JsonObject().apply {
+                    addProperty("questionId", answer.questionId.toString())
+                    addProperty("durationSeconds", answer.durationSeconds)
+                    addProperty("answeredAt", answer.answeredAt.toString())
                     // The server, not the client, calculates correctness. This field is kept false.
-                    "isCorrect" to false
-                )
+                    addProperty("isCorrect", false)
+                    addProperty("attemptKey", answer.effectiveAttemptKey)
+                    answer.selectedOptionId?.let { addProperty("selectedOptionId", it.toString()) }
+                    answer.selectedOptionIds?.let { ids ->
+                        add("selectedOptionIds", gson.toJsonTree(ids.map(UUID::toString)))
+                    }
+                    answer.matchingPairs?.let { pairs ->
+                        add("matchingPairs", gson.toJsonTree(pairs.map { pair ->
+                            JsonObject().apply {
+                                addProperty("promptId", pair.promptId.toString())
+                                addProperty("targetId", pair.targetId.toString())
+                            }
+                        }))
+                    }
+                    answer.essayText?.let { addProperty("essayText", it) }
+                }
             }))
         }
         val response = request(
@@ -115,7 +132,20 @@ class HttpsOfflinePackageClient(
             totalSynced = response.requiredInt("totalSynced"),
             successCount = response.requiredInt("successCount"),
             failedCount = response.requiredInt("failedCount"),
-            errors = response.getAsJsonArray("errors")?.mapNotNull { if (it.isJsonPrimitive) it.asString else null } ?: emptyList()
+            errors = response.getAsJsonArray("errors")?.mapNotNull { if (it.isJsonPrimitive) it.asString else null } ?: emptyList(),
+            // F4 — per-answer acknowledgments, submission order (absent on a pre-F4 server).
+            answerResults = response.getAsJsonArray("answerResults")?.mapNotNull { element ->
+                if (!element.isJsonObject) null
+                else element.asJsonObject.let { result ->
+                    runCatching {
+                        OfflineAnswerResult(
+                            questionId = UUID.fromString(result.requiredString("questionId")),
+                            accepted = result.get("accepted")?.takeUnless { it.isJsonNull }?.asBoolean ?: false,
+                            reason = result.get("reason")?.takeUnless { it.isJsonNull }?.asString
+                        )
+                    }.getOrNull()
+                }
+            }
         )
     }
 

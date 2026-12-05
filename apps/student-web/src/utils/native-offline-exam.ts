@@ -16,10 +16,13 @@
  *                       options:[{ id, letter, text, textHtml, imageUrl }],
  *                       images:[{ id, imageUrl, altText, caption, sortOrder }],
  *                       omittedImageCount }],
- *          pendingAnswers:[{ questionId, selectedOptionId }] }}
+ *          pendingAnswers:[{ questionId, selectedOptionId?, selectedOptionIds?,
+ *                            matchingPairs?:[{promptId,targetId}], essayText? }] }}
  *   captureOfflineAnswer(questionId, optionId, durationSeconds): string -> recorded|denied|invalid_args
  *   submitOfflineExam(): string                -> submitting
  *   getOfflineExamSyncStatus(): string         -> idle|submitting|<sync disposition lowercase>
+ *   captureOfflineStructuredAnswer(questionId, answerJson, durationSeconds): string -> recorded|denied|invalid_args
+ *   getOfflineExamSyncAck(): string            -> "" | [{questionId, accepted, reason?}, …]
  *
  * F3 (contentVersion 2) — the decrypted questions are the CAMEL-CASE
  * content-complete contract the server freezes in OfflineHandlers.cs: rich/HTML
@@ -28,6 +31,18 @@
  * reference/paragraph grouping, and the question images INLINED as data: URLs.
  * Correct answers / option correctness are NEVER in the payload — grading is
  * server-authoritative at sync time.
+ *
+ * F4 (2026-12) — the two ADDITIVE bridge methods carry the per-type answer
+ * contract and the reliable acknowledgments:
+ *  - captureOfflineStructuredAnswer delivers EXACTLY ONE answer shape
+ *    (single option / option-id SET / وصل pairs / essay text) with a stable
+ *    attemptKey derived natively — a re-capture replaces the pending draft
+ *    (latest-wins), never a duplicate;
+ *  - getOfflineExamSyncAck returns the per-answer acknowledgments of the LAST
+ *    sync in submission order — only Accepted = true entries may be treated as
+ *    synced; a rejected entry carries a localized reason and stays pending
+ *    client-side. On an older build (no such methods) every helper returns null
+ *    and the page keeps its legacy single-option capture + aggregate messages.
  *
  * Everything is feature-detected exactly like native-packages.ts: in a plain
  * browser (or a player WebView whose bridge lacks a method) every helper
@@ -46,6 +61,10 @@ interface CmsOfflineExamBridge {
   captureOfflineAnswer(questionId: string, optionId: string, durationSeconds: number): string;
   submitOfflineExam(): string;
   getOfflineExamSyncStatus(): string;
+  /** F4 — optional on older builds; the wrapper feature-detects it. */
+  captureOfflineStructuredAnswer?(questionId: string, answerJson: string, durationSeconds: number): string;
+  /** F4 — optional on older builds; the wrapper feature-detects it. */
+  getOfflineExamSyncAck?(): string;
 }
 
 const OFFLINE_EXAM_BRIDGE_NAME = 'CmsOfflineExam';
@@ -72,6 +91,9 @@ const MAX_OPTIONS_PER_QUESTION = 64;
 const MAX_IMAGES_PER_QUESTION = 64;
 const MAX_SUBJECTS = 64;
 const MAX_PENDING_ANSWERS = 5_000;
+/** F4 — the per-type answer payload bounds (the native bridge enforces the same). */
+const MAX_STRUCTURED_ITEMS = 64;
+const MAX_ESSAY_TEXT_LENGTH = 8_000;
 /**
  * F3 — the server inlines question images as data: URLs bounded at 1 MiB raw
  * bytes (~1.4 MB base64); the wrapper's display-side ceiling sits safely above.
@@ -132,10 +154,38 @@ export interface OfflineExamQuestionPayload {
   omittedImageCount?: number;
 }
 
-/** Restoration map for answers captured in a previous visit (encrypted store). */
+/**
+ * F4 — the per-type pending answer as the native side reports it. EXACTLY ONE
+ * payload shape is present (a legacy pre-F4 capture keeps only
+ * selectedOptionId); the page restores its structured draft per shape.
+ */
 export interface OfflineExamPendingAnswer {
   questionId: string;
-  selectedOptionId: string;
+  selectedOptionId?: string;
+  selectedOptionIds?: string[];
+  matchingPairs?: Array<{ promptId: string; targetId: string }>;
+  essayText?: string;
+}
+
+/**
+ * F4 — one structured answer capture. EXACTLY ONE shape per capture, matching
+ * the question type (the server's exactly-one-shape sync contract).
+ */
+export type OfflineStructuredAnswerPayload =
+  | { kind: 'single'; optionId: string }
+  | { kind: 'set'; optionIds: string[] }
+  | { kind: 'pairs'; pairs: Array<{ promptId: string; targetId: string }> }
+  | { kind: 'essay'; text: string };
+
+/**
+ * F4 — one per-answer acknowledgment of the last sync (submission order). Only
+ * accepted entries may be treated as synced; a rejection carries the localized
+ * reason and stays pending client-side.
+ */
+export interface OfflineExamAnswerAck {
+  questionId: string;
+  accepted: boolean;
+  reason?: string;
 }
 
 /** The full exam payload — the `payload` object of the ready phase. */
@@ -406,8 +456,32 @@ function parsePayload(raw: unknown): OfflineExamPayload | null {
       if (!answerRaw || typeof answerRaw !== 'object') continue; // restoration data — a junk entry is dropped
       const answer = answerRaw as Record<string, unknown>;
       const questionId = validId(answer.questionId);
-      const selectedOptionId = validId(answer.selectedOptionId);
-      if (questionId && selectedOptionId) pendingAnswers.push({ questionId, selectedOptionId });
+      if (!questionId) continue;
+      // F4 — restore whichever per-type shape the pending answer carries (a
+      // legacy capture keeps only selectedOptionId; junk fields are dropped).
+      const pending: OfflineExamPendingAnswer = { questionId };
+      const single = validId(answer.selectedOptionId);
+      if (single) pending.selectedOptionId = single;
+      if (Array.isArray(answer.selectedOptionIds)) {
+        const ids = answer.selectedOptionIds.slice(0, MAX_STRUCTURED_ITEMS)
+          .map(validId)
+          .filter((id): id is string => id !== null);
+        if (ids.length > 0) pending.selectedOptionIds = ids;
+      }
+      if (Array.isArray(answer.matchingPairs)) {
+        const pairs: Array<{ promptId: string; targetId: string }> = [];
+        for (const pairRaw of answer.matchingPairs.slice(0, MAX_STRUCTURED_ITEMS)) {
+          if (!pairRaw || typeof pairRaw !== 'object') continue; // a junk pair is dropped
+          const pair = pairRaw as Record<string, unknown>;
+          const promptId = validId(pair.promptId);
+          const targetId = validId(pair.targetId);
+          if (promptId && targetId) pairs.push({ promptId, targetId });
+        }
+        if (pairs.length > 0) pending.matchingPairs = pairs;
+      }
+      const essay = optionalText(answer.essayText, MAX_ESSAY_TEXT_LENGTH);
+      if (essay != null) pending.essayText = essay;
+      pendingAnswers.push(pending);
     }
   }
   return { packageId, subjectIds, expiresAt: source.expiresAt, questions, pendingAnswers };
@@ -440,6 +514,105 @@ export function captureOfflineAnswer(
     const code = bridge.captureOfflineAnswer(question, option, Math.floor(durationSeconds));
     if (code === 'recorded' || code === 'denied' || code === 'invalid_args') return code;
     return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * F4 — records one STRUCTURED answer draft (exactly one shape, matching the
+ * question type). The native side derives the stable attemptKey: a re-capture
+ * of the same question REPLACES its pending draft (latest-wins), and the store
+ * persists the draft BEFORE any sync — nothing is lost on app death mid-sync.
+ * Returns the native code — or null outside the player WebView, on an older
+ * bridge build without the method (the caller keeps its honest fallback), or
+ * on a call failure.
+ */
+export function captureOfflineStructuredAnswer(
+  questionId: string,
+  payload: OfflineStructuredAnswerPayload,
+  durationSeconds: number,
+): 'recorded' | 'denied' | 'invalid_args' | null {
+  const bridge = readOfflineExamBridge();
+  if (!bridge || typeof bridge.captureOfflineStructuredAnswer !== 'function') return null;
+  const question = questionId.trim();
+  if (!question || question.length > MAX_ID_LENGTH) return null;
+  if (
+    typeof durationSeconds !== 'number' ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds < 0 ||
+    durationSeconds > OFFLINE_EXAM_MAX_DURATION_SECONDS
+  ) {
+    return null;
+  }
+  // Build + validate the answer JSON exactly as the native parser expects it:
+  // EXACTLY ONE shape, every id non-blank + capped, the essay bounded.
+  let answerJson: string;
+  if (payload.kind === 'single') {
+    const optionId = payload.optionId.trim();
+    if (!optionId || optionId.length > MAX_ID_LENGTH) return null;
+    answerJson = JSON.stringify({ selectedOptionId: optionId });
+  } else if (payload.kind === 'set') {
+    const optionIds = [...new Set(payload.optionIds.map((id) => id.trim()))].filter((id) => id && id.length <= MAX_ID_LENGTH);
+    if (optionIds.length === 0 || optionIds.length > MAX_STRUCTURED_ITEMS) return null;
+    answerJson = JSON.stringify({ selectedOptionIds: optionIds });
+  } else if (payload.kind === 'pairs') {
+    const seenPairs = new Set<string>();
+    const pairs: Array<{ promptId: string; targetId: string }> = [];
+    for (const pair of payload.pairs) {
+      const promptId = pair.promptId.trim();
+      const targetId = pair.targetId.trim();
+      if (!promptId || promptId.length > MAX_ID_LENGTH || !targetId || targetId.length > MAX_ID_LENGTH) continue;
+      // A prompt may legitimately pair with SEVERAL targets (allowMultiMap وصل
+      // grading is set equality per prompt) — only an EXACT duplicate pair drops.
+      const key = `${promptId}:${targetId}`;
+      if (seenPairs.has(key)) continue;
+      seenPairs.add(key);
+      pairs.push({ promptId, targetId });
+    }
+    if (pairs.length === 0 || pairs.length > MAX_STRUCTURED_ITEMS) return null;
+    answerJson = JSON.stringify({ matchingPairs: pairs });
+  } else {
+    const text = payload.text.trim();
+    if (!text || text.length > MAX_ESSAY_TEXT_LENGTH) return null;
+    answerJson = JSON.stringify({ essayText: text });
+  }
+  try {
+    const code = bridge.captureOfflineStructuredAnswer(question, answerJson, Math.floor(durationSeconds));
+    if (code === 'recorded' || code === 'denied' || code === 'invalid_args') return code;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * F4 — the per-answer acknowledgments of the LAST sync (submission order):
+ * only Accepted = true entries are acknowledged server-side; a rejected entry
+ * carries a localized reason and its answer stays pending client-side. Returns
+ * null outside the player WebView / on an older bridge build / when the last
+ * sync produced no acknowledgments (a network failure, no pending answers).
+ */
+export function getOfflineExamSyncAck(): OfflineExamAnswerAck[] | null {
+  const bridge = readOfflineExamBridge();
+  if (!bridge || typeof bridge.getOfflineExamSyncAck !== 'function') return null;
+  try {
+    const raw = bridge.getOfflineExamSyncAck();
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_PENDING_ANSWERS) return null;
+    const acks: OfflineExamAnswerAck[] = [];
+    for (const entryRaw of parsed) {
+      if (!entryRaw || typeof entryRaw !== 'object') return null; // a malformed entry fails the whole ack
+      const entry = entryRaw as Record<string, unknown>;
+      const questionId = validId(entry.questionId);
+      if (!questionId || typeof entry.accepted !== 'boolean') return null;
+      const reason = optionalText(entry.reason, MAX_TEXT_LENGTH);
+      const ack: OfflineExamAnswerAck = { questionId, accepted: entry.accepted };
+      if (reason != null && !entry.accepted) ack.reason = reason;
+      acks.push(ack);
+    }
+    return acks;
   } catch {
     return null;
   }

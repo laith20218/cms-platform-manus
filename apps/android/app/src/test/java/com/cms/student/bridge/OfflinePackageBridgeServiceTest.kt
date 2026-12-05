@@ -69,6 +69,9 @@ class OfflinePackageBridgeServiceTest {
 
         override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
 
+        /** F4 — the packages surface never acknowledges answers (no exam flow here). */
+        override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) = Unit
+
         override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
             val current = records[packageId] ?: return
             records[packageId] = current.copy(lastConfirmedStatus = status, lastConfirmedAt = confirmedAt)

@@ -296,7 +296,12 @@ class OfflineRuntimeCoordinatorTest {
             if (current.envelope.manifest.userId != userId || current.envelope.manifest.installationId != installationId ||
                 current.lastConfirmedStatus != RevocationStatus.ACTIVE || answer.questionId !in current.questionIds ||
                 !current.envelope.manifest.expiresAt.isAfter(Instant.now())) return false
-            records[answer.packageId] = current.copy(answers = current.answers + answer)
+            // F4 LATEST-WINS — the fake mirrors the encrypted store's merge
+            // semantics (same pure ops), so the coordinator tests exercise the
+            // real dedup/replace contract.
+            records[answer.packageId] = current.copy(
+                answers = OfflineAnswerListOps.mergeAnswerDraft(current.answers, answer)
+            )
             return true
         }
         override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> =
@@ -305,6 +310,17 @@ class OfflineRuntimeCoordinatorTest {
             val current = records[packageId] ?: return
             val ids = localAttemptIds.toSet()
             records[packageId] = current.copy(answers = current.answers.map { if (it.localAttemptId in ids) it.copy(synced = true) else it })
+        }
+        /** F4 — removes ONLY the acknowledged answers; rejected/ambiguous stay pending. */
+        override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) {
+            if (accepted.isEmpty()) return
+            accepted.groupBy(OfflineAnswer::packageId).forEach { (packageId, acknowledged) ->
+                val current = records[packageId]?.takeIf {
+                    it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
+                } ?: return@forEach
+                val remaining = OfflineAnswerListOps.removeAcknowledged(current.answers, acknowledged)
+                records[packageId] = current.copy(answers = remaining)
+            }
         }
         override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
             val current = records[packageId] ?: return
