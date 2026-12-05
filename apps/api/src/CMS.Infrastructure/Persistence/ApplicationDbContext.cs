@@ -275,6 +275,9 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext, IDataProte
         modelBuilder.Entity<AttemptLog>(entity =>
         {
             entity.HasIndex(x => new { x.ExamSessionId, x.QuestionId }).IsUnique().HasFilter("exam_session_id IS NOT NULL");
+            // F4 — idempotent-redelivery lookup key (student + AttemptKey). Non-unique:
+            // legacy rows and pre-F4 clients carry NULL keys.
+            entity.HasIndex(x => new { x.StudentId, x.AttemptKey });
             entity.HasOne(x => x.ExamSessionQuestion).WithMany().HasForeignKey(x => x.ExamSessionQuestionId).OnDelete(DeleteBehavior.Restrict);
         });
 

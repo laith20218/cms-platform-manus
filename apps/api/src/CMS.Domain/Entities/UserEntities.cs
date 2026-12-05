@@ -232,6 +232,16 @@ public class Student : BaseEntity
             CorrectAnswers++;
     }
 
+    /// <summary>
+    /// F4 (2026-12) — records an ANSWERED-but-UNGRADED attempt (an offline Essay —
+    /// the D13 practice precedent): it counts toward [QuestionsAnswered], never
+    /// toward [CorrectAnswers]; no correctness is faked either way.
+    /// </summary>
+    public void RecordUngradedAnswer()
+    {
+        QuestionsAnswered++;
+    }
+
     public double GetAccuracy()
     {
         return QuestionsAnswered == 0 ? 0 : (double)CorrectAnswers / QuestionsAnswered * 100;

@@ -64,9 +64,51 @@ public record OfflineMatchingItemDto(string Id, string Text, int SortOrder);
 
 public record SyncOfflineAnswersDto(Guid PackageId, Guid? ExamSessionId, List<OfflineAnswerDto> Answers);
 
-public record OfflineAnswerDto(Guid QuestionId, string SelectedOptionId, int DurationSeconds, DateTime AnsweredAt, bool IsCorrect);
+/// <summary>One submitted prompt→target pair of a Matching (وصل) offline answer.</summary>
+public record OfflineMatchingPairDto(Guid PromptId, Guid TargetId);
 
-public record SyncResultDto(int TotalSynced, int SuccessCount, int FailedCount, List<string> Errors, UpdatedStatsDto? UpdatedStats);
+/// <summary>
+/// F4 (2026-12) — one synced offline answer. The legacy single-option field
+/// ([SelectedOptionId]) stays for Mcq/TrueFalse compat; the per-type payloads are
+/// optional-but-validated: EXACTLY ONE answer shape must be present per answer
+/// (single id / option-id set / matching pairs / essay text) and it must match the
+/// question type — otherwise the answer is REJECTED with a per-answer reason
+/// (never graded on a guessed shape). [AttemptKey] is the client-generated stable
+/// identity of ONE attempt of ONE question ("$attemptId:$questionId"): a repeated
+/// key is the SAME attempt (idempotent redelivery — no duplicate AttemptLog), a new
+/// key (an intentional retake) is a NEW attempt identity, never deduplicated.
+/// </summary>
+public record OfflineAnswerDto(
+    Guid QuestionId,
+    string SelectedOptionId,
+    int DurationSeconds,
+    DateTime AnsweredAt,
+    bool IsCorrect,
+    string? AttemptKey = null,
+    List<string>? SelectedOptionIds = null,
+    List<OfflineMatchingPairDto>? MatchingPairs = null,
+    string? EssayText = null);
+
+/// <summary>
+/// F4 — the per-answer acknowledgment. HTTP 2xx ≠ everything synced: only
+/// Accepted = true answers are acknowledged (persisted server-side); a rejected
+/// answer carries a localized [Reason] and stays pending client-side.
+/// </summary>
+public record OfflineAnswerResultDto(Guid QuestionId, bool Accepted, string? Reason = null);
+
+/// <summary>
+/// F4 — the aggregate stays for legacy clients, but the honest contract is
+/// [AnswerResults]: one entry per submitted answer, IN SUBMISSION ORDER, so a
+/// client can map acknowledgments back to its pending answers even when several
+/// attempts of the same question ride in one batch.
+/// </summary>
+public record SyncResultDto(
+    int TotalSynced,
+    int SuccessCount,
+    int FailedCount,
+    List<string> Errors,
+    UpdatedStatsDto? UpdatedStats,
+    List<OfflineAnswerResultDto>? AnswerResults = null);
 
 public record UpdatedStatsDto(int QuestionsAnswered, int CorrectAnswers, double Accuracy, int CurrentStreak);
 

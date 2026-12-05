@@ -304,25 +304,55 @@ public class OfflineHandlers :
 
     /// <summary>
     /// Sync offline answers when the student comes back online.
-    /// Verifies answers against cached correct answers.
+    /// F4 (2026-12) — per-answer contract: every answer is acknowledged
+    /// individually ([SyncResultDto.AnswerResults], submission order preserved);
+    /// HTTP 2xx no longer means "everything synced" — only Accepted = true answers
+    /// are persisted and acknowledged, every rejection carries a localized reason.
+    /// Grading is server-authoritative and per-type: single-option Guid equality
+    /// (Mcq/TrueFalse), exact SET equality (MultipleSelect/Ordering/…), Matching
+    /// bijection via [CMS.Domain.ValueObjects.MatchingPayload.Grade], Essay
+    /// recorded-but-ungraded (the D13 practice precedent — it counts toward
+    /// QuestionsAnswered, never toward CorrectAnswers, and never a fake
+    /// correctness). AttemptKey deliveries are idempotent (a repeated key is the
+    /// SAME attempt — no duplicate AttemptLog; a NEW key is a NEW attempt — an
+    /// intentional retake is never deduplicated; inside ONE request the LAST
+    /// delivery of a key wins — A→B is graded once, with B).
     /// </summary>
     public async Task<SyncResultDto> Handle(SyncOfflineAnswersCommand req, CancellationToken ct)
     {
         EnsureOfflineIsExplicitlyEnabled();
         var package = await _db.OfflinePackageRecords.AsNoTracking()
             .FirstOrDefaultAsync(record => record.Id == req.PackageId && record.StudentId == req.StudentId, ct);
-        if (package is null || package.Status != "active" || package.RevokedAt.HasValue || package.ExpiresAt <= DateTime.UtcNow)
+        if (package is null || package.Status != "active" || package.RevokedAt.HasValue)
         {
             await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected by package ownership or lifecycle state", ct: ct);
-            throw new ForbiddenException("الحزمة غير مملوكة لهذا الطالب أو منتهية أو ملغاة");
+            throw new ForbiddenException("الحزمة غير مملوكة لهذا الطالب أو ملغاة");
         }
 
         var manifest = JsonSerializer.Deserialize<OfflinePackageManifest>(package.ManifestJson)
             ?? throw new ForbiddenException("manifest الحزمة غير صالح");
-        if (manifest.UserId != req.StudentId || manifest.ExpiresAt <= DateTime.UtcNow || manifest.AllowedSubjects.Count == 0)
+        if (manifest.UserId != req.StudentId || manifest.AllowedSubjects.Count == 0)
         {
             await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected by manifest validation", ct: ct);
-            throw new ForbiddenException("manifest الحزمة لا يطابق الطالب أو انتهى أو لا يملك نطاق محتوى");
+            throw new ForbiddenException("manifest الحزمة لا يطابق الطالب أو لا يملك نطاق محتوى");
+        }
+
+        // F4 — an OWNED, still-active, never-revoked package whose offline window
+        // has LAPSED answers every submitted answer with an explicit per-answer
+        // rejection instead of an opaque aggregate 403: the client keeps every
+        // answer pending with the honest reason. (A revoked / not-active /
+        // foreign package stays the 403 security posture above.)
+        if (package.ExpiresAt <= DateTime.UtcNow || manifest.ExpiresAt <= DateTime.UtcNow)
+        {
+            await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected: package or manifest window expired", ct: ct);
+            const string expiredReason = "انتهت صلاحية الحزمة؛ لم تُقبل أي إجابة";
+            return new SyncResultDto(
+                req.Answers.Count,
+                0,
+                req.Answers.Count,
+                req.Answers.Select(answer => $"السؤال {answer.QuestionId}: {expiredReason}").ToList(),
+                null,
+                req.Answers.Select(answer => new OfflineAnswerResultDto(answer.QuestionId, false, expiredReason)).ToList());
         }
 
         // R75 P0 (W14.2 A.1): a sync that references an exam session must OWN that session —
@@ -359,15 +389,62 @@ public class OfflineHandlers :
         int success = 0;
         int failed = 0;
         var errors = new List<string>();
+        // F4 — one ack slot per submitted answer, INDEX-ADDRESSED in submission
+        // order: an in-batch A→B redelivery of the same AttemptKey resolves its
+        // earlier ack from the authoritative (last) delivery's verdict, after the loop.
+        var answerResults = new OfflineAnswerResultDto?[req.Answers.Count];
+
+        // F4 — A→B latest-wins: when the same AttemptKey is delivered more than
+        // once inside ONE request, only the LAST delivery is authoritative — the
+        // attempt is graded exactly once, with B (the client's final draft). The
+        // earlier deliveries are the SAME attempt (idempotent duplicates) and are
+        // acknowledged with the final verdict, never graded separately.
+        var authoritativeIndexByAttemptKey = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < req.Answers.Count; i++)
+        {
+            var scanKey = NormalizeAttemptKey(req.Answers[i].AttemptKey);
+            if (scanKey is not null)
+                authoritativeIndexByAttemptKey[scanKey] = i; // the LAST occurrence wins
+        }
+        // duplicateIndex → authoritativeIndex: the in-batch earlier redeliveries
+        // whose acks mirror the authoritative verdict once it is known.
+        var mirroredAckByIndex = new Dictionary<int, int>();
 
         // Get student
         var student = await _db.Students.FirstOrDefaultAsync(s => s.Id == req.StudentId, ct);
         if (student == null)
             throw new NotFoundException("Student", req.StudentId);
 
-        // Process each answer
-        foreach (var answer in req.Answers)
+        // Local: record the per-answer acknowledgment at its submission-order slot
+        // (aggregate counts + reason list + the per-answer entry). Only
+        // Accepted = true answers are persisted; every rejection carries its reason.
+        void Acknowledge(int ackIndex, bool accepted, string? reason = null)
         {
+            var ackAnswer = req.Answers[ackIndex];
+            if (accepted)
+            {
+                success++;
+            }
+            else
+            {
+                failed++;
+                errors.Add(reason!.Contains(ackAnswer.QuestionId.ToString(), StringComparison.Ordinal)
+                    ? reason
+                    : $"السؤال {ackAnswer.QuestionId}: {reason}");
+            }
+            answerResults[ackIndex] = new OfflineAnswerResultDto(ackAnswer.QuestionId, accepted, reason);
+        }
+
+        // Process each answer — one Acknowledgment per answer, in submission order.
+        for (var index = 0; index < req.Answers.Count; index++)
+        {
+            var answer = req.Answers[index];
+            AttemptLog? pendingLog = null;
+
+            // Local: record a per-answer rejection (aggregate counts + reason list +
+            // the per-answer acknowledgment entry).
+            void Reject(string reason) => Acknowledge(index, false, reason);
+
             try
             {
                 // Verify the question exists and belongs to the package
@@ -377,22 +454,48 @@ public class OfflineHandlers :
 
                 if (question == null)
                 {
-                    failed++;
-                    errors.Add($"السؤال {answer.QuestionId} غير موجود");
+                    Reject($"السؤال {answer.QuestionId} غير موجود");
                     continue;
                 }
 
-                // Check if already answered (avoid duplicates from re-sync)
-                var existingAttempt = await _db.AttemptLogs
-                    .AnyAsync(a => a.StudentId == req.StudentId
-                        && a.QuestionId == answer.QuestionId
-                        && a.IsOffline, ct);
-
-                if (existingAttempt)
+                // F4 — AttemptKey idempotency: the same key is the SAME attempt. A
+                // redelivery (client retry after a lost response) acks without a
+                // second AttemptLog. A NEW key is a NEW attempt (an intentional
+                // retake) and is never deduplicated.
+                var attemptKey = NormalizeAttemptKey(answer.AttemptKey);
+                if (attemptKey is not null
+                    && authoritativeIndexByAttemptKey.TryGetValue(attemptKey, out var authoritativeIndex)
+                    && authoritativeIndex != index)
                 {
-                    // Skip already synced answers
-                    success++;
+                    // An in-batch EARLIER redelivery of the same key: the LAST
+                    // delivery (B) below is authoritative — mirror its verdict onto
+                    // this duplicate after the loop; same attempt, never re-graded.
+                    mirroredAckByIndex[index] = authoritativeIndex;
                     continue;
+                }
+                if (attemptKey is not null)
+                {
+                    if (await _db.AttemptLogs.AsNoTracking().AnyAsync(a => a.StudentId == req.StudentId && a.AttemptKey == attemptKey, ct))
+                    {
+                        // Already persisted server-side — acknowledged, not re-graded.
+                        Acknowledge(index, true);
+                        continue;
+                    }
+                }
+                else
+                {
+                    // Pre-F4 client compat: the legacy per-question offline dedup.
+                    // Skip already synced answers (an F4 keyed answer never lands here).
+                    var existingAttempt = await _db.AttemptLogs
+                        .AnyAsync(a => a.StudentId == req.StudentId
+                            && a.QuestionId == answer.QuestionId
+                            && a.IsOffline, ct);
+
+                    if (existingAttempt)
+                    {
+                        Acknowledge(index, true);
+                        continue;
+                    }
                 }
 
                 // R75 P0 (W14.2 A.1): timestamp sanity replaces the former empty tamper-check
@@ -400,41 +503,27 @@ public class OfflineHandlers :
                 // outside any meaningful sync window. Both are rejected, never graded.
                 if (answer.AnsweredAt > DateTime.UtcNow.Add(SyncClockSkewTolerance) || answer.AnsweredAt < DateTime.UtcNow.AddDays(-30))
                 {
-                    failed++;
-                    errors.Add($"السؤال {answer.QuestionId}: وقت الإجابة غير منطقي");
                     if (answer.AnsweredAt > DateTime.UtcNow.Add(SyncClockSkewTolerance))
                         await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, $"Offline sync rejected: future-dated answer for question {answer.QuestionId}", ct: ct);
+                    Reject("وقت الإجابة غير منطقي");
                     continue;
                 }
 
-                // R75 P0 (W14.2 A.1): grade against the ExamSessionQuestion snapshot when the
-                // sync is bound to an exam session (option identity + IsCorrect flags captured
-                // at session start); otherwise grade against the server-side cache captured at
-                // package issue time, falling back to the live bank only when absent.
-                bool isCorrect;
-                Guid? sessionQuestionId = null;
-                if (snapshotsByQuestion.TryGetValue(answer.QuestionId, out var snapshot))
+                // F4 — per-type validation + grading. EXACTLY ONE answer shape may be
+                // present and it must match the question type (correctness-shape
+                // contract); a violated shape is REJECTED with a reason, never graded
+                // on a guessed interpretation.
+                var grade = GradeAnswer(answer, question, snapshotsByQuestion.TryGetValue(answer.QuestionId, out var snapshot) ? snapshot : null, correctAnswersRaw);
+                if (grade.Reason is not null)
                 {
-                    var correctSnapshotIds = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
-                        .Where(option => option.IsCorrect)
-                        .Select(option => option.Id)
-                        .ToHashSet();
-                    isCorrect = Guid.TryParse(answer.SelectedOptionId, out var selectedSnapshotId) && correctSnapshotIds.Contains(selectedSnapshotId);
-                    sessionQuestionId = snapshot.Id;
-                }
-                else
-                {
-                    var cachedCorrect = correctAnswersRaw is not null && correctAnswersRaw.TryGetValue(answer.QuestionId, out var cachedAnswer)
-                        ? cachedAnswer
-                        : null;
-                    var correctOption = cachedCorrect is not null ? null : question.Options.FirstOrDefault(o => o.IsCorrect);
-                    isCorrect = string.Equals(answer.SelectedOptionId, cachedCorrect ?? correctOption?.Id.ToString(), StringComparison.OrdinalIgnoreCase);
+                    Reject(grade.Reason);
+                    continue;
                 }
 
                 // R75 P0 (W14.2 A.1): the former empty tamper-check block — a client-reported
                 // correctness mismatch is now recorded as a security warning. The server's
-                // grade is always authoritative.
-                if (answer.IsCorrect != isCorrect)
+                // grade is always authoritative. (An ungraded essay has nothing to compare.)
+                if (grade.IsCorrect.HasValue && answer.IsCorrect != grade.IsCorrect.Value)
                     await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, $"Offline sync correctness mismatch reported by client for question {answer.QuestionId}", ct: ct);
 
                 // Check if first attempt
@@ -442,37 +531,70 @@ public class OfflineHandlers :
                     .AnyAsync(a => a.StudentId == req.StudentId && a.QuestionId == answer.QuestionId, ct);
 
                 // Create attempt log
-                _db.AttemptLogs.Add(new AttemptLog
+                pendingLog = new AttemptLog
                 {
                     StudentId = req.StudentId,
                     QuestionId = answer.QuestionId,
                     ExamSessionId = req.ExamSessionId,
-                    ExamSessionQuestionId = sessionQuestionId,
-                    SelectedAnswer = answer.SelectedOptionId,
-                    IsCorrect = isCorrect,
+                    ExamSessionQuestionId = grade.SessionQuestionId,
+                    SelectedAnswer = grade.StoredAnswer,
+                    IsCorrect = grade.IsCorrect ?? false,
                     IsFirstAttempt = isFirstAttempt,
                     AttemptNumber = await _db.AttemptLogs.CountAsync(a => a.StudentId == req.StudentId && a.QuestionId == answer.QuestionId, ct) + 1,
                     DurationSeconds = answer.DurationSeconds,
                     IsOffline = true,
                     AnsweredAt = answer.AnsweredAt,
-                    SyncedAt = DateTime.UtcNow
-                });
+                    SyncedAt = DateTime.UtcNow,
+                    AttemptKey = attemptKey,
+                    GradedAt = grade.IsCorrect.HasValue ? DateTime.UtcNow : null
+                };
+                _db.AttemptLogs.Add(pendingLog);
 
-                // Update question stats
-                question.RecordAttempt(isCorrect);
-
-                // Update student stats
+                // Update question stats — an UNGRADED essay never fakes an incorrect
+                // attempt into the aggregate (the D13 practice precedent); it still
+                // counts as ANSWERED (QuestionsAnswered), never correct/incorrect.
+                if (grade.IsCorrect.HasValue)
+                {
+                    question.RecordAttempt(grade.IsCorrect.Value);
+                    student.RecordAnswer(grade.IsCorrect.Value);
+                }
+                else
+                {
+                    student.RecordUngradedAnswer();
+                }
                 student.RecordActivity();
-                student.RecordAnswer(isCorrect);
 
-                success++;
+                Acknowledge(index, true);
             }
             catch (Exception ex)
             {
-                failed++;
-                errors.Add($"السؤال {answer.QuestionId}: {ex.Message}");
+                // A rejected answer must never half-commit at the final SaveChanges:
+                // drop anything already staged for it (defensive — RecordAttempt/RecordAnswer
+                // are pure counter bumps) and acknowledge the rejection.
+                if (pendingLog is not null)
+                    _db.AttemptLogs.Remove(pendingLog);
+                Reject($"السؤال {answer.QuestionId}: {ex.Message}");
             }
         }
+
+        // F4 — resolve the in-batch A→B duplicates now that the authoritative (last)
+        // delivery of each attempt key has its verdict: every earlier redelivery of
+        // the SAME key acks the SAME verdict — one attempt, one grade, honest acks.
+        foreach (var (duplicateIndex, authoritativeIndex) in mirroredAckByIndex)
+        {
+            var authoritative = answerResults[authoritativeIndex];
+            if (authoritative is null)
+                Acknowledge(duplicateIndex, false, "الإجابة لم تُعالج"); // unreachable — every processed answer acks
+            else
+                Acknowledge(duplicateIndex, authoritative.Accepted, authoritative.Accepted ? null : authoritative.Reason);
+        }
+
+        // Defensive — every answer acks on every path above; the per-answer contract
+        // (one OfflineAnswerResultDto per submitted answer, in submission order)
+        // must never leak a missing entry.
+        var acknowledgments = new List<OfflineAnswerResultDto>(req.Answers.Count);
+        for (var i = 0; i < answerResults.Length; i++)
+            acknowledgments.Add(answerResults[i] ?? new OfflineAnswerResultDto(req.Answers[i].QuestionId, false, "الإجابة لم تُعالج"));
 
         await _unitOfWork.SaveChangesAsync(ct);
 
@@ -486,8 +608,144 @@ public class OfflineHandlers :
                 student.CorrectAnswers,
                 student.GetAccuracy(),
                 student.CurrentStreak
-            )
-        );
+            ),
+            acknowledgments);
+    }
+
+    /// <summary>F4 — the graded shape of one synced answer; Reason != null means rejected before grading.</summary>
+    private sealed record OfflineGrade(bool? IsCorrect, string StoredAnswer, Guid? SessionQuestionId, string? Reason = null);
+
+    /// <summary>F4 caps the essay payload and the attempt key (defensive server bound).</summary>
+    internal const int MaxEssayTextLength = 8_000;
+    internal const int MaxAttemptKeyLength = 256;
+
+    private static string? NormalizeAttemptKey(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        return trimmed.Length > MaxAttemptKeyLength ? null : trimmed;
+    }
+
+    /// <summary>
+    /// F4 — validates the answer shape against the question type and grades it
+    /// server-authoritatively:
+    ///  - Mcq/TrueFalse (+ unknown legacy types, compat): a single option id, Guid
+    ///    equality against the session snapshot, the package cache, or the live bank;
+    ///  - MultipleSelect/Ordering/Clinical/ImageBased/Interactive: an option-id SET,
+    ///    exact set equality (set semantics — order never matters);
+    ///  - Matching: prompt→target pairs, graded by [MatchingPayload.Grade] against
+    ///    the snapshot's MatchingJson (session-bound) or the live bank payload;
+    ///  - Essay: recorded but NEVER auto-graded (IsCorrect = null — the D13 practice
+    ///    precedent; it counts as answered, never as correct/incorrect).
+    /// A shape/type violation or an out-of-scope id REJECTS the answer (Reason).
+    /// </summary>
+    private OfflineGrade GradeAnswer(OfflineAnswerDto answer, Question question, ExamSessionQuestion? snapshot, Dictionary<Guid, string>? cachedCorrect)
+    {
+        var hasSingle = !string.IsNullOrWhiteSpace(answer.SelectedOptionId);
+        var hasSet = answer.SelectedOptionIds is { Count: > 0 };
+        var hasPairs = answer.MatchingPairs is { Count: > 0 };
+        var hasEssay = !string.IsNullOrWhiteSpace(answer.EssayText);
+        var presentShapes = (hasSingle ? 1 : 0) + (hasSet ? 1 : 0) + (hasPairs ? 1 : 0) + (hasEssay ? 1 : 0);
+        if (presentShapes == 0)
+            return new OfflineGrade(null, "", null, "الإجابة لا تحمل أي قيمة");
+        if (presentShapes > 1)
+            return new OfflineGrade(null, "", null, "الإجابة تحمل أكثر من شكل واحد");
+
+        switch (question.Type)
+        {
+            case QuestionType.Essay:
+            {
+                if (!hasEssay)
+                    return new OfflineGrade(null, "", null, "شكل الإجابة لا يطابق نوع السؤال التحريري");
+                var essay = answer.EssayText!.Trim();
+                if (essay.Length > MaxEssayTextLength)
+                    return new OfflineGrade(null, "", null, "نص الإجابة التحريرية أطول من الحد المسموح");
+                // Recorded-but-ungraded — the server never fakes a correctness for prose.
+                return new OfflineGrade(null, essay, snapshot?.Id, null);
+            }
+            case QuestionType.Matching:
+            {
+                if (!hasPairs)
+                    return new OfflineGrade(null, "", null, "سؤال الوصل يقبل أزواج العناصر فقط");
+                var matchingJson = snapshot?.MatchingJson ?? question.MatchingJson;
+                if (string.IsNullOrWhiteSpace(matchingJson))
+                    return new OfflineGrade(null, "", null, "سؤال الوصل بلا حمولة مطابقة");
+                CMS.Domain.ValueObjects.MatchingPayload payload;
+                try { payload = CMS.Domain.ValueObjects.MatchingPayload.Deserialize(matchingJson); }
+                catch (DomainException) { return new OfflineGrade(null, "", null, "حمولة سؤال الوصل غير صالحة"); }
+                var promptIds = payload.Prompts.Select(item => item.Id).ToHashSet();
+                var targetIds = payload.Targets.Select(item => item.Id).ToHashSet();
+                var submitted = new List<CMS.Domain.ValueObjects.MatchingPair>(answer.MatchingPairs!.Count);
+                foreach (var pair in answer.MatchingPairs!)
+                {
+                    if (!promptIds.Contains(pair.PromptId) || !targetIds.Contains(pair.TargetId))
+                        return new OfflineGrade(null, "", null, "الإجابة لا تنتمي إلى عناصر سؤال الوصل");
+                    submitted.Add(new CMS.Domain.ValueObjects.MatchingPair(pair.PromptId, pair.TargetId));
+                }
+                var stored = JsonSerializer.Serialize(submitted.Select(pair => new { promptId = pair.PromptId, targetId = pair.TargetId }), PackageJsonOptions);
+                return new OfflineGrade(payload.Grade(submitted).IsCorrect, stored, snapshot?.Id, null);
+            }
+            case QuestionType.MultipleSelect:
+            case QuestionType.Ordering:
+            case QuestionType.Clinical:
+            case QuestionType.ImageBased:
+            case QuestionType.Interactive:
+            {
+                if (!hasSet)
+                    return new OfflineGrade(null, "", null, "هذا النوع من الأسئلة يقبل مجموعة خيارات فقط");
+                var selected = new HashSet<Guid>();
+                foreach (var raw in answer.SelectedOptionIds!)
+                {
+                    if (!Guid.TryParse(raw, out var id))
+                        return new OfflineGrade(null, "", null, "معرّف الخيار غير صالح");
+                    selected.Add(id);
+                }
+                var available = snapshot is not null
+                    ? ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                        .Select(option => option.Id).ToHashSet()
+                    : question.Options.Select(option => option.Id).ToHashSet();
+                if (selected.Count == 0 || selected.Any(id => !available.Contains(id)))
+                    return new OfflineGrade(null, "", null, "الإجابة لا تنتمي إلى خيارات السؤال");
+                var correctSet = snapshot is not null
+                    ? ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                        .Where(option => option.IsCorrect).Select(option => option.Id).ToHashSet()
+                    : question.Options.Where(option => option.IsCorrect).Select(option => option.Id).ToHashSet();
+                var isCorrect = correctSet.SetEquals(selected);
+                return new OfflineGrade(isCorrect, JsonSerializer.Serialize(selected.OrderBy(id => id).Select(id => id.ToString()).ToList(), PackageJsonOptions), snapshot?.Id, null);
+            }
+            default:
+            {
+                // Mcq / TrueFalse (+ any unknown/legacy type name, single-option compat).
+                if (!hasSingle)
+                    return new OfflineGrade(null, "", null, "هذا النوع من الأسئلة يقابل خياراً واحداً فقط");
+                if (!Guid.TryParse(answer.SelectedOptionId, out var selectedId))
+                    return new OfflineGrade(null, "", null, "معرّف الخيار غير صالح");
+                var available = snapshot is not null
+                    ? ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                        .Select(option => option.Id).ToHashSet()
+                    : question.Options.Select(option => option.Id).ToHashSet();
+                if (!available.Contains(selectedId))
+                    return new OfflineGrade(null, "", null, "الإجابة لا تنتمي إلى خيارات السؤال");
+                bool isCorrect;
+                if (snapshot is not null)
+                {
+                    var correctSnapshotIds = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                        .Where(option => option.IsCorrect)
+                        .Select(option => option.Id)
+                        .ToHashSet();
+                    isCorrect = correctSnapshotIds.Contains(selectedId);
+                }
+                else
+                {
+                    var cachedCorrect2 = cachedCorrect is not null && cachedCorrect.TryGetValue(answer.QuestionId, out var cachedAnswer)
+                        ? cachedAnswer
+                        : null;
+                    var correctOption = cachedCorrect2 is not null ? null : question.Options.FirstOrDefault(o => o.IsCorrect);
+                    isCorrect = string.Equals(answer.SelectedOptionId, cachedCorrect2 ?? correctOption?.Id.ToString(), StringComparison.OrdinalIgnoreCase);
+                }
+                return new OfflineGrade(isCorrect, answer.SelectedOptionId, snapshot?.Id, null);
+            }
+        }
     }
 
     /// <summary>

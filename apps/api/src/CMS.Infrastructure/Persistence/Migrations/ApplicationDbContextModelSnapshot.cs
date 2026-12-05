@@ -338,6 +338,10 @@ namespace CMS.Infrastructure.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("answered_at");
 
+                    b.Property<string>("AttemptKey")
+                        .HasColumnType("text")
+                        .HasColumnName("attempt_key");
+
                     b.Property<int>("AttemptNumber")
                         .HasColumnType("integer")
                         .HasColumnName("attempt_number");
@@ -357,6 +361,10 @@ namespace CMS.Infrastructure.Persistence.Migrations
                     b.Property<Guid?>("ExamSessionQuestionId")
                         .HasColumnType("uuid")
                         .HasColumnName("exam_session_question_id");
+
+                    b.Property<DateTime?>("GradedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("graded_at");
 
                     b.Property<bool>("IsCorrect")
                         .HasColumnType("boolean")
@@ -399,13 +407,13 @@ namespace CMS.Infrastructure.Persistence.Migrations
                     b.HasIndex("QuestionId")
                         .HasDatabaseName("ix_attempt_logs_question_id");
 
-                    b.HasIndex("StudentId")
-                        .HasDatabaseName("ix_attempt_logs_student_id");
-
                     b.HasIndex("ExamSessionId", "QuestionId")
                         .IsUnique()
                         .HasDatabaseName("ix_attempt_logs_exam_session_id_question_id")
                         .HasFilter("exam_session_id IS NOT NULL");
+
+                    b.HasIndex("StudentId", "AttemptKey")
+                        .HasDatabaseName("ix_attempt_logs_student_id_attempt_key");
 
                     b.ToTable("attempt_logs");
                 });
