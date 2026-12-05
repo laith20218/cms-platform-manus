@@ -52,6 +52,9 @@ class EncryptedTrustedClockAnchorStore(context: Context) : TrustedClockAnchorSto
         )
     }
 
+    /** Test seam: the backing file name (the F12 device test corrupts a key through it). */
+    fun preferencesNameForTest(): String = FILE
+
     private companion object {
         const val FILE = "cms_trusted_clock_anchor"
         const val KEY_SERVER_CONFIRMED_AT = "server_confirmed_at"
