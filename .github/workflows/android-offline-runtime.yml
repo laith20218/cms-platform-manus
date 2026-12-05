@@ -16,7 +16,7 @@ on:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'
   push:
-    branches: [main, develop, 'fix/android-**', 'chore/android-**', 'test/android-**', 'wip/**']
+    branches: [main, develop, 'fix/**', 'feat/**', 'chore/**', 'test/**', 'wip/**']
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'

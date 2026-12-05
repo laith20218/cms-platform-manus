@@ -28,6 +28,12 @@ on:
           - staging
           - production
 
+# F11 remediation (audit F4): least-privilege default for every job — jobs that
+# need more (security-scan: security-events write; docker-build: packages write)
+# declare their own override. Previously jobs inherited the repo default token.
+permissions:
+  contents: read
+
 env:
   DOTNET_VERSION: "9.0"
   NODE_VERSION: "22"
@@ -44,6 +50,8 @@ jobs:
   security-gate:
     name: Security Artifact Gate
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Reject committed secrets and mutable actions
@@ -60,6 +68,8 @@ jobs:
     needs: [security-gate]
     name: Backend Tests
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -93,6 +103,8 @@ jobs:
     needs: [backend-test]
     name: Backend Integration Tests (Postgres)
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:16-alpine
@@ -133,6 +145,8 @@ jobs:
     name: Frontend Tests
     needs: [security-gate]
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -449,6 +463,8 @@ jobs:
     name: Security Scan
     needs: [security-gate]
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 25
     permissions:
       security-events: write
       actions: read
@@ -493,6 +509,8 @@ jobs:
   lighthouse:
     name: Lighthouse CI
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 15
     needs: [frontend-test]
     steps:
       - uses: actions/checkout@v4
@@ -550,6 +568,8 @@ jobs:
   docker-build:
     name: Build & Push Docker Images
     runs-on: ubuntu-24.04
+    # F11 remediation: bound the job (the GHA default is 6 h).
+    timeout-minutes: 40
     needs: [backend-test, frontend-test]
     # Push 11.5: gated to the long-lived branches — the new 'wip/**' push trigger must not
     # publish throwaway ghcr images for every work branch.
@@ -619,6 +639,7 @@ jobs:
     if: false  # was: github.ref == 'refs/heads/develop'
     needs: [docker-build, security-scan]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: staging
       url: https://staging-app.cms.example.com
@@ -653,6 +674,7 @@ jobs:
     if: false  # was: github.ref == 'refs/heads/main'
     needs: [docker-build, security-scan, lighthouse]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: production
       url: https://app.cms.example.com
