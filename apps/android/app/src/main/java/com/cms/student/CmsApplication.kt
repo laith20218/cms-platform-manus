@@ -126,6 +126,7 @@ class CmsApplication : Application() {
             if (error.statusCode == 401) sessionManager.onAuthRejected()
             throw error
         }
+        nativeSessionDeathGeneration++ // F7: a fresh identity supersedes in-flight rotations
         sessionManager.onLoginSucceeded(
             StoredNativeSession(result.studentId, result.accessToken, result.refreshToken)
         )
@@ -167,12 +168,23 @@ class CmsApplication : Application() {
      * offline outlives a dead native session.
      */
     private fun wipeOfflineStoresForNativeSessionDeath() {
+        nativeSessionDeathGeneration++
         offlinePackageBridgeService.reset()
         runCatching { offlinePackageStore.wipeAll() }
         lastWebStudentId = null
         offlineCourseBridgeService.reset()
         runCatching { courseChunkStore.deleteAll() }
     }
+
+    /**
+     * F7 remediation (audit H1): monotonically increasing native-session death
+     * generation. Bumped by every full wipe ([wipeOfflineStoresForNativeSessionDeath])
+     * and by a NEW login (a fresh identity supersedes any in-flight token rotation
+     * of the previous account). In-flight refreshes capture it before the network
+     * call and re-check after — a wipe mid-refresh must never be overwritten by
+     * the dead account's rotated tokens.
+     */
+    @Volatile private var nativeSessionDeathGeneration = 0L
 
     // =====================================================================
     // W3 (UX 2A) — offline exam webview session graph
@@ -255,6 +267,17 @@ class CmsApplication : Application() {
         if (result is NativeSessionManager.RestoreResult.Restored) {
             sessionVerifiedThisProcess = result.verifiedByServer
             bindAuthenticatedStudent(result.session.studentId, result.session.accessToken)
+        }
+        if (result is NativeSessionManager.RestoreResult.AuthRejected) {
+            // F7 remediation (audit M2): a server-REJECTED stored session is a
+            // confirmed native-session death — the full Phase P containment wipe
+            // runs (tokens + media already cleared by the manager's hook; the
+            // question-package envelopes, the bridge runtime state and the
+            // course-chunk store join them). Nothing offline outlives a dead
+            // native session, including one that died while the process was gone.
+            activeSession = null
+            sessionVerifiedThisProcess = false
+            wipeOfflineStoresForNativeSessionDeath()
         }
         return result
     }
@@ -448,8 +471,20 @@ class CmsApplication : Application() {
     private fun rotateNativeSessionForMedia(): OfflineSession? {
         val client = apiClient ?: return null
         val stored = tokenStore.read() ?: return null
+        // F7 remediation (audit H1 — the token-resurrection race): capture the
+        // session-death generation BEFORE the network refresh. A logout/account
+        // switch landing MID-REFRESH wipes the stores and bumps the generation;
+        // persisting the rotated tokens and rebinding the session AFTER that
+        // would resurrect account A after a process restart. The re-check below
+        // refuses exactly that.
+        val generationAtRefreshStart = nativeSessionDeathGeneration
         return try {
             val rotated = client.refresh(stored.refreshToken, installationId)
+            if (nativeSessionDeathGeneration != generationAtRefreshStart) {
+                // The session this rotation belongs to died mid-refresh: do NOT
+                // persist the rotated tokens, do NOT rebind — the wipe stands.
+                return null
+            }
             val next = StoredNativeSession(stored.studentId, rotated.accessToken, rotated.refreshToken)
             sessionManager.onLoginSucceeded(next)
             bindAuthenticatedStudent(next.studentId, next.accessToken)

@@ -644,6 +644,39 @@ class MediaCacheServiceTest {
     }
 
 @Test
+    fun `a wipe landing between the transfer and the index insert leaves no ghost row (F7 M3)`() {
+        // The fake transport's betweenChunks hook fires before every chunk write:
+        // on the FINAL chunk it wipes the service — the transfer then completes
+        // and commits at the transport level, but the wipe-guarded index insert
+        // must REJECT the entry: no ghost row, no READY event, no resurrected
+        // file (the pre-fix TOCTOU window published all three after the wipe).
+        var writes = 0
+        transport.payloadBytes = 256L
+        transport.betweenChunks = {
+            writes++
+            if (writes >= 4) {
+                // Wipe DURING the final chunk window (logout/account switch race).
+                serviceRefForWipeRace?.wipe()
+            }
+        }
+        val service = newService()
+        serviceRefForWipeRace = service
+        try {
+            assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+            // The wipe owns the store: the state row is honestly ABSENT (not a
+            // resurrected READY), and neither the index nor the file survives.
+            assertEquals(CacheStatus.ABSENT, service.cacheStatus(contentId))
+            assertTrue("no ghost index row may survive the wipe", service.catalogEntries().isEmpty())
+            assertFalse("the staged file must not resurrect after the wipe", fileStore.exists(contentId))
+        } finally {
+            serviceRefForWipeRace = null
+            transport.betweenChunks = {}
+        }
+    }
+
+    private var serviceRefForWipeRace: MediaCacheService? = null
+
+@Test
     fun `the combined trim evicts LRU media when the OTHER stores own the overflow`() {
         // H2: the media trim sees the course-chunk + package footprint through
         // combinedUsedBytes — with the other stores alone over the cap and media

@@ -59,6 +59,9 @@ internal class DownloadState(val contentId: String) {
     @Volatile var percent: Int = 0
     @Volatile var errorCode: String? = null
     @Volatile var canceled: Boolean = false
+
+    /** F7 (M3): the wipe generation this run started under. */
+    @Volatile var runWipeGeneration: Long = 0L
 }
 
 /**
@@ -126,6 +129,15 @@ class MediaCacheService(
 ) : CmsNativeCacheApi {
 
     private val states = ConcurrentHashMap<String, DownloadState>()
+
+    /**
+     * F7 remediation (audit M3 — the ghost index row): monotonically increasing
+     * wipe generation, bumped by [wipe]. A download captures it at start and the
+     * FINAL index insert + READY publish happen under the service monitor with a
+     * re-check — a wipe landing between the transfer's completion and the insert
+     * can no longer leave a ghost index row + READY event after the wipe.
+     */
+    @Volatile private var wipeGeneration = 0L
 
     // =====================================================================
     // Bridge-facing API (string codes — see CacheStatus)
@@ -315,6 +327,7 @@ class MediaCacheService(
     /** Synchronous wipe of every cached file + the index — logout / auth-reject / clearCache. */
     @Synchronized
     fun wipe() {
+        wipeGeneration++ // F7 (M3): in-flight completions after this point are ghosts
         states.values.forEach { it.canceled = true }
         states.clear()
         index.clear()
@@ -347,28 +360,23 @@ class MediaCacheService(
             fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
             return
         }
+        state.runWipeGeneration = wipeGeneration
         state.phase = CacheProgressBus.Phase.DOWNLOADING
         progressBus.publish(contentId, CacheProgressBus.Phase.DOWNLOADING, 0)
         try {
             val bytes = downloadWithRotation(state, contentId)
             if (state.canceled) throw MediaDownloadCanceledException()
 
-            val now = clock()
-            index.put(
-                MediaCacheEntry(
-                    contentId = contentId,
-                    kind = kind,
-                    storedFileName = storedFileNameFor(contentId),
-                    sourcePath = contentPathFor(contentId),
-                    bytes = bytes,
-                    createdAt = now,
-                    lastConfirmedAt = now,
-                    lastAccessAt = now,
-                    displayName = hints.title?.takeIf { it.isNotBlank() },
-                    subjectId = hints.subjectId?.takeIf { it.isNotBlank() },
-                    entitlementExpiresAt = transport.currentEntitlementExpiresAt()
-                )
-            )
+            // F7 remediation (M3): the index insert + trim + READY publish are
+            // ATOMIC with wipe() under the service monitor, gated on the wipe
+            // generation — a wipe racing this window rejects the entry instead
+            // of resurrecting a ghost row after the wipe.
+            val accepted = commitEntryUnderWipeGuard(state, contentId, kind, hints, bytes)
+            if (!accepted) {
+                runCatching { fileStore.delete(contentId) }
+                abandon(state, contentId, CacheStatus.CANCELED)
+                return
+            }
             trimToQuota(contentId)
             states.remove(contentId)
             progressBus.publish(contentId, CacheProgressBus.Phase.READY, 100)
@@ -385,6 +393,36 @@ class MediaCacheService(
         } finally {
             quotaLedger?.release(contentId)
         }
+    }
+
+    /**
+     * F7 remediation (audit M3): inserts the completed entry under the service
+     * monitor (mutually exclusive with [wipe], which is @Synchronized too) and
+     * only while no wipe landed since the download started. False → the entry is
+     * a ghost (the wipe owns the store now); the caller deletes the staged file
+     * and answers CANCELED.
+     */
+    @Synchronized
+    private fun commitEntryUnderWipeGuard(state: DownloadState, contentId: String, kind: MediaKind, hints: Hints, bytes: Long): Boolean {
+        if (state.canceled) return false
+        if (wipeGeneration != state.runWipeGeneration) return false
+        val now = clock()
+        index.put(
+            MediaCacheEntry(
+                contentId = contentId,
+                kind = kind,
+                storedFileName = storedFileNameFor(contentId),
+                sourcePath = contentPathFor(contentId),
+                bytes = bytes,
+                createdAt = now,
+                lastConfirmedAt = now,
+                lastAccessAt = now,
+                displayName = hints.title?.takeIf { it.isNotBlank() },
+                subjectId = hints.subjectId?.takeIf { it.isNotBlank() },
+                entitlementExpiresAt = transport.currentEntitlementExpiresAt()
+            )
+        )
+        return true
     }
 
     /** One rotation attempt when the first pass 401s; refresh-rejection triggers the auth-dead hook. */
