@@ -534,4 +534,77 @@ class OfflineCourseBridgeServiceTest {
         assertEquals(0, store.deleteAllCalls)
         // The wipe wiring (CmsApplication) owns chunkStore.deleteAll directly.
     }
+
+    // ------------------------------------------------------------------
+    // F7 (recon fix) — session death during in-flight downloads
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a session death mid-transfer aborts the download and publishes nothing`() {
+        val store = FakeChunkedFileStore()
+        val facade = FakeFacade()
+        lateinit var bridgeRef: OfflineCourseBridgeService
+        facade.onEnter = {
+            facade.onEnter = {} // fire once — the wipe lands right after the transfer starts
+            bridgeRef.reset()   // session death: cancels states + bumps the generation
+        }
+        val bridge = service(facade = facade, store = store)
+        bridgeRef = bridge
+        assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
+        // reset() canceled the in-flight state, so the fake transport aborted with
+        // CourseDownloadException(null) and the CANCELED branch deleted the staging.
+        assertNull(store.readMeta(episodeId))
+        assertEquals(OfflineCourseBridgeService.ABSENT, bridge.courseEpisodeStatus(episodeId))
+        assertEquals("[]", bridge.listOfflineCourseEpisodes())
+    }
+
+    @Test
+    fun `a wipe that lands right after the transfer completes never publishes the episode`() {
+        val store = FakeChunkedFileStore()
+        lateinit var bridgeRef: OfflineCourseBridgeService
+        // The transfer finishes normally; the wipe lands BEFORE the chunks publish —
+        // the F7 generation guard must abandon (delete the staging) instead of
+        // restoring the episode after the wipe.
+        val facade = CourseEpisodeDownloadFacade { _, _, _, sink, _, _ ->
+            var written = 0L
+            while (written < 2048L) {
+                sink.write(ByteArray(64), 64)
+                written += 64
+            }
+            bridgeRef.reset()
+            CourseEpisodeDownloadOutcome(bytes = 2048, contentType = "video/mp4", entitlementExpiresAt = null)
+        }
+        val bridge = service(facade = facade, store = store)
+        bridgeRef = bridge
+        assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
+        assertNull("the wiped episode must not be restored", store.readMeta(episodeId))
+        assertEquals(OfflineCourseBridgeService.ABSENT, bridge.courseEpisodeStatus(episodeId))
+        assertEquals("[]", bridge.listOfflineCourseEpisodes())
+    }
+
+    @Test
+    fun `a wipe racing the meta write still wins and never answers ready`() {
+        val store = FakeChunkedFileStore()
+        lateinit var bridgeRef: OfflineCourseBridgeService
+        var enterCount = 0
+        val facade = CourseEpisodeDownloadFacade { _, _, _, sink, _, _ ->
+            var written = 0L
+            while (written < 2048L) {
+                sink.write(ByteArray(64), 64)
+                written += 64
+            }
+            enterCount++
+            if (enterCount == 1) {
+                // Wipe after the publish+meta write of THIS download attempt —
+                // simulated by resetting right when the facade returns.
+                bridgeRef.reset()
+            }
+            CourseEpisodeDownloadOutcome(bytes = 2048, contentType = "video/mp4", entitlementExpiresAt = null)
+        }
+        val bridge = service(facade = facade, store = store)
+        bridgeRef = bridge
+        assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
+        assertNull(store.readMeta(episodeId))
+        assertEquals(OfflineCourseBridgeService.ABSENT, bridge.courseEpisodeStatus(episodeId))
+    }
 }

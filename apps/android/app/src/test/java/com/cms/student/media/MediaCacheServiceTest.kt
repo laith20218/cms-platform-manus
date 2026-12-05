@@ -208,6 +208,18 @@ class MediaCacheServiceTest {
         assertTrue(service.catalogEntries().isEmpty())
     }
 
+    @Test
+    fun `a session-death wipe mid-download leaves no file entry or bookkeeping`() {
+        // F7: the logout/auth-death wipe (wired to MediaCacheService.wipe in
+        // CmsApplication) must stop an in-flight download and leave nothing behind.
+        val service = newService()
+        transport.betweenChunks = { service.wipe() }
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(CacheStatus.ABSENT, service.cacheStatus(contentId))
+        assertFalse(fileStore.exists(contentId))
+        assertTrue(service.catalogEntries().isEmpty())
+    }
+
     // ---- openLocal -------------------------------------------------------
 
     @Test

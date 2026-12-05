@@ -125,6 +125,15 @@ class OfflineCourseBridgeService(
 
     private val states = ConcurrentHashMap<String, EpisodeDownloadState>()
 
+    /**
+     * F7 (recon fix, 2026-12): session-death generation guard. `reset()` bumps it;
+     * a download captures its generation at start and re-checks at every commit
+     * point (after the network transfer, before publishing chunks, before writing
+     * the meta row) so a wipe mid-download can never let the in-flight task
+     * republish episode data after the wipe.
+     */
+    @Volatile private var generation = 0L
+
     // =====================================================================
     // Bridge-facing API (string codes — see companion constants)
     // =====================================================================
@@ -225,9 +234,19 @@ class OfflineCourseBridgeService(
     // by the application graph through chunkStore.deleteAll directly)
     // =====================================================================
 
-    /** Clears every in-memory download state — NO store writes, safe from any thread. */
+    /**
+     * Clears every in-memory download state — NO store writes, safe from any thread.
+     *
+     * F7 (recon fix): also CANCELS every in-flight state (the transport polls
+     * `canceled` between chunks, so a wipe mid-download aborts the transfer)
+     * and bumps the generation guard so an in-flight task can never publish
+     * its chunks/meta after the reset — the pre-fix code only cleared the map,
+     * letting a wiped download finish and RESTORE its episode after the wipe.
+     */
     fun reset() {
+        states.values.forEach { it.canceled = true }
         states.clear()
+        generation++
     }
 
     // =====================================================================
@@ -236,6 +255,7 @@ class OfflineCourseBridgeService(
 
     private fun runDownload(state: EpisodeDownloadState, session: OfflineSession, request: EpisodeRequest) {
         if (states[state.episodeId] !== state) return // removed while queued — abandon silently
+        val runGeneration = generation // F7: the wipe-generation this run belongs to
         state.phase = EpisodeDownloadState.Phase.DOWNLOADING
         val subjectId = request.subjectId
             ?: return failClean(state, ERROR_SUBJECT_REQUIRED) // defensive: the bridge pre-checked
@@ -251,7 +271,20 @@ class OfflineCourseBridgeService(
                 isCanceled = { state.canceled }
             )
             if (state.canceled) throw CourseDownloadException(null)
+            // F7: a session death during the transfer must not publish the fresh
+            // chunks — abandon (delete the staging area) instead of restoring data
+            // after the wipe.
+            if (isSessionDeath(runGeneration, state)) {
+                runCatching { chunkStore.delete(state.episodeId) }
+                states.remove(state.episodeId, state)
+                return
+            }
             val published = writer.finish() ?: return failClean(state, ERROR_STORE)
+            if (isSessionDeath(runGeneration, state)) {
+                runCatching { chunkStore.delete(state.episodeId) }
+                states.remove(state.episodeId, state)
+                return
+            }
             val now = clock()
             val meta = ChunkedEpisodeMeta(
                 episodeId = request.episodeId,
@@ -268,6 +301,13 @@ class OfflineCourseBridgeService(
             )
             if (!runCatching { chunkStore.writeMeta(request.episodeId, meta) }.getOrDefault(false)) {
                 return failClean(state, ERROR_STORE)
+            }
+            // F7: final re-check before the state row flips to READY — a wipe that
+            // raced the meta write still wins.
+            if (isSessionDeath(runGeneration, state)) {
+                runCatching { chunkStore.delete(state.episodeId) }
+                states.remove(state.episodeId, state)
+                return
             }
             trimToQuota(request.episodeId)
             state.phase = EpisodeDownloadState.Phase.READY
@@ -330,6 +370,10 @@ class OfflineCourseBridgeService(
             throw CourseQuotaExceededException()
         }
     }
+
+    /** F7: true when the session died after this run started (wipe generation changed or the state was cleared). */
+    private fun isSessionDeath(runGeneration: Long, state: EpisodeDownloadState): Boolean =
+        generation != runGeneration || states[state.episodeId] !== state
 
     private fun fail(state: EpisodeDownloadState, errorCode: String) {
         state.phase = EpisodeDownloadState.Phase.ERROR
