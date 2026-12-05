@@ -316,7 +316,13 @@ class CmsApplication : Application() {
             sessionRefresher = ::rotateNativeSessionForMedia,
             onAuthDead = ::onNativeAuthRejected,
             // F5 (recon fix): the device's own free storage joins the 10 GiB budget.
-            availableDiskBytes = { availableDeviceStorageBytes() }
+            availableDiskBytes = { availableDeviceStorageBytes() },
+            // F5 remediation (audit C1/H2): the shared cross-store reservation
+            // ledger + the COMBINED on-disk usage of every offline store — the
+            // media path now reserves before it writes and sees the other two
+            // stores when it trims.
+            sharedQuota = offlineSharedQuotaLedger,
+            combinedUsedBytes = { offlineCombinedUsedBytes() }
         )
     }
 
@@ -357,11 +363,18 @@ class CmsApplication : Application() {
             // — library cache bytes + course-episode chunks + question-package
             // envelopes (including their temporary replacement files) — against
             // the owner-approved 10 GiB CachePolicy.MAX_CACHE_BYTES budget.
-            mediaBytesUsed = {
-                mediaCache().catalogEntries().sumOf { it.bytes } +
-                    offlinePackageStoreDirectoryBytes() +
-                    courseChunkStoreDirectoryBytes()
-            },
+            // F5 remediation (H1): the HONEST combined cap counts EVERY offline
+            // store's REAL on-disk bytes — library cache ciphertext + index,
+            // course-episode chunks (incl. staging/aside) and question-package
+            // envelopes (incl. tmp leftovers) — each store exactly ONCE against
+            // the owner-approved 10 GiB CachePolicy.MAX_CACHE_BYTES budget (the
+            // media index plaintext sum was replaced by the real directory walk;
+            // the old course trim double-counted chunks on top of it).
+            mediaBytesUsed = { offlineCombinedUsedBytes() },
+            // F5 remediation (H4): the disk floor gate for episode downloads.
+            availableDiskBytes = { availableDeviceStorageBytes() },
+            // F5 remediation (C1): the shared cross-store reservation ledger.
+            sharedQuota = offlineSharedQuotaLedger,
             // W5b-ii (F1 recon fix): the chunked player activity launches on the
             // MAIN thread (FLAG_SECURE OfflineCoursePlayerActivity; its
             // in-process MediaDataSource over the encrypted chunks lives inside
@@ -393,6 +406,32 @@ class CmsApplication : Application() {
 
     /** Bytes used by the encrypted course-episode chunks (incl. staging + aside leftovers). */
     private fun courseChunkStoreDirectoryBytes(): Long = directorySize(File(filesDir, "media-chunks"))
+
+    /** F5 remediation (M2): bytes used by the library media cache (ciphertext + index + staging). */
+    private fun mediaCacheDirectoryBytes(): Long = directorySize(File(filesDir, "media-cache"))
+
+    /**
+     * F5 remediation (C1/H1/H2/M2): the COMBINED on-disk usage of EVERY offline
+     * store, each counted exactly once by REAL directory bytes — media cache +
+     * course chunks + package envelopes, ciphertext, indexes, metas and every
+     * staged/temporary replacement file. This is the single usage seam the shared
+     * quota ledger, the media trim and the course trim all consult.
+     */
+    private fun offlineCombinedUsedBytes(): Long =
+        mediaCacheDirectoryBytes() + courseChunkStoreDirectoryBytes() + offlinePackageStoreDirectoryBytes()
+
+    /**
+     * F5 remediation (audit C1): the ONE shared cross-store quota reservation
+     * ledger — media, course-episode and package downloads all reserve through
+     * it before they write, so three concurrent transfers (three executors) can
+     * never jointly overshoot the 10 GiB budget or the disk floor.
+     */
+    private val offlineSharedQuotaLedger by lazy {
+        com.cms.student.media.SharedQuotaLedger(
+            usedBytes = { offlineCombinedUsedBytes() },
+            availableDiskBytes = { availableDeviceStorageBytes() },
+        )
+    }
 
     private fun directorySize(root: File): Long = runCatching {
         root.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
@@ -499,7 +538,13 @@ class CmsApplication : Application() {
                 mediaCacheService.wipe()
                 offlineCourseBridgeService.reset()
                 runCatching { courseChunkStore.deleteAll() }
-            }
+            },
+            // F5 remediation (audit H3/C1): package downloads join the 10 GiB
+            // combined budget — disk-floor + combined-usage pre-gate, the shared
+            // reservation ledger, and the post-persist footprint check.
+            combinedUsedBytes = { offlineCombinedUsedBytes() },
+            availableDiskBytes = { availableDeviceStorageBytes() },
+            sharedQuota = offlineSharedQuotaLedger
         )
     }
 

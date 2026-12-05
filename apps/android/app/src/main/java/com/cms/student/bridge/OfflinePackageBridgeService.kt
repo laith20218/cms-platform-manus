@@ -1,5 +1,7 @@
 package com.cms.student.bridge
 
+import com.cms.student.media.CachePolicy
+import com.cms.student.media.SharedQuotaLedger
 import com.cms.student.security.IOfflinePackageStore
 import com.cms.student.security.OfflineSession
 import com.cms.student.security.OfflineTransportException
@@ -98,7 +100,20 @@ class OfflinePackageBridgeService(
     private val examLauncher: (String) -> Unit = {},
     /** Phase P (containment): fired when a web-session end triggers the FULL wipe. */
     private val onFullWipe: () -> Unit = {},
-    private val packageListMax: Int = DEFAULT_PACKAGE_LIST_MAX
+    private val packageListMax: Int = DEFAULT_PACKAGE_LIST_MAX,
+    /**
+     * F5 remediation (audit H3): the COMBINED on-disk usage of every offline store
+     * (real directory bytes). Package downloads finally join the 10 GiB budget:
+     * the pre-gate refuses a download when the combined usage (+ other stores'
+     * live reservations) already leaves no headroom, and the post-gate deletes the
+     * fresh envelope when its persisted bytes push the footprint over the cap.
+     * Default: -1 disables the gates (legacy tests); production always injects it.
+     */
+    private val combinedUsedBytes: () -> Long = { -1L },
+    /** F5 remediation (H3): device free-storage floor (StatFs in production). */
+    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+    /** F5 remediation (C1): the shared cross-store reservation ledger. */
+    private val sharedQuota: SharedQuotaLedger? = null
 ) : OfflinePackageBridgeSurface {
 
     private val states = ConcurrentHashMap<PackageDownloadKey, PackageDownloadState>()
@@ -313,6 +328,24 @@ class OfflinePackageBridgeService(
         if (states[state.key] !== state) return // removed while queued — abandon silently
         val runGeneration = generation // F7: the wipe-generation this run belongs to
         state.phase = PackageDownloadState.Phase.DOWNLOADING
+        // F5 remediation (H3): package downloads join the 10 GiB combined budget.
+        // Pre-gate: the disk floor + the combined usage + other stores' live
+        // reservations must leave headroom for the incoming envelope (the server
+        // bounds package sizes — images ≤ 8 MiB + the question payload).
+        val reservationId = "package:${state.key.subjectId}:${state.key.examId ?: "all"}"
+        val quotaLedger = sharedQuota
+        if (combinedUsedBytes() >= 0) {
+            if (availableDiskBytes() < CachePolicy.DISK_FLOOR_BYTES) {
+                return fail(state, QUOTA)
+            }
+            if (quotaLedger != null && !quotaLedger.begin(reservationId)) {
+                return fail(state, QUOTA)
+            }
+            if (quotaLedger != null && !quotaLedger.grow(reservationId, PACKAGE_RESERVATION_HEADROOM_BYTES)) {
+                quotaLedger.release(reservationId)
+                return fail(state, QUOTA)
+            }
+        }
         try {
             val packageId = facade.download(session, state.key.subjectId, state.key.examId)
                 ?: return fail(state, ERROR_DOWNLOAD_FAILED)
@@ -323,6 +356,15 @@ class OfflinePackageBridgeService(
             if (generation != runGeneration || states[state.key] !== state) {
                 runCatching { packageStore.invalidate(packageId, session.studentId, session.installationId) }
                 return
+            }
+            // F5 remediation (H3): post-gate — the persisted envelope's real bytes
+            // must keep the COMBINED footprint under the cap; if they do not, the
+            // fresh package is deleted and the row answers the honest quota error
+            // (packages are never auto-evicted; only the fresh one is refused).
+            val combined = combinedUsedBytes()
+            if (combined >= 0 && combined > CachePolicy.MAX_CACHE_BYTES) {
+                runCatching { packageStore.invalidate(packageId, session.studentId, session.installationId) }
+                return fail(state, QUOTA)
             }
             state.packageId = packageId
             packageIdToKey[packageId] = state.key
@@ -340,6 +382,9 @@ class OfflinePackageBridgeService(
             }
         } catch (error: Exception) {
             fail(state, ERROR_DOWNLOAD_FAILED)
+        } finally {
+            // F5 remediation (C1): the reservation is released on every exit path.
+            quotaLedger?.release(reservationId)
         }
     }
 
@@ -520,5 +565,17 @@ class OfflinePackageBridgeService(
         private const val ERROR_RATE_LIMITED = "rate_limited"
         private const val ERROR_NETWORK = "network"
         private const val ERROR_HTTP_PREFIX = "http_"
+
+        /** F5 remediation (H3): the honest quota refusal code for package downloads. */
+        private const val QUOTA = "quota"
+
+        /**
+         * F5 remediation (C1): the per-package reservation headroom taken before the
+         * envelope download starts — the server's own package caps bound an envelope
+         * (images ≤ 8 MiB inline + the question payload), so reserving a conservative
+         * 128 MiB slice keeps concurrent package downloads from jointly overshooting
+         * while never blocking a legitimate download.
+         */
+        private const val PACKAGE_RESERVATION_HEADROOM_BYTES: Long = 128L * 1024 * 1024
     }
 }

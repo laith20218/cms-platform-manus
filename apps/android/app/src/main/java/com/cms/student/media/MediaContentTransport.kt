@@ -281,6 +281,11 @@ class HttpsMediaContentTransport(
             throw error
         } catch (error: MediaDownloadCanceledException) {
             throw error
+        } catch (error: MediaQuotaExceededException) {
+            // F5 remediation: the quota-checked sink's breach must reach the owning
+            // service UNWRAPPED so it can answer with its honest QUOTA outcome and
+            // abort the staged target (the transport wrapper would otherwise bury it).
+            throw error
         } catch (error: Exception) {
             throw OfflineTransportException(cause = error, message = "Media HTTPS transport failed")
         } finally {

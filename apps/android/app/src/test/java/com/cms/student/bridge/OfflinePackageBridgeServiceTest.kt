@@ -159,7 +159,10 @@ class OfflinePackageBridgeServiceTest {
         nativeSession: OfflineSession? = null,
         executor: Executor = Executor { it.run() },
         listMax: Int = 200,
-        examLauncher: (String) -> Unit = {}
+        examLauncher: (String) -> Unit = {},
+        combinedUsedBytes: () -> Long = { -1L },
+        availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+        sharedQuota: com.cms.student.media.SharedQuotaLedger? = null
     ): OfflinePackageBridgeService = OfflinePackageBridgeService(
         runtime = runtime,
         packageStore = store,
@@ -168,7 +171,10 @@ class OfflinePackageBridgeServiceTest {
         executor = executor,
         clock = { now },
         examLauncher = examLauncher,
-        packageListMax = listMax
+        packageListMax = listMax,
+        combinedUsedBytes = combinedUsedBytes,
+        availableDiskBytes = availableDiskBytes,
+        sharedQuota = sharedQuota
     )
 
     private fun requestJson(subject: UUID, examId: UUID? = null, accessToken: String? = null): String {
@@ -198,6 +204,59 @@ class OfflinePackageBridgeServiceTest {
             service.downloadOfflinePackage(requestJson(subjectId))
         )
         assertTrue(executor.runnables.isEmpty())
+    }
+
+    @Test
+    fun `a nearly full device refuses the package download up front (F5 H3 disk floor)`() {
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(
+            runtime = { facade },
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { 0L },
+            availableDiskBytes = { com.cms.student.media.CachePolicy.DISK_FLOOR_BYTES - 1 },
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
+    }
+
+    @Test
+    fun `a combined-budget pre-gate breach refuses the package download and releases the reservation`() {
+        // F5 remediation (H3/C1): with the other stores' footprint at the cap, the
+        // pre-gate (ledger grow) refuses the download before any network work and
+        // the reservation is released.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val shared = com.cms.student.media.SharedQuotaLedger(
+            maxBytes = com.cms.student.media.CachePolicy.MAX_CACHE_BYTES,
+            usedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES }, // other stores own the whole budget
+            availableDiskBytes = { Long.MAX_VALUE },
+            diskFloorBytes = 0,
+        )
+        val service = service(
+            runtime = { facade },
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES },
+            sharedQuota = shared,
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("the reservation is released after the refusal", 0L, shared.reservedBytes())
+    }
+
+    @Test
+    fun `a persisted envelope that pushes the combined footprint over the cap is invalidated (H3 post-gate)`() {
+        // The facade downloads fine, but the post-persist footprint (combined
+        // usage read AFTER the envelope landed) exceeds the cap → the fresh
+        // package is invalidated and the row answers the honest quota error.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val store = FakeStore()
+        val service = service(
+            runtime = { facade },
+            store = store,
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES + 1 },
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
     }
 
     @Test

@@ -90,7 +90,9 @@ class OfflineCourseBridgeServiceTest {
         executor: Executor = Executor { it.run() },
         mediaBytes: () -> Long = { 0L },
         playerLauncher: (String) -> Unit = {},
-        listMax: Int = 200
+        listMax: Int = 200,
+        availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+        sharedQuota: com.cms.student.media.SharedQuotaLedger? = null
     ): OfflineCourseBridgeService = OfflineCourseBridgeService(
         transport = facade,
         chunkStore = store,
@@ -100,7 +102,9 @@ class OfflineCourseBridgeServiceTest {
         clock = { now },
         mediaBytesUsed = mediaBytes,
         playerLauncher = playerLauncher,
-        episodeListMax = listMax
+        episodeListMax = listMax,
+        availableDiskBytes = availableDiskBytes,
+        sharedQuota = sharedQuota
     )
 
     private fun requestJson(
@@ -416,6 +420,41 @@ class OfflineCourseBridgeServiceTest {
     // ------------------------------------------------------------------
 
     @Test
+    fun `a nearly full device refuses the episode download up front (F5 H4 disk floor)`() {
+        val store = FakeChunkedFileStore()
+        val facade = FakeFacade()
+        val bridge = service(facade = facade, store = store, mediaBytes = { 0L }, availableDiskBytes = { CachePolicy.DISK_FLOOR_BYTES - 1 })
+        assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
+        assertEquals("${OfflineCourseBridgeService.ERROR}:quota", bridge.courseEpisodeStatus(episodeId))
+        assertNull(store.readMeta(episodeId))
+        assertNull(store.chunksOf(episodeId))
+    }
+
+    @Test
+    fun `a mid-transfer combined-budget breach through the shared ledger refuses the episode honestly`() {
+        // F5 remediation (C1): the quota-checked chunk writer aborts the transfer
+        // mid-stream when the shared ledger's combined budget is exhausted — the
+        // staged sequence is deleted, the honest error:quota lands, and the
+        // reservation is released on the failure path.
+        val store = FakeChunkedFileStore()
+        val facade = FakeFacade()
+        val shared = com.cms.student.media.SharedQuotaLedger(
+            maxBytes = (1.5 * 1024 * 1024).toLong(),
+            usedBytes = { 0L },
+            availableDiskBytes = { Long.MAX_VALUE },
+            diskFloorBytes = 0,
+        )
+        // The facade writes 2 MiB through the writer (64 bytes at a time).
+        facade.outcome = CourseEpisodeDownloadOutcome(bytes = 2L * 1024 * 1024)
+        val bridge = service(facade = facade, store = store, mediaBytes = { 0L }, sharedQuota = shared)
+        assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
+        assertEquals("${OfflineCourseBridgeService.ERROR}:quota", bridge.courseEpisodeStatus(episodeId))
+        assertNull(store.readMeta(episodeId))
+        assertNull(store.chunksOf(episodeId))
+        assertEquals("the reservation is released after the refusal", 0L, shared.reservedBytes())
+    }
+
+    @Test
     fun `a fresh episode that alone busts the combined cap is deleted and refused`() {
         val store = FakeChunkedFileStore()
         val facade = FakeFacade()
@@ -437,12 +476,16 @@ class OfflineCourseBridgeServiceTest {
         store.publish(newer, bytes = 2000, at = now.minusSeconds(3600))
         val facade = FakeFacade()
         facade.outcome = CourseEpisodeDownloadOutcome(bytes = 500)
-        // The combined-cap math is exercised with byte-sized fixtures: the library
-        // cache already holds (cap - 5000) bytes, so the projected total crosses the
-        // 5 GiB cap exactly like a multi-GiB episode would.
-        val bridge = service(facade = facade, store = store, mediaBytes = { CachePolicy.MAX_CACHE_BYTES - 5000 })
+        // F5 remediation (H1): mediaBytesUsed() is now the SINGLE combined usage
+        // seam (it already includes the chunk store's on-disk bytes in production
+        // — the old code added the chunk metas on top of it and double-counted).
+        // The fake models the combined footprint as 500 bytes over the cap; the
+        // trim's decrement arithmetic then exercises the LRU eviction exactly
+        // like a multi-GiB episode would.
+        val bridge = service(facade = facade, store = store, mediaBytes = { CachePolicy.MAX_CACHE_BYTES + 500 })
         assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
-        // Projected 5 GiB + 500 > cap: the LRU (older) chunked episode goes; the fresh one stays.
+        // Combined 5 GiB + 500 > cap: the LRU (older) chunked episode goes (3000
+        // projected bytes freed); the fresh one and the newer one stay.
         assertNull(store.readMeta(older))
         assertNotNull(store.readMeta(newer))
         assertNotNull(store.readMeta(episodeId))

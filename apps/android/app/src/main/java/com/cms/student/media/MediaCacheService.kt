@@ -106,7 +106,23 @@ class MediaCacheService(
     private val sessionRefresher: () -> OfflineSession?,
     private val onAuthDead: () -> Unit,
     /** F5 (recon fix): available device storage bytes (StatFs in production); the download refuses to start when the disk is nearly full. */
-    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE }
+    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+    /**
+     * F5 remediation (audit C1/H2): the SHARED cross-store reservation ledger.
+     * Null (default) keeps the legacy post-hoc-only behavior for old tests; the
+     * production wiring (CmsApplication) injects the single shared ledger so a
+     * media download, a course episode and a package download racing on their
+     * three executors can never jointly overshoot the 10 GiB combined budget —
+     * the reservation is taken BEFORE bytes land and released on abort/failure.
+     */
+    private val sharedQuota: SharedQuotaLedger? = null,
+    /**
+     * F5 remediation (H2): the COMBINED on-disk usage of EVERY offline store
+     * (media + course chunks + package envelopes, real directory bytes). The
+     * LRU trim decision uses it so the media path is no longer blind to the
+     * other two stores. Default: this store only (legacy behavior for tests).
+     */
+    private val combinedUsedBytes: () -> Long = { -1L }
 ) : CmsNativeCacheApi {
 
     private val states = ConcurrentHashMap<String, DownloadState>()
@@ -321,6 +337,16 @@ class MediaCacheService(
             fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
             return
         }
+        // F5 remediation (audit C1): RESERVATION-BEFORE-WRITE. The shared ledger
+        // holds this transfer's staged bytes against the COMBINED 10 GiB budget
+        // atomically with every other store's in-flight bytes; the quota-checked
+        // output re-verifies as bytes land (unknown Content-Length covered), and
+        // the finally block releases the reservation on EVERY exit path.
+        val quotaLedger = sharedQuota
+        if (quotaLedger != null && !quotaLedger.begin(contentId)) {
+            fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
+            return
+        }
         state.phase = CacheProgressBus.Phase.DOWNLOADING
         progressBus.publish(contentId, CacheProgressBus.Phase.DOWNLOADING, 0)
         try {
@@ -356,15 +382,26 @@ class MediaCacheService(
             abandon(state, contentId, CacheStatus.CANCELED)
         } catch (error: Exception) {
             fail(state, contentId, CacheProgressBus.Phase.ERROR, "${CacheStatus.ERROR}:${error.javaClass.simpleName}")
+        } finally {
+            quotaLedger?.release(contentId)
         }
     }
 
     /** One rotation attempt when the first pass 401s; refresh-rejection triggers the auth-dead hook. */
     private fun downloadWithRotation(state: DownloadState, contentId: String): Long {
+        val quotaLedger = sharedQuota
+        fun sink(): MediaDownloadOutput {
+            val target = fileStore.openOutput(contentId)
+            // F5 remediation (C1): the sink's stream re-checks the shared ledger as
+            // bytes land — known AND unknown Content-Length — and its abort()
+            // releases the reservation (the finally block is the backstop).
+            return if (quotaLedger == null) target
+            else QuotaCheckedDownloadOutput(target, quotaLedger, contentId)
+        }
         try {
             return transport.download(
                 contentId = contentId,
-                sink = { fileStore.openOutput(contentId) },
+                sink = ::sink,
                 onProgress = { percent ->
                     state.percent = percent
                     progressBus.publish(contentId, CacheProgressBus.Phase.DOWNLOADING, percent)
@@ -380,7 +417,7 @@ class MediaCacheService(
             }
             return transport.download(
                 contentId = contentId,
-                sink = { fileStore.openOutput(contentId) },
+                sink = ::sink,
                 onProgress = { percent ->
                     state.percent = percent
                     progressBus.publish(contentId, CacheProgressBus.Phase.DOWNLOADING, percent)
@@ -390,9 +427,40 @@ class MediaCacheService(
         }
     }
 
-    /** LRU eviction pass after a successful insert; refuses the fresh object when the cap cannot hold it. */
+    /**
+     * LRU eviction pass after a successful insert; refuses the fresh object when the
+     * cap cannot hold it. F5 remediation (H2): when a COMBINED usage seam is
+     * injected, the decision counts EVERY offline store (media + course chunks +
+     * package envelopes) against the 10 GiB budget — the media path is no longer
+     * blind to the other two stores (media stays the only EVICTABLE store:
+     * packages are never auto-deleted and course chunks keep their own trim).
+     */
     private fun trimToQuota(freshContentId: String) {
         val protected = states.keys.toSet() + freshContentId
+        val combined = combinedUsedBytes()
+        if (combined >= 0) {
+            // Combined-budget mode: evict LRU media until the WHOLE offline footprint
+            // fits; when media alone cannot bring it under (the other stores own the
+            // overflow), refuse the fresh object honestly.
+            if (combined <= CachePolicy.MAX_CACHE_BYTES) return
+            var overBy = combined - CachePolicy.MAX_CACHE_BYTES
+            val evictable = index.all()
+                .filter { it.contentId !in protected }
+                .sortedBy { it.lastAccessAt }
+            for (entry in evictable) {
+                if (overBy <= 0) break
+                if (index.remove(entry.contentId) != null) {
+                    fileStore.delete(entry.contentId)
+                    overBy -= entry.bytes
+                }
+            }
+            if (overBy > 0) {
+                index.remove(freshContentId)
+                fileStore.delete(freshContentId)
+                throw MediaQuotaExceededException()
+            }
+            return
+        }
         val plan = quota.planEviction(index.all(), incomingBytes = 0, protectedIds = protected)
         if (!plan.sufficient) {
             // The cap cannot hold even after evicting every unprotected entry — refuse the new object.

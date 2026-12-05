@@ -4,6 +4,9 @@ import com.cms.student.media.ChunkWriter
 import com.cms.student.media.ChunkedEpisodeMeta
 import com.cms.student.media.ChunkedFileStore
 import com.cms.student.media.CachePolicy
+import com.cms.student.media.MediaQuotaExceededException
+import com.cms.student.media.QuotaCheckedChunkWriter
+import com.cms.student.media.SharedQuotaLedger
 import com.cms.student.media.parseIsoInstantOrNull
 import com.cms.student.security.OfflineSession
 import com.google.gson.JsonObject
@@ -120,7 +123,20 @@ class OfflineCourseBridgeService(
     private val mediaBytesUsed: () -> Long,
     /** W5b-ii (F1 recon fix): launches the chunked player activity on the MAIN thread (app wires a Handler). */
     private val playerLauncher: (String) -> Unit = {},
-    private val episodeListMax: Int = DEFAULT_EPISODE_LIST_MAX
+    private val episodeListMax: Int = DEFAULT_EPISODE_LIST_MAX,
+    /**
+     * F5 remediation (audit H4): the device free-storage floor for course-episode
+     * downloads (StatFs in production). Below it the download refuses to start
+     * with the honest `error:quota` instead of dying halfway with ENOSPC.
+     * Default: no floor (legacy tests); production always injects the probe.
+     */
+    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+    /**
+     * F5 remediation (audit C1): the SHARED cross-store reservation ledger.
+     * The episode's staged bytes are reserved BEFORE the transfer and re-checked
+     * incrementally by the quota-checked chunk writer; released on every exit.
+     */
+    private val sharedQuota: SharedQuotaLedger? = null
 ) : OfflineCourseBridgeSurface {
 
     private val states = ConcurrentHashMap<String, EpisodeDownloadState>()
@@ -259,8 +275,26 @@ class OfflineCourseBridgeService(
         state.phase = EpisodeDownloadState.Phase.DOWNLOADING
         val subjectId = request.subjectId
             ?: return failClean(state, ERROR_SUBJECT_REQUIRED) // defensive: the bridge pre-checked
-        val writer = runCatching { chunkStore.openChunkSequence(state.episodeId) }.getOrNull()
-            ?: return failClean(state, ERROR_STORE)
+        // F5 remediation (H4): the disk floor gate — a nearly full device refuses
+        // the episode download up front (the media path had this gate; this one
+        // did not).
+        if (availableDiskBytes() < CachePolicy.DISK_FLOOR_BYTES) {
+            return fail(state, QUOTA)
+        }
+        // F5 remediation (C1): RESERVATION-BEFORE-WRITE through the shared ledger
+        // (cross-store atomic with media + package in-flight bytes).
+        val quotaLedger = sharedQuota
+        if (quotaLedger != null && !quotaLedger.begin(state.episodeId)) {
+            return fail(state, QUOTA)
+        }
+        val rawWriter = runCatching { chunkStore.openChunkSequence(state.episodeId) }.getOrNull()
+        if (rawWriter == null) {
+            quotaLedger?.release(state.episodeId)
+            return failClean(state, ERROR_STORE)
+        }
+        // F5 remediation (C1): the quota-checked writer accounts every staged
+        // chunk byte against the ledger (unknown Content-Length covered).
+        val writer = if (quotaLedger == null) rawWriter else QuotaCheckedChunkWriter(rawWriter, quotaLedger, state.episodeId)
         try {
             val outcome = transport.download(
                 session = session,
@@ -334,6 +368,13 @@ class OfflineCourseBridgeService(
             // trimToQuota already deleted the fresh episode — the state row tells the panel why.
             state.phase = EpisodeDownloadState.Phase.ERROR
             state.errorCode = QUOTA
+        } catch (mediaQuota: MediaQuotaExceededException) {
+            // F5 remediation (C1): the quota-checked chunk writer refused the
+            // transfer mid-stream (combined budget or disk floor) — the staged
+            // sequence is deleted, the previous good episode survives, and the
+            // row answers the honest `error:quota`.
+            runCatching { chunkStore.delete(state.episodeId) }
+            fail(state, QUOTA)
         } catch (error: Exception) {
             if (state.canceled) {
                 runCatching { chunkStore.delete(state.episodeId) }
@@ -342,20 +383,28 @@ class OfflineCourseBridgeService(
                 runCatching { chunkStore.delete(state.episodeId) }
                 fail(state, ERROR_DOWNLOAD)
             }
+        } finally {
+            // F5 remediation (C1): the reservation never leaks — every exit path
+            // releases it (the wrapper's own abort() is the mid-stream backstop).
+            quotaLedger?.release(state.episodeId)
         }
     }
 
     /**
      * Combined-cap eviction pass (honest, Owner lock): evicts LRU chunked
-     * episodes — never the in-flight or the fresh id — while the projected
-     * `mediaBytesUsed() + chunkedBytes` exceeds [CachePolicy.MAX_CACHE_BYTES];
-     * when the fresh episode alone busts the cap it is deleted and the download
-     * refuses itself with `error:quota`.
+     * episodes — never the in-flight or the fresh id — while the
+     * `mediaBytesUsed()` combined usage exceeds [CachePolicy.MAX_CACHE_BYTES].
+     * F5 remediation (H1): `mediaBytesUsed()` already includes the course-chunk
+     * directory's on-disk bytes (ciphertext, staging + aside files) — the fresh
+     * episode's meta total is no longer ADDED on top of it, which double-counted
+     * every episode (~2×) and caused premature `error:quota` refusals and LRU
+     * evictions. When the fresh episode alone busts the cap it is deleted and the
+     * download refuses itself with `error:quota`.
      */
     private fun trimToQuota(freshEpisodeId: String) {
         val metas = runCatching { chunkStore.listMetas() }.getOrDefault(emptyList())
         val protected = states.keys + freshEpisodeId
-        var projected = mediaBytesUsed() + metas.sumOf { it.totalBytes }
+        var projected = mediaBytesUsed()
         if (projected <= CachePolicy.MAX_CACHE_BYTES) return
         val evictable = metas
             .filter { it.episodeId !in protected }

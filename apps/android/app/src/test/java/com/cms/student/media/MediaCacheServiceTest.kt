@@ -566,6 +566,111 @@ class MediaCacheServiceTest {
         assertEquals(10L * 1024 * 1024 * 1024, CachePolicy.MAX_CACHE_BYTES)
     }
 
+    // ---- F5 remediation (audit C1): the shared cross-store reservation ledger ----
+
+    private fun serviceWithSharedLedger(
+        shared: SharedQuotaLedger,
+        combined: java.util.concurrent.atomic.AtomicLong,
+    ): MediaCacheService =
+        MediaCacheService(
+            index = CacheIndex(InMemoryMediaCachePersistence()),
+            fileStore = fileStore,
+            transport = transport,
+            quota = CacheQuota(maxBytes = CachePolicy.MAX_CACHE_BYTES),
+            progressBus = CacheProgressBus(),
+            executor = java.util.concurrent.Executor { it.run() },
+            opener = MediaOpener { entry -> openedEntries.add(entry); true },
+            networkAvailability = { online },
+            clock = { now },
+            availableDiskBytes = { Long.MAX_VALUE },
+            sessionProvider = { session },
+            sessionRefresher = { refreshedSessions.removeFirstOrNull() },
+            onAuthDead = { authDeadCalls.incrementAndGet() },
+            sharedQuota = shared,
+            combinedUsedBytes = { combined.get() },
+        )
+
+@Test
+    fun `a mid-transfer quota breach through the shared ledger answers error-quota and releases the reservation`() {
+        // A 2 MiB payload against a 1.5 MiB ledger cap: the quota-checked sink
+        // refuses once the staged bytes cross the combined budget mid-transfer —
+        // the honest `error:quota` outcome, the staged object aborted (nothing
+        // landed), and the reservation released (no leak).
+        val used = java.util.concurrent.atomic.AtomicLong(0)
+        val shared = SharedQuotaLedger(
+            maxBytes = (1.5 * 1024 * 1024).toLong(),
+            usedBytes = { used.get() },
+            availableDiskBytes = { Long.MAX_VALUE },
+            diskFloorBytes = 0,
+        )
+        val service = serviceWithSharedLedger(shared, used)
+        transport.payloadBytes = 2L * 1024 * 1024
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals("error:quota", service.cacheStatus(contentId))
+        assertTrue("no entry may land on a mid-transfer quota breach", service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+        assertEquals("the reservation must be released on the failure path", 0L, shared.reservedBytes())
+        assertEquals(0, shared.reservationCount())
+    }
+
+@Test
+    fun `the begin-gate refuses the download when the shared ledger disk floor is breached`() {
+        val shared = SharedQuotaLedger(
+            maxBytes = CachePolicy.MAX_CACHE_BYTES,
+            usedBytes = { 0L },
+            availableDiskBytes = { CachePolicy.DISK_FLOOR_BYTES - 1 },
+            diskFloorBytes = CachePolicy.DISK_FLOOR_BYTES,
+        )
+        val service = serviceWithSharedLedger(shared, java.util.concurrent.atomic.AtomicLong(0))
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals("error:quota", service.cacheStatus(contentId))
+        assertTrue(service.catalogEntries().isEmpty())
+    }
+
+@Test
+    fun `a successful download through the shared ledger lands and releases its reservation`() {
+        val used = java.util.concurrent.atomic.AtomicLong(0)
+        val shared = SharedQuotaLedger(
+            maxBytes = CachePolicy.MAX_CACHE_BYTES,
+            usedBytes = { used.get() },
+            availableDiskBytes = { Long.MAX_VALUE },
+            diskFloorBytes = 0,
+        )
+        val service = serviceWithSharedLedger(shared, used)
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals(CacheStatus.READY, service.cacheStatus(contentId))
+        assertTrue(fileStore.exists(contentId))
+        assertEquals("the reservation is released after success", 0L, shared.reservedBytes())
+    }
+
+@Test
+    fun `the combined trim evicts LRU media when the OTHER stores own the overflow`() {
+        // H2: the media trim sees the course-chunk + package footprint through
+        // combinedUsedBytes — with the other stores alone over the cap and media
+        // un-evictable for the overflow, the fresh object is refused honestly.
+        val used = java.util.concurrent.atomic.AtomicLong(CachePolicy.MAX_CACHE_BYTES + 1)
+        val service = MediaCacheService(
+            index = CacheIndex(InMemoryMediaCachePersistence()),
+            fileStore = fileStore,
+            transport = transport,
+            quota = CacheQuota(maxBytes = CachePolicy.MAX_CACHE_BYTES),
+            progressBus = CacheProgressBus(),
+            executor = java.util.concurrent.Executor { it.run() },
+            opener = MediaOpener { entry -> openedEntries.add(entry); true },
+            networkAvailability = { online },
+            clock = { now },
+            availableDiskBytes = { Long.MAX_VALUE },
+            sessionProvider = { session },
+            sessionRefresher = { refreshedSessions.removeFirstOrNull() },
+            onAuthDead = { authDeadCalls.incrementAndGet() },
+            combinedUsedBytes = { used.get() }, // no shared ledger: trim-only wiring
+        )
+        assertEquals(CacheStatus.STARTED, service.ensureLocal(contentId, "pdf", null))
+        assertEquals("error:quota", service.cacheStatus(contentId))
+        assertTrue("the fresh entry is refused when the other stores own the overflow", service.catalogEntries().isEmpty())
+        assertFalse(fileStore.exists(contentId))
+    }
+
 @Test
     fun `a failed replacement download never destroys the previous good object`() {
         val service = newService()
