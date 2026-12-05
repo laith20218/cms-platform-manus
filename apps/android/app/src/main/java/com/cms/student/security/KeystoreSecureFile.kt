@@ -50,15 +50,27 @@ import javax.crypto.SecretKey
  * relaxation, and the IV source is the keystore's own RNG rather than the
  * caller's. (Caller IVs in DECRYPT mode remain required and untouched.)
  *
- * On-disk format (v2):
+ * On-disk format (v3):
  * ```
- * "CMSSECF2"                     8-byte magic
+ * "CMSSECF3"                     8-byte magic
  * per block:  12-byte random IV | 4-byte big-endian ciphertext length |
  *             AES-256-GCM ciphertext+tag (block plaintext ≤ 1 MiB)
+ * trailer:    12-byte random IV | 8-byte big-endian TOTAL plaintext length
+ *             | GCM tag (sealed with the object AAD + "|trailer")
  * ```
- * The AAD (path-independent, e.g. "cms-offline-envelope-v1:<packageId>") binds
- * each block; the Android Keystore AES-256 key (alias cms.secure.files.aes256,
- * never exported) encrypts all blocks.
+ * The per-object AAD is path-independent (e.g.
+ * "cms-offline-envelope-v1:<packageId>"); the engine composes it with the
+ * block index ("<aad>|<index>") — binding order — and with the trailer marker
+ * ("<aad>|trailer") — binding the total length. The Android Keystore AES-256
+ * key (alias cms.secure.files.aes256, never exported) encrypts every record
+ * with a keystore-generated random IV.
+ *
+ * Threat model the v3 framing answers (the v2 gap the 7e89c8d matrix exposed):
+ * block swap/reorder → index AAD mismatch; truncation (dropped trailing blocks
+ * or a missing trailer) → plaintext-count vs trailer-length mismatch, and the
+ * reader THROWS instead of returning a silently-short prefix; tail extension /
+ * spliced trailers → trailer AEAD fails or the block region overruns; header
+ * edits → magic check. No unauthenticated plaintext is ever accepted.
  *
  * Durability (F10): writes stage `file.tmp`, fsync the file + parent directory,
  * then atomically rename — a crash mid-write leaves only a leftover tmp; the
@@ -70,11 +82,19 @@ object KeystoreSecureFile {
     private const val KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "cms.secure.files.aes256"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
-    private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x32) // "CMSSECF2"
+    private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x33) // "CMSSECF3"
     private const val IV_BYTES = 12
     private const val LENGTH_BYTES = 4
+    /** The authenticated trailer: IV(12) + BE64 total-plaintext-length(8) + GCM tag(16) = 36 bytes. */
+    internal const val TRAILER_BYTES = IV_BYTES + 8 + 16
     private const val TAG_BITS = 128
     private const val MAX_BLOCK_PLAINTEXT = 1024 * 1024
+
+    /** v3: the caller's object AAD composed with the block INDEX — binds ordering. */
+    internal fun blockAad(aad: String, index: Int): String = "$aad|$index"
+
+    /** v3: the caller's object AAD composed with the trailer marker — binds the total length. */
+    internal fun trailerAad(aad: String): String = "$aad|trailer"
 
     @Volatile private var cachedKey: SecretKey? = null
 
@@ -165,9 +185,84 @@ object KeystoreSecureFile {
         return cipher.doFinal(ciphertext)
     }
 
+    /**
+     * Encodes the v3 authenticated trailer: the total plaintext length, sealed
+     * as a single AEAD record with [trailerAad] (keystore-generated IV in
+     * production; explicit IV in the JVM seam).
+     */
+    private fun encodeTrailer(totalPlaintextBytes: Long, aad: String): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key()) // keystore-generated IV — same rule as blocks
+        val iv = cipher.iv ?: error("AndroidKeyStore GCM encryption produced no IV")
+        check(iv.size == IV_BYTES) { "AndroidKeyStore GCM IV length ${iv.size} != $IV_BYTES" }
+        cipher.updateAAD(trailerAad(aad).toByteArray(Charsets.UTF_8))
+        val sealed = cipher.doFinal(longToBigEndian(totalPlaintextBytes))
+        return iv + sealed
+    }
+
+    /** Decodes and verifies the v3 trailer; the authenticated total plaintext length, or null. */
+    private fun decodeTrailer(trailer: ByteArray, aad: String): Long? {
+        if (trailer.size != TRAILER_BYTES) return null
+        return try {
+            val iv = trailer.copyOfRange(0, IV_BYTES)
+            val sealed = trailer.copyOfRange(IV_BYTES, TRAILER_BYTES)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+            cipher.updateAAD(trailerAad(aad).toByteArray(Charsets.UTF_8))
+            bigEndianToLong(cipher.doFinal(sealed))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** INTERNAL TEST SEAM: the trailer codec with an explicit key (JVM coverage). */
+    internal fun encodeTrailerForTest(key: javax.crypto.SecretKey, iv: ByteArray, totalPlaintextBytes: Long, aad: String): ByteArray {
+        require(iv.size == IV_BYTES) { "test IV must be $IV_BYTES bytes" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+        cipher.updateAAD(trailerAad(aad).toByteArray(Charsets.UTF_8))
+        return iv + cipher.doFinal(longToBigEndian(totalPlaintextBytes))
+    }
+
+    /** INTERNAL TEST SEAM: trailer decode with an explicit key; null on any tamper. */
+    internal fun decodeTrailerForTest(key: javax.crypto.SecretKey, trailer: ByteArray, aad: String): Long? {
+        if (trailer.size != TRAILER_BYTES) return null
+        return try {
+            val iv = trailer.copyOfRange(0, IV_BYTES)
+            val sealed = trailer.copyOfRange(IV_BYTES, TRAILER_BYTES)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+            cipher.updateAAD(trailerAad(aad).toByteArray(Charsets.UTF_8))
+            bigEndianToLong(cipher.doFinal(sealed))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun longToBigEndian(value: Long): ByteArray = byteArrayOf(
+        (value ushr 56).toByte(),
+        (value ushr 48).toByte(),
+        (value ushr 40).toByte(),
+        (value ushr 32).toByte(),
+        (value ushr 24).toByte(),
+        (value ushr 16).toByte(),
+        (value ushr 8).toByte(),
+        value.toByte()
+    )
+
+    private fun bigEndianToLong(bytes: ByteArray): Long {
+        var value = 0L
+        bytes.forEach { byte -> value = (value shl 8) or (byte.toLong() and 0xFF) }
+        return value
+    }
+
     /** The staging stream: buffers up to one block, then writes an encrypted block. */
     class StagingStream(private val raw: FileOutputStream, private val aad: String) : OutputStream() {
         private val buffer = java.io.ByteArrayOutputStream()
+        internal var blockIndex = 0
+            private set
+        internal var plaintextBytes = 0L
+            private set
 
         override fun write(b: Int) {
             buffer.write(b)
@@ -191,7 +286,12 @@ object KeystoreSecureFile {
 
         private fun flushBlock() {
             if (buffer.size() == 0) return
-            raw.write(encryptBlock(buffer.toByteArray(), aad))
+            val plaintext = buffer.toByteArray()
+            // v3: the block INDEX is bound into the AAD — reordering or swapping
+            // blocks (within one object or between objects) fails authentication.
+            raw.write(encryptBlock(plaintext, blockAad(aad, blockIndex)))
+            blockIndex += 1
+            plaintextBytes += plaintext.size
             buffer.reset()
         }
 
@@ -213,11 +313,17 @@ object KeystoreSecureFile {
         private val file: File,
         private val temporary: File,
         private val raw: FileOutputStream,
+        private val aad: String,
         val stream: StagingStream
     ) {
         /** fsync + atomic publish; true only when the new object landed durably. */
         fun commit(): Boolean = try {
             stream.finish()
+            // v3: append the AUTHENTICATED trailer — the total plaintext length,
+            // MAC'd with the object AAD. This is what makes truncation detectable:
+            // a stream that ends before the trailer (or with a spliced trailer from
+            // another object) fails the length check or the trailer's own AEAD.
+            raw.write(encodeTrailer(stream.plaintextBytes, aad))
             raw.flush()
             raw.fd.sync()
             runCatching { raw.close() }
@@ -256,7 +362,7 @@ object KeystoreSecureFile {
         val raw = FileOutputStream(temporary)
         raw.write(MAGIC)
         raw.flush()
-        SecureWriter(file, temporary, raw, StagingStream(raw, aad))
+        SecureWriter(file, temporary, raw, aad, StagingStream(raw, aad))
     } catch (failure: Exception) {
         runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
         recordWriteFailure(failure)
@@ -291,29 +397,29 @@ object KeystoreSecureFile {
 
     /**
      * Opens a decrypting stream over [file] (AAD-bound). The stream decodes
-     * block-by-block (each an independent single-part AEAD operation). Null when
-     * absent/tampered/legacy-garbage — never throws.
+     * block-by-block (each an independent single-part AEAD operation with its
+     * INDEX bound into the AAD) and verifies the authenticated trailer's total
+     * plaintext length at end-of-stream: a truncated, extended, or reordered
+     * file THROWS — never a silently-truncated "success" (the v2 reader bug the
+     * 7e89c8d matrix exposed: `tampered object must not decrypt`). Null when
+     * absent/garbage — never throws outward from THIS method.
      */
     fun openRead(file: File, aad: String): InputStream? {
         return try {
             if (!file.exists()) return null
-            val raw = FileInputStream(file)
-            val header = ByteArray(MAGIC.size)
-            var read = 0
-            while (read < header.size) {
-                val got = raw.read(header, read, header.size - read)
-                if (got < 0) {
-                    raw.close()
-                    return null
-                }
-                read += got
+            val size = file.length()
+            if (size < MAGIC.size + TRAILER_BYTES + IV_BYTES + LENGTH_BYTES + 16) return null
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(MAGIC.size)
+                raf.readFully(header)
+                if (!MAGIC.contentEquals(header)) return null
+                raf.seek(size - TRAILER_BYTES)
+                val trailer = ByteArray(TRAILER_BYTES)
+                raf.readFully(trailer)
+                val expectedTotal = decodeTrailer(trailer, aad)
+                    ?: return null // tampered/spliced trailer fails closed here
+                BlockDecryptingInputStream(file, aad, expectedTotal, size - TRAILER_BYTES)
             }
-            if (!MAGIC.contentEquals(header)) {
-                raw.close()
-                return null
-            }
-            raw.close()
-            BlockDecryptingInputStream(file, aad)
         } catch (failure: Exception) {
             recordReadFailure(failure)
             null
@@ -330,51 +436,83 @@ object KeystoreSecureFile {
 
     /**
      * Copies [file] into a decrypted private temp file (large binary objects the
-     * viewers stream), or null when absent/tampered.
+     * viewers stream), or null when absent/tampered. A mid-stream integrity
+     * failure deletes the partial temp file — a truncated "success" is never
+     * handed to a media decoder.
      */
     fun decryptToTemp(file: File, aad: String, prefix: String, suffix: String): File? = try {
-        openRead(file, aad)?.let { input ->
-            File.createTempFile(prefix, suffix).let { temp ->
-                temp.outputStream().use { output -> input.copyTo(output) }
-                input.close()
+        val temp = File.createTempFile(prefix, suffix)
+        try {
+            openRead(file, aad)?.let { input ->
+                try {
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                } finally {
+                    input.close()
+                }
                 temp
-            }
+            } ?: temp.also { it.delete() }.let { null }
+        } catch (failure: Exception) {
+            temp.delete()
+            recordReadFailure(failure)
+            null
         }
     } catch (_: Exception) {
         null
     }
 
-    /** Streaming decoder over the v2 block format. */
-    private class BlockDecryptingInputStream(private val file: File, private val aad: String) : InputStream() {
+    /** Stream-level integrity failure — never swallowed into a truncated read. */
+    internal class ObjectIntegrityException(message: String) : java.io.IOException(message)
+
+    /** Streaming decoder over the v3 block format (index-bound blocks + trailer). */
+    private class BlockDecryptingInputStream(
+        private val file: File,
+        private val aad: String,
+        private val expectedTotal: Long,
+        private val blockRegionEnd: Long
+    ) : InputStream() {
         private val raw = FileInputStream(file)
-        private var magicSkipped = false
+        private var position = MAGIC.size.toLong()
         private var current: ByteArrayInputStream? = null
         private var exhausted = false
+        private var blockIndex = 0
+        private var plaintextBytes = 0L
 
         private fun nextBlock(): ByteArray? {
+            if (position >= blockRegionEnd) return null // clean end of the block region
+            val remaining = blockRegionEnd - position
+            if (remaining < IV_BYTES + LENGTH_BYTES + 16) {
+                throw ObjectIntegrityException("Block region truncated: $remaining bytes left before the trailer")
+            }
             val iv = ByteArray(IV_BYTES)
-            if (readFully(raw, iv) == null) return null
+            if (readFully(raw, iv) == null) throw ObjectIntegrityException("Block region ended mid-IV")
+            position += IV_BYTES
             val lengthBytes = ByteArray(LENGTH_BYTES)
-            if (readFully(raw, lengthBytes) == null) return null
+            if (readFully(raw, lengthBytes) == null) throw ObjectIntegrityException("Block region ended mid-length")
+            position += LENGTH_BYTES
             val length = bigEndianLength(lengthBytes)
-            if (length < 16 || length > MAX_BLOCK_PLAINTEXT + 16 + 1024) return null // tag ≥ 16; sanity cap
+            if (length < 16 || length > MAX_BLOCK_PLAINTEXT + 16 + 1024) {
+                throw ObjectIntegrityException("Implausible block ciphertext length $length")
+            }
+            if (blockRegionEnd - position < length) {
+                throw ObjectIntegrityException("Block ciphertext overruns the block region (length $length)")
+            }
             val ciphertext = ByteArray(length)
-            if (readFully(raw, ciphertext) == null) return null
-            return try {
-                decryptBlock(iv, ciphertext, aad)
+            if (readFully(raw, ciphertext) == null) throw ObjectIntegrityException("Block region ended mid-ciphertext")
+            position += length
+            val plaintext = try {
+                decryptBlock(iv, ciphertext, blockAad(aad, blockIndex))
             } catch (failure: Exception) {
-                recordReadFailure(failure)
-                null
+                throw ObjectIntegrityException("Block $blockIndex failed authentication: ${failure.javaClass.simpleName}: ${failure.message}")
             }
-        }
-
-        private fun ensureOpen(): Boolean {
-            if (!magicSkipped) {
-                val header = ByteArray(MAGIC.size)
-                if (readFully(raw, header) == null || !MAGIC.contentEquals(header)) return false
-                magicSkipped = true
+            blockIndex += 1
+            plaintextBytes += plaintext.size
+            if (plaintextBytes > expectedTotal) {
+                throw ObjectIntegrityException("Decoded $plaintextBytes bytes but the trailer bound the object at $expectedTotal")
             }
-            return true
+            if (position == blockRegionEnd && plaintextBytes != expectedTotal) {
+                throw ObjectIntegrityException("Truncated object: decoded $plaintextBytes bytes but the trailer bound the object at $expectedTotal")
+            }
+            return plaintext
         }
 
         override fun read(): Int {
@@ -394,7 +532,7 @@ object KeystoreSecureFile {
 
         private fun ensureBlock(): ByteArrayInputStream? {
             current?.let { if (it.available() > 0) return it }
-            if (exhausted || !ensureOpen()) return null
+            if (exhausted) return null
             val block = nextBlock() ?: run {
                 exhausted = true
                 return null

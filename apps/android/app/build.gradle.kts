@@ -210,7 +210,11 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // F11 (recon fix, 2026-12): 1.1.0 STABLE replaced the 1.1.0-alpha06 line
+    // (Google maven metadata: latest release = 1.1.0). Same MasterKey /
+    // EncryptedSharedPreferences format — existing encrypted-at-rest data
+    // (native tokens, installation id) stays readable; no migration needed.
+    implementation("androidx.security:security-crypto:1.1.0")
     implementation("com.google.code.gson:gson:2.11.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
