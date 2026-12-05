@@ -85,6 +85,14 @@ object KeystoreSecureFile {
     private val MAGIC = byteArrayOf(0x43, 0x4D, 0x53, 0x53, 0x45, 0x43, 0x46, 0x33) // "CMSSECF3"
     private const val IV_BYTES = 12
     private const val LENGTH_BYTES = 4
+
+    /**
+     * F5 remediation (H5) / F10-1: the staged-write and aside suffixes. The
+     * startup orphan sweeper (OfflineStoreOrphanSweeper) uses them to restore
+     * the previous good object after a crash inside the publish window.
+     */
+    internal const val TMP_SUFFIX = ".tmp"
+    internal const val ASIDE_SUFFIX = ".aside"
     /** The authenticated trailer: IV(12) + BE64 total-plaintext-length(8) + GCM tag(16) = 36 bytes. */
     internal const val TRAILER_BYTES = IV_BYTES + 8 + 16
     private const val TAG_BITS = 128
@@ -316,33 +324,58 @@ object KeystoreSecureFile {
         private val aad: String,
         val stream: StagingStream
     ) {
-        /** fsync + atomic publish; true only when the new object landed durably. */
-        fun commit(): Boolean = try {
-            stream.finish()
-            // v3: append the AUTHENTICATED trailer — the total plaintext length,
-            // MAC'd with the object AAD. This is what makes truncation detectable:
-            // a stream that ends before the trailer (or with a spliced trailer from
-            // another object) fails the length check or the trailer's own AEAD.
-            raw.write(encodeTrailer(stream.plaintextBytes, aad))
-            raw.flush()
-            raw.fd.sync()
-            runCatching { raw.close() }
-            fsync(temporary)
-            syncDirectory(file.parentFile)
-            if (file.exists() && !file.delete()) {
-                temporary.delete()
-                false
-            } else if (!temporary.renameTo(file)) {
-                temporary.delete()
-                false
-            } else {
+        /**
+         * fsync + atomic publish; true only when the new object landed durably.
+         *
+         * F5 remediation (H5) / F10-1 — ASIDE-THEN-RENAME: the pre-fix
+         * delete-then-rename destroyed the OLD object the instant the delete
+         * landed; a rename failure (or a process death) inside that window left
+         * BOTH copies gone. The old object now moves to `<name>.aside` first and
+         * is restored if the publish fails; a crash between the two renames is
+         * repaired by the startup orphan sweeper (OfflineStoreOrphanSweeper)
+         * because the aside copy survives on disk.
+         */
+        fun commit(): Boolean {
+            return try {
+                stream.finish()
+                // v3: append the AUTHENTICATED trailer — the total plaintext length,
+                // MAC'd with the object AAD. This is what makes truncation detectable:
+                // a stream that ends before the trailer (or with a spliced trailer from
+                // another object) fails the length check or the trailer's own AEAD.
+                raw.write(encodeTrailer(stream.plaintextBytes, aad))
+                raw.flush()
+                raw.fd.sync()
+                runCatching { raw.close() }
+                fsync(temporary)
+                syncDirectory(file.parentFile)
+                val aside = File(file.parentFile, "${file.name}$ASIDE_SUFFIX")
+                runCatching { if (aside.exists()) aside.delete() }
+                var oldMovedAside = false
+                if (file.exists()) {
+                    if (!file.renameTo(aside)) {
+                        // The previous good object could not be set aside — publish
+                        // NOTHING (the staged file is dropped, the old stays).
+                        temporary.delete()
+                        return false
+                    }
+                    oldMovedAside = true
+                }
+                if (!temporary.renameTo(file)) {
+                    // Publish failed — RESTORE the previous good object (or leave it
+                    // for the sweep when even the restore fails).
+                    if (oldMovedAside) runCatching { aside.renameTo(file) }
+                    temporary.delete()
+                    return false
+                }
+                runCatching { if (oldMovedAside) aside.delete() }
+                syncDirectory(file.parentFile)
                 true
+            } catch (failure: Exception) {
+                runCatching { raw.close() }
+                runCatching { temporary.delete() }
+                recordWriteFailure(failure)
+                false
             }
-        } catch (failure: Exception) {
-            runCatching { raw.close() }
-            runCatching { temporary.delete() }
-            recordWriteFailure(failure)
-            false
         }
 
         /** Discard the staged partial object; the previous object (if any) survives. */

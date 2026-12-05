@@ -113,6 +113,16 @@ class CmsApplication : Application() {
         super.onCreate()
         installationId = installationIdProvider.installationId()
         runtime = createRuntimeOrNull()
+        // F5 remediation (audit H5): the startup orphan sweep — restore the
+        // previous good object of any publish that died mid-window, drop the
+        // staged garbage. Background thread: never file I/O on the main thread.
+        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+            runCatching {
+                com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "offline-envelopes"))
+                com.cms.student.media.OfflineStoreOrphanSweeper.sweepAtomicPublishDirectory(File(filesDir, "media-cache"))
+                com.cms.student.media.OfflineStoreOrphanSweeper.sweepChunkStoreRoot(File(filesDir, "media-chunks"))
+            }
+        }
     }
 
     /** Establishes an authenticated in-memory session from the backend login contract. */
