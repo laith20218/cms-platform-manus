@@ -82,7 +82,9 @@ class HttpsOfflinePackageClient(
         require(entitlementToken.isNotBlank()) { "Entitlement token is required" }
         require(devicePublicKeySpkiBase64.isNotBlank()) { "Android package public key is required" }
         val body = JsonObject().apply {
-            addProperty("subjectId", request.subjectId.toString())
+            // F8: exam-only requests omit subjectId — the server derives the subject
+            // from the (published) exam and validates the scope.
+            request.subjectId?.let { addProperty("subjectId", it.toString()) }
             request.examId?.let { addProperty("examId", it.toString()) }
         }
         val response = request(

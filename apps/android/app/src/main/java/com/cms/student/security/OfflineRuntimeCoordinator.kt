@@ -40,8 +40,14 @@ class OfflineRuntimeCoordinator(
      * F2 (recon fix): a refresh that could not obtain a server verdict during the
      * download flow rethrows the transport failure (instead of a silent null) so the
      * caller can surface the honest network/auth code.
+     *
+     * F8 (recon fix): [subjectId] is nullable for EXAM-ONLY requests — the server
+     * derives the subject from the (published) exam and validates it; the manifest
+     * must then still carry a non-empty subject scope (fail-closed), while the
+     * per-subject membership check only applies when the caller KNEW a subject.
      */
-    fun download(session: OfflineSession, subjectId: UUID, examId: UUID? = null): UUID? {
+     */
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val entitlement = packageClient.issueEntitlement(session)
         val request = OfflinePackageRequest(subjectId, examId, UUID.randomUUID().toString())
@@ -65,7 +71,7 @@ class OfflineRuntimeCoordinator(
             }
         }
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, now) == null) {
+        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now) == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
         }
@@ -285,11 +291,15 @@ class OfflineRuntimeCoordinator(
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =
         if (trustConfiguration.offlineEnabled) verifier else null
 
-    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID, now: Instant): Boolean =
+    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID?, now: Instant): Boolean =
         manifest.userId == session.studentId &&
             manifest.installationId == session.installationId &&
             supportedContentVersion(manifest.contentVersion) &&
-            subjectId in manifest.allowedSubjects &&
+            // F8: an exam-only request (caller-known subject == null) still requires a
+            // server-derived, non-empty subject scope on the manifest; the strict
+            // membership check stays for every caller that knew a subject.
+            (if (subjectId == null) manifest.allowedSubjects.isNotEmpty() else subjectId in manifest.allowedSubjects) &&
+            // F12: trusted time only — never the raw wall clock.
             manifest.expiresAt.isAfter(now)
 
     /** F3 — package content contract versions this build can parse: v1 legacy and v2 content-complete. */

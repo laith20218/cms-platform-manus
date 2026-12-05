@@ -24,8 +24,13 @@ import java.util.concurrent.Executor
  * surface fails closed with `denied_disabled`.
  */
 fun interface AuthenticatedOfflineRuntimeFacade {
-    /** Server-side package acquisition; returns the persisted packageId, or null on rejection. */
-    fun download(session: OfflineSession, subjectId: UUID, examId: UUID?): UUID?
+    /**
+     * Server-side package acquisition; returns the persisted packageId, or null on
+     * rejection. F8 (recon fix): [subjectId] is nullable for EXAM-ONLY requests —
+     * the server derives the subject from the (published) exam and validates it;
+     * the client cannot know the subject the exam page's CTA never carried.
+     */
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID?
 }
 
 /** Download bookkeeping for one subjectId(+optional examId) request key. */
@@ -38,7 +43,7 @@ internal class PackageDownloadState(val key: PackageDownloadKey) {
 }
 
 /** Requests are keyed by subject scope exactly like MediaCacheService keys by contentId. */
-internal data class PackageDownloadKey(val subjectId: UUID, val examId: UUID?)
+internal data class PackageDownloadKey(val subjectId: UUID?, val examId: UUID?)
 
 /**
  * W2 (UX 3C) — orchestrator for the five offline-package bridge methods. Pure
@@ -157,7 +162,10 @@ class OfflinePackageBridgeService(
         // "ready" with a PURE STORE READ — no network, no executor, no facade.
         // Exam-scoped requests are treated the same: manifest scope is by
         // subject; exam binding is a server-side concern.
-        if (readyPackageInStore(request)) {
+        // F8 (recon fix): an EXAM-ONLY request (no subjectId) cannot be matched
+        // against manifest subjects (the client never knew the subject), so it
+        // takes the in-memory READY-state path below instead of this store read.
+        if (request.subjectId != null && readyPackageInStore(request)) {
             // The fast path re-confirms the store binding for this student — a
             // web-token-resolved student is remembered so status/list/remove
             // keep answering without any live session (binding = memory only).
@@ -364,11 +372,12 @@ class OfflinePackageBridgeService(
      * touches the network, the facade, or the executor.
      */
     private fun readyPackageInStore(request: DownloadRequest): Boolean {
+        val subject = request.subjectId ?: return false // exam-only requests cannot match a subject scope
         val user = resolveSession(request.accessToken)?.studentId ?: lastWebStudentId ?: return false
         val now = clock()
         return runCatching {
             packageStore.listAll(user, installationId()).any { stored ->
-                request.subjectId in stored.envelope.manifest.allowedSubjects &&
+                subject in stored.envelope.manifest.allowedSubjects &&
                     stored.lastConfirmedStatus == RevocationStatus.ACTIVE &&
                     stored.envelope.manifest.expiresAt.isAfter(now)
             }
@@ -380,7 +389,7 @@ class OfflinePackageBridgeService(
     // optional, fail-closed on anything malformed)
     // =====================================================================
 
-    private data class DownloadRequest(val subjectId: UUID, val examId: UUID?, val accessToken: String?)
+    private data class DownloadRequest(val subjectId: UUID?, val examId: UUID?, val accessToken: String?)
 
     private fun parseDownloadRequest(raw: String?): DownloadRequest? {
         if (raw.isNullOrBlank() || raw.length > MAX_REQUEST_JSON_CHARS) return null
@@ -388,15 +397,22 @@ class OfflinePackageBridgeService(
         if (!root.isJsonObject) return null
         val parsed = root.asJsonObject
 
-        val subjectElement = parsed.get("subjectId") ?: return null
-        if (subjectElement.isJsonNull || !subjectElement.isJsonPrimitive) return null
-        val subjectId = uuidOrNull(subjectElement.asString.trim()) ?: return null
+        // F8 (recon fix): the exam-page CTA only knows the exam id — subjectId is
+        // OPTIONAL when examId is present (the server derives the exam's subject
+        // and validates it). A request with NEITHER scope id stays invalid_args.
+        var subjectId: UUID? = null
+        parsed.get("subjectId")?.takeUnless { it.isJsonNull }?.let { element ->
+            if (!element.isJsonPrimitive) return null
+            subjectId = uuidOrNull(element.asString.trim()) ?: return null
+        }
 
         var examId: UUID? = null
         parsed.get("examId")?.takeUnless { it.isJsonNull }?.let { element ->
             if (!element.isJsonPrimitive) return null
             examId = uuidOrNull(element.asString.trim()) ?: return null
         }
+
+        if (subjectId == null && examId == null) return null
 
         var accessToken: String? = null
         parsed.get("accessToken")?.takeUnless { it.isJsonNull }?.let { element ->
