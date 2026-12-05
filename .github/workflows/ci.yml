@@ -14,7 +14,7 @@ on:
     # branches before merge — previously only main/develop/wip/** ran on
     # push, so remediation branches had to be verified by manual dispatch
     # (observed: run #665 on fix/android-f8-exam-scope).
-    branches: [main, develop, 'fix/**', 'feat/**', 'chore/**', 'wip/**']
+    branches: [main, develop, 'fix/**', 'feat/**', 'chore/**', 'test/**', 'wip/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
