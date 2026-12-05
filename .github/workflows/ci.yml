@@ -8,7 +8,13 @@ on:
   push:
     # Push 11.5: 'wip/**' added so CI trust (integration tests, admin-web tests, Playwright
     # e2e) is verifiable on work branches BEFORE merge to main.
-    branches: [main, develop, 'wip/**']
+    # 2026-12 remediation: extend to the work-branch families (fix/**, feat/**,
+    # chore/**) so the offline platform fixes get FULL-pipeline evidence (API
+    # tests, web tests + dependency audit, security scans) on their own
+    # branches before merge — previously only main/develop/wip/** ran on
+    # push, so remediation branches had to be verified by manual dispatch
+    # (observed: run #665 on fix/android-f8-exam-scope).
+    branches: [main, develop, 'fix/**', 'feat/**', 'chore/**', 'wip/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
