@@ -23,7 +23,7 @@ name: Android Quality Gate
 
 on:
   push:
-    branches: [main, develop, 'fix/android-**', 'chore/android-**', 'wip/**']
+    branches: [main, develop, 'fix/android-**', 'chore/android-**', 'test/android-**', 'wip/**']
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-quality.yml'
