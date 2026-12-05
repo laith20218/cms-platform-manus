@@ -41,15 +41,77 @@ class OfflineRuntimeCoordinatorTest {
         assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
-    @Test fun `unknown revocation from network failure rejects continuation and sync`() {
+    @Test fun `network failure preserves the confirmed package, pending answers and answers network_failure`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+        fixture.statusFailure = true // airplane mode: no server verdict obtainable
+
+        // F2: the sync attempt reports the honest NETWORK failure — never 'revoked/forbidden'.
+        assertEquals(OfflineSyncDisposition.NETWORK_FAILURE, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue("the sync client must not be reached without a server verdict", fixture.syncRequests.isEmpty())
+        // F2: pending answers survive the failed attempt untouched.
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertNotNull("the envelope must survive a network failure", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `network failure no longer destroys offline continuation of a confirmed package`() {
+        // F2 regression: the pre-fix code overwrote the persisted ACTIVE status with
+        // UNKNOWN on every transport failure — airplane mode destroyed valid offline access.
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
         fixture.statusFailure = true
 
-        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
-        assertNull(fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1)))
+        assertFalse("refresh without a server verdict is not a confirmation", fixture.coordinator.refreshStatus(session, packageId))
+        assertNotNull(
+            "offline continuation must survive an unreachable refresh (previously denied)",
+            fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1))
+        )
+    }
+
+    @Test fun `a 401 status verdict answers auth_rejected and preserves answers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        fixture.statusRejectAuth = true // the server rejected the session — NOT a revocation
+
+        assertEquals(OfflineSyncDisposition.AUTH_REJECTED, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue(fixture.syncRequests.isEmpty())
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertNotNull(fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `a server-confirmed revocation answers forbidden and invalidates the envelope`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        fixture.active = false // the SERVER confirms the revocation
+
         assertEquals(OfflineSyncDisposition.FORBIDDEN, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue(fixture.syncRequests.isEmpty())
+        assertNull("a server-confirmed revocation invalidates the local envelope", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `a retry after connectivity restoration syncs the preserved answers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+
+        // Airplane mode …
+        fixture.statusFailure = true
+        assertEquals(OfflineSyncDisposition.NETWORK_FAILURE, fixture.coordinator.sync(session, packageId).disposition)
+
+        // … connectivity restored: the SAME pending answers sync on the retry.
+        fixture.statusFailure = false
+        assertEquals(OfflineSyncDisposition.SYNCED, fixture.coordinator.sync(session, packageId).disposition)
+        assertEquals(1, fixture.syncRequests.size)
+        assertEquals(questionId, fixture.syncRequests.single().answers.single().questionId)
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
     @Test fun `revoked response invalidates package and prevents opening or capture`() {
@@ -239,6 +301,7 @@ class OfflineRuntimeCoordinatorTest {
     ) {
         var active = active
         var statusFailure = false
+        var statusRejectAuth = false
         var downloadCalls = 0
         val store = InMemoryStore()
         val syncRequests = mutableListOf<OfflineSyncRequest>()
@@ -262,7 +325,8 @@ class OfflineRuntimeCoordinatorTest {
             }
         }
         private val statusApi = OfflinePackageStatusApi { id, _ ->
-            if (statusFailure) throw IllegalStateException("network unavailable")
+            if (statusFailure) throw OfflineTransportException(message = "network unavailable")
+            if (statusRejectAuth) throw OfflineTransportException(401, message = "unauthorized")
             OfflinePackageStatus(id, if (this.active) "active" else "revoked", now.plusSeconds(600), if (this.active) null else now, now)
         }
         private val decryptor = IOfflinePackageDecryptor { _, _, _, _, _ -> plaintext().toByteArray(StandardCharsets.UTF_8) }
