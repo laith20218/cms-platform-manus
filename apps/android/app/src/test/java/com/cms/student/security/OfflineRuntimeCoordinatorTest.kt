@@ -297,13 +297,19 @@ class OfflineRuntimeCoordinatorTest {
             active = true,
             plaintext = { """[{"id":"$questionId","text":"صل العناصر","type":"Matching","difficulty":"Easy","tags":[],"options":[]}]""" }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
-        assertNull("Matching without prompts/targets must fail closed", fixture.coordinator.openOnline(session, packageId, subjectId))
+        // W3 (merged): the download verification PARSES the plaintext through the
+        // same validation as every open — malformed content fails the download
+        // closed (invalidate + null) instead of surfacing as a "downloaded but
+        // unopenable" row. The open path keeps its own rejection as defense in depth.
+        assertNull("Matching without prompts/targets must fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
     @Test fun `a Matching payload with a single target is rejected`() {
         val fixture = Fixture(active = true, plaintext = { oneTargetMatchingJson() })
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("a one-target وصل board is malformed content — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
@@ -320,8 +326,9 @@ class OfflineRuntimeCoordinatorTest {
             active = true,
             plaintext = { """[{"id":"$questionId","text":"سؤال","type":"Mcq","difficulty":"Easy","tags":[],"options":[{"id":"$optionId","letter":"A","text":"وحيد"}]}]""" }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
-        assertNull("One option is never a valid choice set", fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertNull("One option is never a valid choice set — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
     @Test fun `a blank-option Mcq question is rejected`() {
@@ -332,7 +339,8 @@ class OfflineRuntimeCoordinatorTest {
                     """"options":[{"id":"$optionId","letter":"A","text":""},{"id":"$optionIdB","letter":"B","text":"خيار"}]}]"""
             }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("a blank option is malformed content — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
