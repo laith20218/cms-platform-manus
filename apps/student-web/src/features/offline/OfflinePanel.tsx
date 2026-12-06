@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
-  CloudOff, FileQuestion, FileText, Film, GraduationCap, Image as ImageIcon,
+  CloudOff, FileQuestion, FileText, Film, GraduationCap, Image as ImageIcon, ImageOff,
   Loader2, MonitorPlay, Music, PackageOpen, RefreshCw, Trash2, Wifi, WifiOff, X,
 } from 'lucide-react';
 import {
@@ -81,6 +81,16 @@ const PACKAGE_STATUS_CLASSES: Record<NativeOfflinePackageRow['status'], string> 
   revoked: 'bg-[var(--c-danger-50)] text-[var(--c-danger-700)]',
   unknown: 'bg-[var(--c-bg-hover)] text-[var(--c-text-muted)]',
 };
+
+/**
+ * W3 (incomplete images, Owner decision 3C) — the honest incompleteness chip a
+ * package row carries when the server OMITTED images from its payload. WARNING
+ * severity, never danger: the package stays openable (the rest of the content
+ * downloaded), but the row must never read as content-complete. Mirrors the
+ * exam player's ImageOff banner styling so the two surfaces speak one language.
+ */
+const PACKAGE_OMITTED_IMAGES_CHIP_CLASS =
+  'bg-[var(--c-warning-50)] text-[var(--cms-warning-700)] border border-[var(--c-warning-200)]';
 
 type OfflineTab = 'media' | 'packages' | 'courses';
 
@@ -476,6 +486,10 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
         if (row.questionCount != null) meta.push(`${row.questionCount} سؤال`);
         if (row.pendingAnswerCount != null && row.pendingAnswerCount > 0) meta.push(`إجابات بانتظار المزامنة: ${row.pendingAnswerCount}`);
         meta.push(`تنتهي: ${formatDate(row.expiresAt)}`);
+        // W3: only a REAL, counted omission warns — undefined (unknown/legacy
+        // row) and 0 (parsed, fully successful) render nothing. The chip never
+        // blocks opening the package; it only refuses the "complete" reading.
+        const omittedImages = row.omittedImageCount != null && row.omittedImageCount > 0 ? row.omittedImageCount : null;
         return (
           <li key={row.packageId} className="flex items-center gap-3 px-5 py-3.5" data-testid={`offline-package-${row.packageId}`}>
             <div className="w-9 h-9 rounded-[10px] bg-[var(--c-primary-50)] text-[var(--c-primary-700)] flex items-center justify-center shrink-0">
@@ -490,6 +504,16 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
                 >
                   {PACKAGE_STATUS_LABELS[row.status]}
                 </span>
+                {omittedImages != null && (
+                  <span
+                    role="note"
+                    className={`shrink-0 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold ${PACKAGE_OMITTED_IMAGES_CHIP_CLASS}`}
+                    data-testid={`offline-package-omitted-images-${row.packageId}`}
+                  >
+                    <ImageOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    صور ناقصة: {omittedImages}
+                  </span>
+                )}
               </p>
               <p className="text-[11.5px] text-[var(--c-text-muted)] mt-0.5" dir="rtl">
                 {meta.join(' · ')}
