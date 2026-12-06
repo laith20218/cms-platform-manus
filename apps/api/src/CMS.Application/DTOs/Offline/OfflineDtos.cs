@@ -72,12 +72,19 @@ public record OfflineMatchingPairDto(Guid PromptId, Guid TargetId);
 /// F4 (2026-12) — one synced offline answer. The legacy single-option field
 /// ([SelectedOptionId]) stays for Mcq/TrueFalse compat; the per-type payloads are
 /// optional-but-validated: EXACTLY ONE answer shape must be present per answer
-/// (single id / option-id set / matching pairs / essay text) and it must match the
-/// question type — otherwise the answer is REJECTED with a per-answer reason
-/// (never graded on a guessed shape). [AttemptKey] is the client-generated stable
-/// identity of ONE attempt of ONE question ("$attemptId:$questionId"): a repeated
-/// key is the SAME attempt (idempotent redelivery — no duplicate AttemptLog), a new
-/// key (an intentional retake) is a NEW attempt identity, never deduplicated.
+/// (single id / option-id set / matching pairs / essay text / ordered option ids)
+/// and it must match the question type — otherwise the answer is REJECTED with a
+/// per-answer reason (never graded on a guessed shape). [AttemptKey] is the
+/// client-generated stable identity of ONE attempt of ONE question
+/// ("$attemptId:$questionId"): a repeated key is the SAME attempt (idempotent
+/// redelivery — no duplicate AttemptLog), a new key (an intentional retake) is a
+/// NEW attempt identity, never deduplicated.
+/// Decision A (2026-12) — [OrderedOptionIds] is the SEQUENCE answer of an Ordering
+/// question: the student's exact arrangement, transmitted UNCHANGED (order
+/// preserved, duplicates rejected) and graded element-wise against the
+/// server-authoritative expected sequence. A legacy set-shaped answer
+/// ([SelectedOptionIds]) for an Ordering question is rejected with an explicit
+/// reason (never re-interpreted as ordered).
 /// </summary>
 public record OfflineAnswerDto(
     Guid QuestionId,
@@ -88,7 +95,8 @@ public record OfflineAnswerDto(
     string? AttemptKey = null,
     List<string>? SelectedOptionIds = null,
     List<OfflineMatchingPairDto>? MatchingPairs = null,
-    string? EssayText = null);
+    string? EssayText = null,
+    List<string>? OrderedOptionIds = null);
 
 /// <summary>
 /// F4 — the per-answer acknowledgment. HTTP 2xx ≠ everything synced: only

@@ -142,4 +142,82 @@ public class PracticeHandlersTests
             owner.Id, started.SessionId, Guid.NewGuid(), "answer", 5, null), CancellationToken.None);
         await foreignQuestion.Should().ThrowAsync<BusinessRuleViolationException>();
     }
+
+    // ------------------------------------------------------------------
+    // Decision A (2026-12) — Ordering questions in practice
+    // ------------------------------------------------------------------
+
+    private static async Task<(Question Question, Exam Exam)> ComposeOrderingQuestionAsync(ApplicationDbContext db)
+    {
+        var seeded = db.Questions.First();
+        var admin = db.Admins.First();
+        var question = Question.Create("رتّب الخطوات", QuestionType.Ordering, seeded.SubjectId, null, Difficulty.Easy, new List<string>(), admin.Id);
+        for (var i = 0; i < 4; i++)
+            question.AddOption($"خطوة {i + 1}", false);
+        question.UpdateExplanation("شرح الترتيب.");
+        question.Publish();
+        db.Questions.Add(question);
+        var exam = db.Exams.First();
+        db.ExamQuestions.Add(ExamQuestion.Create(exam.Id, question.Id, db.ExamQuestions.Count(item => item.ExamId == exam.Id)));
+        exam.SetQuestionCount(1); // one composed question — practice scopes to the composition set
+        await db.SaveChangesAsync();
+        return (question, exam);
+    }
+
+    private static string PracticeSequenceJson(IEnumerable<Guid> ids) =>
+        $"[\"{string.Join("\",\"", ids)}\"]";
+
+    [Fact]
+    public async Task Submit_OrderingExactSequence_Correct_ReorderedSequence_Wrong()
+    {
+        var (handler, db, _) = Build();
+        var student = TestDbHelper.GetTestStudent(db);
+        var (question, exam) = await ComposeOrderingQuestionAsync(db);
+
+        var started = await handler.Handle(new StartPracticeSessionCommand(student.Id, exam.Id), CancellationToken.None);
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+        var rotated = bankOrder.Skip(1).Append(bankOrder[0]).ToList();
+
+        var right = await handler.Handle(new SubmitPracticeAnswerCommand(
+            student.Id, started.SessionId, question.Id, PracticeSequenceJson(bankOrder), 10, null), CancellationToken.None);
+        right.IsCorrect.Should().BeTrue();
+
+        // The single-question session auto-completed on the first graded answer —
+        // withdraw it (the same reset the existing suite exercises), then re-answer.
+        await handler.Handle(new ResetPracticeQuestionCommand(student.Id, started.SessionId, question.Id), CancellationToken.None);
+
+        // Decision A: the SAME items in a DIFFERENT order grade differently.
+        var wrong = await handler.Handle(new SubmitPracticeAnswerCommand(
+            student.Id, started.SessionId, question.Id, PracticeSequenceJson(rotated), 10, null), CancellationToken.None);
+        wrong.IsCorrect.Should().BeFalse();
+
+        // The stored answer keeps the student's arrangement verbatim.
+        var stored = await db.PracticeAnswers.AsNoTracking().SingleAsync(answer => answer.PracticeSessionId == started.SessionId && answer.QuestionId == question.Id);
+        System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(stored.SelectedAnswer).Should().Equal(rotated);
+    }
+
+    [Fact]
+    public async Task Submit_OrderingInvalidPermutation_RejectsWithClearReason()
+    {
+        var (handler, db, _) = Build();
+        var student = TestDbHelper.GetTestStudent(db);
+        var (question, exam) = await ComposeOrderingQuestionAsync(db);
+
+        var started = await handler.Handle(new StartPracticeSessionCommand(student.Id, exam.Id), CancellationToken.None);
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+
+        // duplicated + missing
+        await handler.Invoking(async h => await h.Handle(new SubmitPracticeAnswerCommand(
+            student.Id, started.SessionId, question.Id, PracticeSequenceJson(bankOrder.SkipLast(1).Append(bankOrder[0])), 5, null), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        // unknown element
+        await handler.Invoking(async h => await h.Handle(new SubmitPracticeAnswerCommand(
+            student.Id, started.SessionId, question.Id, PracticeSequenceJson(bankOrder.SkipLast(1).Append(Guid.NewGuid())), 5, null), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        // single id (the legacy single-choice shape) rejects too — never a guessed grade
+        await handler.Invoking(async h => await h.Handle(new SubmitPracticeAnswerCommand(
+            student.Id, started.SessionId, question.Id, bankOrder[0].ToString(), 5, null), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+    }
+
 }

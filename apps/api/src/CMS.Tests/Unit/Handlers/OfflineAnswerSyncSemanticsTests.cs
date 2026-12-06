@@ -582,4 +582,131 @@ public class OfflineAnswerSyncSemanticsTests : IDisposable
         });
         return (question, prompts, targets);
     }
+
+    // ------------------------------------------------------------------
+    // Decision A (2026-12) — Ordering: the student's selected SEQUENCE is
+    // the answer; the same items in a different order grade differently.
+    // ------------------------------------------------------------------
+
+    private Question AddOrderingQuestion(int optionCount = 4)
+    {
+        // Ordering rows carry NO per-option IsCorrect flag — the expected answer
+        // is the authoring order of ALL options (SortOrder, assigned sequentially
+        // by AddOption).
+        return AddQuestion(QuestionType.Ordering, q =>
+        {
+            for (var i = 0; i < optionCount; i++)
+                q.AddOption($"خطوة {i + 1}", false);
+        });
+    }
+
+    private static OfflineAnswerDto Ordered(Question question, IEnumerable<string> orderedIds, string attemptKey, DateTime? answeredAt = null) =>
+        new(question.Id, "", 10, answeredAt ?? DateTime.UtcNow.AddSeconds(-30), false, attemptKey, OrderedOptionIds: orderedIds.ToList());
+
+    [Fact]
+    public async Task Ordering_ExactSequence_Accepted_GradedCorrect_PersistedInSubmittedOrder()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+        var key = $"{Guid.NewGuid()}:{question.Id}";
+
+        var result = await Sync(Ordered(question, bankOrder, key));
+
+        result.SuccessCount.Should().Be(1);
+        result.FailedCount.Should().Be(0);
+        result.AnswerResults.Should().ContainSingle().Which.Accepted.Should().BeTrue();
+        var log = _db.AttemptLogs.AsNoTracking().Single(log => log.QuestionId == question.Id);
+        log.IsCorrect.Should().BeTrue();
+        log.AttemptKey.Should().Be(key);
+        // The stored answer is the SUBMITTED sequence, verbatim.
+        System.Text.Json.JsonSerializer.Deserialize<List<string>>(log.SelectedAnswer).Should().Equal(bankOrder);
+    }
+
+    [Fact]
+    public async Task Ordering_SameItemsDifferentOrder_AcceptedButGradedIncorrect()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+        var rotated = bankOrder.Skip(1).Append(bankOrder[0]).ToList(); // same items, different order
+        var key = $"{Guid.NewGuid()}:{question.Id}";
+
+        var result = await Sync(Ordered(question, rotated, key));
+
+        result.SuccessCount.Should().Be(1); // accepted — a valid arrangement is graded, never dropped
+        result.AnswerResults.Should().ContainSingle().Which.Accepted.Should().BeTrue();
+        var log = _db.AttemptLogs.AsNoTracking().Single(log => log.QuestionId == question.Id);
+        log.IsCorrect.Should().BeFalse(); // Decision A: the different order grades differently
+        System.Text.Json.JsonSerializer.Deserialize<List<string>>(log.SelectedAnswer).Should().Equal(rotated);
+    }
+
+    [Fact]
+    public async Task Ordering_InvalidPermutations_RejectedWithPerAnswerReasons()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+        var duplicate = bankOrder.SkipLast(1).Append(bankOrder[0]).ToList(); // one id twice, one missing
+        var missing = bankOrder.Take(bankOrder.Count - 1).ToList(); // partial arrangement
+        var unknown = bankOrder.SkipLast(1).Append(Guid.NewGuid().ToString()).ToList(); // foreign id
+
+        var duplicated = await Sync(Ordered(question, duplicate, $"{Guid.NewGuid()}:{question.Id}"));
+        var partial = await Sync(Ordered(question, missing, $"{Guid.NewGuid()}:{question.Id}"));
+        var foreign = await Sync(Ordered(question, unknown, $"{Guid.NewGuid()}:{question.Id}"));
+
+        foreach (var result in new[] { duplicated, partial, foreign })
+        {
+            result.SuccessCount.Should().Be(0);
+            result.FailedCount.Should().Be(1);
+            result.AnswerResults.Should().ContainSingle().Which.Accepted.Should().BeFalse();
+        }
+        _db.AttemptLogs.AsNoTracking().Count(log => log.QuestionId == question.Id).Should().Be(0); // nothing persisted
+    }
+
+    [Fact]
+    public async Task Ordering_LegacySetShape_RejectedWithUpgradeHint_NeverReinterpreted()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+
+        // A pre-Decision-A client captured Ordering as an unordered checkbox SET.
+        var result = await Sync(new OfflineAnswerDto(question.Id, "", 10, DateTime.UtcNow.AddSeconds(-30), false,
+            $"{Guid.NewGuid()}:{question.Id}", SelectedOptionIds: bankOrder));
+
+        result.FailedCount.Should().Be(1);
+        result.AnswerResults.Should().ContainSingle().Which.Accepted.Should().BeFalse();
+        result.AnswerResults![0].Reason.Should().Contain("حدّث التطبيق");
+        _db.AttemptLogs.AsNoTracking().Count(log => log.QuestionId == question.Id).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Ordering_TwoAnswerShapesAtOnce_Rejected()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+
+        var result = await Sync(new OfflineAnswerDto(question.Id, "", 10, DateTime.UtcNow.AddSeconds(-30), false,
+            $"{Guid.NewGuid()}:{question.Id}", SelectedOptionIds: bankOrder, OrderedOptionIds: bankOrder));
+
+        result.FailedCount.Should().Be(1);
+        result.AnswerResults.Should().ContainSingle().Which.Accepted.Should().BeFalse();
+        _db.AttemptLogs.AsNoTracking().Count(log => log.QuestionId == question.Id).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Ordering_AttemptKeyRedelivery_Idempotent_IntentionalRetakeIsADistinctAttempt()
+    {
+        var question = AddOrderingQuestion();
+        var bankOrder = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+        var key = $"{Guid.NewGuid()}:{question.Id}";
+
+        // Same attempt key, same request (a redelivery after a lost response):
+        var first = await Sync(Ordered(question, bankOrder, key), Ordered(question, bankOrder, key));
+        first.SuccessCount.Should().Be(2);
+        first.AnswerResults.Should().HaveCount(2).And.OnlyContain(entry => entry.Accepted);
+        _db.AttemptLogs.AsNoTracking().Count(log => log.QuestionId == question.Id).Should().Be(1);
+
+        // A NEW key (an intentional retake) is a NEW attempt identity:
+        var rotated = bankOrder.Skip(1).Append(bankOrder[0]).ToList();
+        await Sync(Ordered(question, rotated, $"{Guid.NewGuid()}:{question.Id}"));
+        _db.AttemptLogs.AsNoTracking().Count(log => log.QuestionId == question.Id).Should().Be(2);
+    }
 }

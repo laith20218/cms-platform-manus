@@ -256,8 +256,26 @@ public class OfflineHandlers :
             }
 
             var optionDtos = new List<OfflineOptionDto>();
-            foreach (var option in q.Options.OrderBy(o => o.SortOrder))
+            // Decision A (2026-12, review finding C2) — an Ordering question's payload
+            // options are serialized in the DETERMINISTIC DISPLAY SHUFFLE (seeded by
+            // the question id), and the payload letters are re-derived from the DISPLAY
+            // index: the bank order and the bank letters ARE the answer key, and the
+            // decrypted payload is readable inside the exam WebView — shipping them
+            // verbatim would leak the correct sequence exactly like shipping
+            // IsCorrect would for MCQ (the Matching pairs map is stripped for the same
+            // reason). The shuffle is a pure function of the question id, so the same
+            // question always presents the same order, and knowing it reveals nothing
+            // about the authoring order. Every other type keeps the bank order/letters.
+            var isOrdering = q.Type == QuestionType.Ordering;
+            var orderedOptions = isOrdering
+                ? CMS.Application.Common.OrderingSemantics.ShuffledForDisplay(q.Id.ToString(), q.Options, option => option.Id)
+                : q.Options.OrderBy(o => o.SortOrder).ToList();
+            var displayIndex = 0;
+            foreach (var option in orderedOptions)
             {
+                var optionLetter = isOrdering
+                    ? CMS.Application.Common.OrderingSemantics.DisplayLetter(displayIndex++)
+                    : option.OptionLetter;
                 // F3 — option images ride the SAME bounded inline pipeline as question
                 // images: budgeted per question/package (every embed debits), fetched
                 // once per reference, and an unfetchable/oversized/blank option image
@@ -285,7 +303,7 @@ public class OfflineHandlers :
                 }
                 optionDtos.Add(new OfflineOptionDto(
                     option.Id,
-                    option.OptionLetter,
+                    optionLetter,
                     option.Text,
                     option.TextHtml,
                     optionImageUrl));
@@ -722,7 +740,10 @@ public class OfflineHandlers :
     /// server-authoritatively:
     ///  - Mcq/TrueFalse (+ unknown legacy types, compat): a single option id, Guid
     ///    equality against the session snapshot, the package cache, or the live bank;
-    ///  - MultipleSelect/Ordering/Clinical/ImageBased/Interactive: an option-id SET,
+    ///  - Ordering (Decision A, 2026-12): an ORDERED option-id SEQUENCE, graded
+    ///    element-wise against the expected sequence — the same items in a
+    ///    different order grade differently; invalid permutations reject;
+    ///  - MultipleSelect/Clinical/ImageBased/Interactive: an option-id SET,
     ///    exact set equality (set semantics — order never matters);
     ///  - Matching: prompt→target pairs, graded by [MatchingPayload.Grade] against
     ///    the snapshot's MatchingJson (session-bound) or the live bank payload;
@@ -736,7 +757,8 @@ public class OfflineHandlers :
         var hasSet = answer.SelectedOptionIds is { Count: > 0 };
         var hasPairs = answer.MatchingPairs is { Count: > 0 };
         var hasEssay = !string.IsNullOrWhiteSpace(answer.EssayText);
-        var presentShapes = (hasSingle ? 1 : 0) + (hasSet ? 1 : 0) + (hasPairs ? 1 : 0) + (hasEssay ? 1 : 0);
+        var hasOrdered = answer.OrderedOptionIds is { Count: > 0 };
+        var presentShapes = (hasSingle ? 1 : 0) + (hasSet ? 1 : 0) + (hasPairs ? 1 : 0) + (hasEssay ? 1 : 0) + (hasOrdered ? 1 : 0);
         if (presentShapes == 0)
             return new OfflineGrade(null, "", null, "الإجابة لا تحمل أي قيمة");
         if (presentShapes > 1)
@@ -776,8 +798,49 @@ public class OfflineHandlers :
                 var stored = JsonSerializer.Serialize(submitted.Select(pair => new { promptId = pair.PromptId, targetId = pair.TargetId }), PackageJsonOptions);
                 return new OfflineGrade(payload.Grade(submitted).IsCorrect, stored, snapshot?.Id, null);
             }
-            case QuestionType.MultipleSelect:
             case QuestionType.Ordering:
+            {
+                // Decision A (2026-12) — the Ordering SEQUENCE answer. The student's
+                // exact arrangement is graded element-wise against the
+                // server-authoritative expected sequence (the snapshot's bank order
+                // when session-bound, else the live bank's SortOrder). A valid
+                // permutation in the wrong order grades INCORRECT (persisted); a
+                // missing/duplicated/unknown/extra element REJECTS the answer; and a
+                // legacy set-shaped answer (a pre-Decision-A client captured
+                // Ordering as a checkbox SET) is rejected with an explicit reason —
+                // never re-interpreted as an ordered answer.
+                if (!hasOrdered)
+                {
+                    return new OfflineGrade(null, "", null, hasSet
+                        ? "إجابة سؤال الترتيب يجب أن تحمل ترتيب الخيارات؛ حدّث التطبيق وأعد ترتيب الخيارات ثم أجب من جديد"
+                        : "سؤال الترتيب يقبل تسلسل الخيارات فقط");
+                }
+                var ordered = new List<Guid>(answer.OrderedOptionIds!.Count);
+                foreach (var raw in answer.OrderedOptionIds!)
+                {
+                    if (!Guid.TryParse(raw, out var id))
+                        return new OfflineGrade(null, "", null, "معرّف الخيار غير صالح");
+                    ordered.Add(id);
+                }
+                var snapshotOptions = snapshot is not null
+                    ? ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                    : question.Options.Select(option => new ExamQueryHandlers.SnapshotOption(
+                        option.Id, option.OptionLetter, option.Text, option.TextHtml, option.ImageUrl,
+                        option.SortOrder, option.IsCorrect, option.SortOrder)).ToList();
+                var available = snapshotOptions.Select(option => option.Id).ToList();
+                var expected = snapshotOptions
+                    .OrderBy(option => option.BankSortOrder)
+                    .ThenBy(option => option.Id)
+                    .Select(option => option.Id)
+                    .ToList();
+                if (ordered.Any(id => !available.Contains(id)))
+                    return new OfflineGrade(null, "", null, "الإجابة لا تنتمي إلى خيارات السؤال");
+                if (ordered.Count != available.Count || ordered.Distinct().Count() != ordered.Count)
+                    return new OfflineGrade(null, "", null, "تسلسل الإجابة ناقص أو مكرر");
+                var isCorrect = CMS.Application.Common.OrderingSemantics.MatchesExpectedSequence(ordered, expected);
+                return new OfflineGrade(isCorrect, CMS.Application.Common.OrderingSemantics.SerializeOrderedIds(ordered, PackageJsonOptions), snapshot?.Id, null);
+            }
+            case QuestionType.MultipleSelect:
             case QuestionType.Clinical:
             case QuestionType.ImageBased:
             case QuestionType.Interactive:

@@ -125,6 +125,7 @@ public sealed class PracticeHandlers :
             QuestionType.Essay => null, // D13: NULL = ungraded
             QuestionType.MultipleSelect => GradeMultipleSelect(question, submitted),
             QuestionType.Matching => GradeMatching(question, submitted), // W20.5
+            QuestionType.Ordering => GradeOrdering(question, submitted), // Decision A (2026-12)
             _ => GradeSingleChoice(question, submitted)
         };
 
@@ -512,14 +513,30 @@ public sealed class PracticeHandlers :
         question.Difficulty.ToString(),
         NormalizeTag(question.ParagraphTag),
         question.Lecture?.NameAr,
-        question.Options.OrderBy(option => option.SortOrder)
-            .Select(option => new QuestionOptionDto(option.Id, option.OptionLetter, option.Text, option.ImageUrl))
-            .ToList(),
+        // Decision A (2026-12) — an Ordering question's options ship in the
+        // DETERMINISTIC DISPLAY SHUFFLE with display-index letters: the bank order
+        // and bank letters are the answer key and must never ride a student payload
+        // (the client applies its own seed shuffle on top — defense in depth). Every
+        // other type keeps the authoring order/letters.
+        MapPracticeOptions(question),
         question.Images.OrderBy(image => image.SortOrder)
             .Select(image => new QuestionImageDto(image.Id, image.ImageUrl, image.AltText, image.Caption))
             .ToList(),
         // W20.5 — prompts + targets only; the pairs stay server-side until the reveal.
         question.GetMatchingPayload() is { } matching ? MatchingMapper.ToStudentDto(matching) : null);
+
+    private static List<QuestionOptionDto> MapPracticeOptions(Question question)
+    {
+        if (question.Type == QuestionType.Ordering)
+        {
+            var shuffled = CMS.Application.Common.OrderingSemantics.ShuffledForDisplay(question.Id.ToString(), question.Options, option => option.Id);
+            return shuffled.Select((option, index) => new QuestionOptionDto(
+                option.Id, CMS.Application.Common.OrderingSemantics.DisplayLetter(index), option.Text, option.ImageUrl)).ToList();
+        }
+        return question.Options.OrderBy(option => option.SortOrder)
+            .Select(option => new QuestionOptionDto(option.Id, option.OptionLetter, option.Text, option.ImageUrl))
+            .ToList();
+    }
 
     /// <summary>
     /// W20.5 — all-or-nothing matching grade (the MultipleSelect precedent): every
@@ -565,6 +582,27 @@ public sealed class PracticeHandlers :
         var expected = question.Options.Where(option => option.IsCorrect).Select(option => option.Id).ToHashSet();
         var selected = ParseSelectedOptionIds(submitted);
         return selected.Count > 0 && selected.ToHashSet().SetEquals(expected);
+    }
+
+    /// <summary>
+    /// Decision A (2026-12) — Ordering: the submitted JSON array of option ids is
+    /// the student's SEQUENCE; it must be a permutation of ALL option ids (an
+    /// invalid arrangement rejects with a clear reason — never a guessed grade),
+    /// and a valid arrangement grades by exact element-wise order against the
+    /// authoring sequence (SortOrder, Id tie-break). The same items in a different
+    /// order grade differently.
+    /// </summary>
+    private static bool GradeOrdering(Question question, string submitted)
+    {
+        var expected = question.Options
+            .OrderBy(option => option.SortOrder)
+            .ThenBy(option => option.Id)
+            .Select(option => option.Id)
+            .ToList();
+        var ordered = CMS.Application.Common.OrderingSemantics.ParseOrderedIds(submitted);
+        if (!CMS.Application.Common.OrderingSemantics.IsValidPermutation(ordered, expected))
+            throw new DomainException("الإجابة لا تنتمي إلى خيارات سؤال الترتيب");
+        return CMS.Application.Common.OrderingSemantics.MatchesExpectedSequence(ordered, expected);
     }
 
     private static IReadOnlyCollection<Guid> ParseSelectedOptionIds(string answer)
