@@ -478,7 +478,14 @@ class OfflinePackageBridgeService(
         return DownloadRequest(subjectId, examId, accessToken)
     }
 
-    /** W1 web contract row: safe metadata only; `questionCount` omitted while the index is empty. */
+    /**
+     * W1 web contract row: safe metadata only; `questionCount` omitted while the
+     * index is empty. W3 (incomplete images): `omittedImageCount` rides the row
+     * whenever the stored aggregate is NON-NULL (0 = parsed and fully successful;
+     * the field is OMITTED for legacy/pre-parse records where it is unknown — the
+     * row never guesses a count, and the web panel renders its warning chip from
+     * this field without touching the package).
+     */
     private fun rowJson(stored: StoredOfflinePackage): String {
         val manifest = stored.envelope.manifest
         val row = JsonObject()
@@ -490,6 +497,7 @@ class OfflinePackageBridgeService(
         row.addProperty("status", stored.lastConfirmedStatus.name.lowercase())
         row.addProperty("expiresAt", manifest.expiresAt.toString())
         if (stored.questionIds.isNotEmpty()) row.addProperty("questionCount", stored.questionIds.size)
+        stored.omittedImageCount?.let { row.addProperty("omittedImageCount", it) }
         row.addProperty("pendingAnswerCount", stored.answers.count { !it.synced })
         row.addProperty("downloadedAt", manifest.issuedAt.toString())
         return row.toString()

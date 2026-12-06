@@ -72,9 +72,29 @@ class OfflineRuntimeCoordinator(
             }
         }
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now) == null) {
+        // W3 (incomplete images): the verification decrypt no longer DISCARDS the
+        // plaintext — it goes through the SAME parse + validation as every open,
+        // so the package-level omitted-image aggregate exists in the store
+        // immediately after download (the listing never has to guess), and an
+        // unparseable package fails the download closed instead of surfacing as
+        // a "downloaded but unopenable" row.
+        val verificationPlaintext = activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now)
+        if (verificationPlaintext == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
+        }
+        try {
+            if (parseAndPersistQuestions(verificationPlaintext, envelope.manifest.packageId, session) == null) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+        } catch (_: Exception) {
+            packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+            return null
+        } finally {
+            // Same plaintext zeroing discipline as decryptAndParse — the buffer
+            // never outlives its scope, on every exit path.
+            verificationPlaintext.fill(0)
         }
         return envelope.manifest.packageId
     }
@@ -300,18 +320,41 @@ class OfflineRuntimeCoordinator(
         if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
         val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, trustedNow() ?: return null) ?: return null
         try {
-            val questions: List<OfflineQuestion> = gson.fromJson(
-                plaintext.toString(StandardCharsets.UTF_8),
-                object : TypeToken<List<OfflineQuestion>>() {}.type
-            ) ?: return null
-            if (!validQuestions(questions)) return null
-            packageStore.replaceQuestionIndex(packageId, questions.map(OfflineQuestion::id), session.studentId, session.installationId)
-            return questions
+            return parseAndPersistQuestions(plaintext, packageId, session)
         } catch (_: Exception) {
             return null
         } finally {
             plaintext.fill(0)
         }
+    }
+
+    /**
+     * W3 (incomplete images) — the ONE parse step shared by [decryptAndParse]
+     * (openOnline / continueOffline) and the download verification decrypt:
+     * parses the plaintext into the frozen camelCase question list, applies the
+     * SAME validation everywhere, and persists BOTH derived package summaries —
+     * the question index (W2) and the package-level omitted-image aggregate
+     * (`questions.sumOf { it.omittedImageCount }`, W3). The aggregate write is
+     * idempotent latest-wins: every re-open re-parses the same envelope and
+     * re-persists the same sum, so the incompleteness status survives app death
+     * and offline reopens. Returns the parsed questions, or null on any
+     * parse/validation failure. The CALLER owns the plaintext buffer and its
+     * zeroing — this function never holds a reference to it.
+     */
+    private fun parseAndPersistQuestions(plaintext: ByteArray, packageId: UUID, session: OfflineSession): List<OfflineQuestion>? {
+        val questions: List<OfflineQuestion> = gson.fromJson(
+            plaintext.toString(StandardCharsets.UTF_8),
+            object : TypeToken<List<OfflineQuestion>>() {}.type
+        ) ?: return null
+        if (!validQuestions(questions)) return null
+        packageStore.replaceQuestionIndex(packageId, questions.map(OfflineQuestion::id), session.studentId, session.installationId)
+        packageStore.recordImageOmissionSummary(
+            packageId,
+            questions.sumOf { it.omittedImageCount },
+            session.studentId,
+            session.installationId
+        )
+        return questions
     }
 
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =

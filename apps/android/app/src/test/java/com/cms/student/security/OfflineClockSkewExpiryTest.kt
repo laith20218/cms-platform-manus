@@ -207,6 +207,11 @@ class OfflineClockSkewExpiryTest {
             val current = load(packageId, userId, installationId) ?: return
             records[packageId] = current.copy(questionIds = questionIds.toList())
         }
+        /** W3 (incomplete images) — mirrors the encrypted store's guards; the skew fixture never parses plaintext. */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+            val current = load(packageId, userId, installationId) ?: return
+            records[packageId] = current.copy(omittedImageCount = omittedImageCount)
+        }
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
             val current = load(answer.packageId, userId, installationId) ?: return false
             records[answer.packageId] = current.copy(answers = OfflineAnswerListOps.mergeAnswerDraft(current.answers, answer))

@@ -242,7 +242,22 @@ data class StoredOfflinePackage(
     val lastConfirmedAt: Instant?,
     val answers: List<OfflineAnswer>,
     /** Question ids written by the first decrypt/open; empty until then (W2 listing rows omit the count). */
-    val questionIds: List<UUID> = emptyList()
+    val questionIds: List<UUID> = emptyList(),
+    /**
+     * W3 (incomplete images, Owner decision 3C) — the package-level aggregate of
+     * omitted images (`questions.sumOf { it.omittedImageCount }`), written by the
+     * coordinator EVERY time the package plaintext is parsed (download
+     * verification, openOnline, continueOffline — latest-wins, idempotent).
+     * NULL means "not computed yet" (a legacy record that predates this field, or
+     * an envelope saved but never parsed): the bridge listing row then OMITS the
+     * field instead of guessing 0 — a package may never look complete when the
+     * aggregate is unknown. Gson/Unsafe semantics: the field is nullable WITH a
+     * Kotlin default only for constructor ergonomics; Gson builds this class
+     * through Unsafe (no no-arg constructor), so a field absent from the stored
+     * JSON stays NULL even though a default is declared — consume with `?:`
+     * everywhere, never assume the default ran after a Gson parse.
+     */
+    val omittedImageCount: Int? = null
 )
 
 interface IOfflinePackageStore {
@@ -256,6 +271,15 @@ interface IOfflinePackageStore {
      */
     fun listAll(userId: UUID, installationId: String): List<StoredOfflinePackage>
     fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String)
+    /**
+     * W3 (incomplete images) — persists the package-level aggregate of omitted
+     * images alongside the question index, with the SAME guards as
+     * [replaceQuestionIndex]: read the record, verify the user + installation
+     * binding, write it back. Idempotent latest-wins (every plaintext parse
+     * re-writes the same sum); a missing or unbound record is silently skipped —
+     * a summary must never resurrect an envelope.
+     */
+    fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String)
     /**
      * F4 — records one answer draft. LATEST-WINS: an unsynced answer with the SAME
      * effective attempt key (same (attemptKey, questionId)) is REPLACED, never

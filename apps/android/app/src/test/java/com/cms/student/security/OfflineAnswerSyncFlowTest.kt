@@ -372,6 +372,14 @@ class OfflineAnswerSyncFlowTest {
             records[packageId] = current.copy(questionIds = questionIds.toList())
         }
 
+        /** W3 (incomplete images) — mirrors the encrypted store's guards; the flow never parses plaintext itself. */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+            val current = records[packageId]?.takeIf {
+                it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
+            } ?: return
+            records[packageId] = current.copy(omittedImageCount = omittedImageCount)
+        }
+
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
             val current = records[answer.packageId] ?: return false
             if (current.envelope.manifest.userId != userId || current.envelope.manifest.installationId != installationId ||
