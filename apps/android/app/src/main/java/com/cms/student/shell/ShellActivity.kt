@@ -57,7 +57,8 @@ class ShellActivity : AppCompatActivity() {
         // unsealForLocalPersistence — opaque blobs only, no token getters), the
         // origin-guarded offline question-packages surface (listOfflinePackages/
         // downloadOfflinePackage/offlinePackageStatus/removeOfflinePackage/
-        // openOfflineExam), the Phase P web-session-end wipe notification
+        // removeOfflinePackageConfirmed — the W2 revocation-confirm explicit
+        // deletion — openOfflineExam), the Phase P web-session-end wipe notification
         // (notifyWebSessionEnded — the page reports its session ended; the wipe
         // direction is strictly native data destruction), and the Wave 5b-i
         // hosted-course-episode surface (listOfflineCourseEpisodes/

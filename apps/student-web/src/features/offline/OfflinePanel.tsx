@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
-  CloudOff, FileQuestion, FileText, Film, GraduationCap, Image as ImageIcon,
+  AlertTriangle, CloudOff, FileQuestion, FileText, Film, GraduationCap, Image as ImageIcon,
   Loader2, MonitorPlay, Music, PackageOpen, RefreshCw, Trash2, Wifi, WifiOff, X,
 } from 'lucide-react';
 import {
@@ -17,9 +17,12 @@ import {
   isNativePackagesSurfaceActive,
   nativeListOfflinePackages,
   nativeOpenOfflineExam,
+  nativePackageDenyMessage,
   nativeRemoveOfflinePackage,
+  nativeRemoveOfflinePackageConfirmed,
   type NativeOfflinePackageRow,
 } from '@/utils/native-packages';
+import { CenteredDialog } from '@/components/ui/Overlays';
 import {
   isNativeCoursesSurfaceActive,
   nativeCourseDenyMessage,
@@ -113,6 +116,13 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
   const [packages, setPackages] = useState<NativeOfflinePackageRow[] | null>(null);
   const [courses, setCourses] = useState<NativeOfflineCourseEpisodeRow[] | null>(null);
   const [loading, setLoading] = useState(false);
+  // W2 (revocation-confirm, Owner decision B): the row awaiting the student's
+  // EXPLICIT destructive confirmation. Null = no dialog. This is plain React
+  // state BY DESIGN: there is no auto-timeout, no auto-confirm on unmount,
+  // backgrounding, or app closure — dismissal (Escape / backdrop / cancel)
+  // simply clears the candidate and deletes NOTHING. Only the explicit
+  // «حذف نهائي» press ever calls the confirmed bridge removal.
+  const [removalCandidate, setRemovalCandidate] = useState<NativeOfflinePackageRow | null>(null);
   const catalogActive = isNativeCatalogActive();
   const packagesActive = isNativePackagesSurfaceActive();
   const coursesActive = isNativeCoursesSurfaceActive();
@@ -147,11 +157,20 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key !== 'Escape') return;
+      // W2 (revocation-confirm): Escape while the destructive confirm is open
+      // dismisses ONLY the dialog (a dismissal is never a confirmation — the
+      // panel itself stays put). Radix's own Escape handling clears the dialog
+      // too; both paths are non-destructive by construction.
+      if (removalCandidate != null) {
+        setRemovalCandidate(null);
+        return;
+      }
+      onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, onClose, removalCandidate]);
 
   if (!open) return null;
 
@@ -160,8 +179,39 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
     refresh();
   };
 
-  const handleRemovePackage = (packageId: string) => {
-    nativeRemoveOfflinePackage(packageId);
+  // W2 (revocation-confirm, Owner decision B): removing a package whose record
+  // holds UNSYNCED answers is destructive — the answers die with the record.
+  // The trash button opens the explicit warning dialog first; only the plain
+  // (answer-free) removal stays direct, so we never show a misleading
+  // destructive warning when there is nothing unsynced to lose.
+  const handleRemovePackage = (row: NativeOfflinePackageRow) => {
+    if (row.pendingAnswerCount != null && row.pendingAnswerCount > 0) {
+      setRemovalCandidate(row);
+      return;
+    }
+    const code = nativeRemoveOfflinePackage(row.packageId);
+    if (code && code !== 'removed') {
+      // Honest failure surfacing (e.g. confirm_required on a stale row whose
+      // answers appeared after the last refresh): the refresh re-reads the
+      // truthful state, the retry then opens the dialog.
+      const message = nativePackageDenyMessage(code);
+      if (message) toast.error(message);
+    }
+    refresh();
+  };
+
+  // The destructive confirm: ONLY this path deletes a record with unsynced
+  // answers. A non-'removed' answer is surfaced honestly — never a success
+  // claim — and the refresh re-reads the list either way.
+  const handleConfirmRemovePackage = () => {
+    const row = removalCandidate;
+    if (!row) return;
+    setRemovalCandidate(null);
+    const code = nativeRemoveOfflinePackageConfirmed(row.packageId);
+    if (code !== 'removed') {
+      const message = code ? nativePackageDenyMessage(code) : null;
+      toast.error(message ?? 'تعذّر حذف الحزمة — أعد المحاولة.');
+    }
     refresh();
   };
 
@@ -340,6 +390,55 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
           الملفات المحفوظة مشفّرة ومرتبطة بحسابك — تُفتح دون اتصال من داخل التطبيق فقط.
         </footer>
       </section>
+
+      {/* W2 (revocation-confirm) — the destructive warning that guards unsynced
+          answers. Plain React state: no timers, no unmount/background listeners,
+          nothing counts as confirmation except the «حذف نهائي» button itself. */}
+      <CenteredDialog
+        open={removalCandidate != null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setRemovalCandidate(null);
+        }}
+        title="حذف الحزمة والإجابات؟"
+        testId="offline-package-remove-confirm"
+      >
+        {removalCandidate != null && (
+          <>
+            <div className="w-12 h-12 rounded-xl flex items-center justify-center mb-4 mx-auto" style={{ background: 'rgba(255,82,82,0.10)' }}>
+              <AlertTriangle className="w-6 h-6 text-[var(--c-danger-500)]" aria-hidden="true" />
+            </div>
+            {removalCandidate.status === 'revoked' && (
+              <p className="text-sm font-bold text-[var(--c-danger-500)] text-center mb-2" data-testid="offline-package-remove-confirm-revoked">
+                هذه الحزمة مُلغاة من الجهة التعليمية.
+              </p>
+            )}
+            <p className="text-sm text-[var(--c-text-muted)] text-center leading-relaxed">
+              سيتم حذف الحزمة «{removalCandidate.title || 'حزمة أسئلة'}» نهائياً مع
+              <strong className="text-[var(--c-danger-500)]"> {removalCandidate.pendingAnswerCount} </strong>
+              إجابة لديك بانتظار المزامنة (إجابات غير مُزامَنة) — لا يمكن التراجع عن هذا الإجراء.
+            </p>
+            <div className="mt-6 flex flex-col-reverse sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRemovalCandidate(null)}
+                data-testid="offline-package-remove-confirm-cancel"
+                className="press min-h-11 flex-1 rounded-xl px-4 text-[13px] font-bold text-[var(--c-text)] bg-[var(--c-bg-hover)] hover:bg-[var(--c-border)] transition-colors"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRemovePackage}
+                data-testid="offline-package-remove-confirm-delete"
+                className="press min-h-11 flex-1 rounded-xl px-4 text-[13px] font-bold text-white transition-colors"
+                style={{ background: 'var(--c-danger-500)' }}
+              >
+                حذف نهائي
+              </button>
+            </div>
+          </>
+        )}
+      </CenteredDialog>
     </div>
   );
 }
@@ -431,7 +530,8 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
   surfaceActive: boolean;
   shellPresent: boolean;
   onOpen: (packageId: string) => void;
-  onRemove: (packageId: string) => void;
+  /** W2 revocation-confirm: receives the whole ROW — the answer-gated dialog needs the pending count + revoked flag. */
+  onRemove: (row: NativeOfflinePackageRow) => void;
 }) {
   if (!surfaceActive) {
     // Honesty contract: older shells explain the upgrade path; a plain
@@ -507,7 +607,7 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
             </button>
             <button
               type="button"
-              onClick={() => onRemove(row.packageId)}
+              onClick={() => onRemove(row)}
               aria-label={`حذف ${title} من الحزم المحفوظة`}
               data-testid={`offline-package-remove-${row.packageId}`}
               className="w-9 h-9 rounded-[10px] flex items-center justify-center text-[var(--c-text-faint)] hover:text-[var(--c-danger-500)] hover:bg-[rgba(255,82,82,0.08)] transition-colors"

@@ -7,6 +7,17 @@ import java.time.Instant
 import java.util.UUID
 
 /**
+ * W2 (revocation-confirm) — the pure-read decision surface a revocation
+ * confirmation UI presents before ANY destructive action. [pendingAnswerCount]
+ * is the number of UNSYNCED local answers still held in the encrypted record
+ * (they are destroyed together with the record); [revoked] mirrors the
+ * persisted server-confirmed status. A null answer from
+ * [OfflineRuntimeCoordinator.revocationDecision] means "no stored record" —
+ * nothing to confirm, nothing to delete.
+ */
+data class RevocationDecision(val packageId: UUID, val pendingAnswerCount: Int, val revoked: Boolean)
+
+/**
  * Runtime dependency graph for the real Android Offline flow. Application code obtains this
  * coordinator from CmsApplication after an authenticated student session is available.
  */
@@ -221,6 +232,11 @@ class OfflineRuntimeCoordinator(
      * (403) -> FORBIDDEN; rejected session (401) -> AUTH_REJECTED; no server
      * verdict (transport) -> NETWORK_FAILURE. Every non-SYNCED path PRESERVES
      * the encrypted pending answers — a failed sync never destroys or marks them.
+     *
+     * W2 (revocation-confirm): the FORBIDDEN answer for a server-confirmed
+     * non-active package is unchanged, but the pending answers now SURVIVE the
+     * refusal (see [refreshStatusInternal]) — the record stays until the student
+     * explicitly confirms its destructive removal.
      */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
         // F12: trusted time only — an UNCERTAIN clock is an honest no-verdict:
@@ -271,13 +287,39 @@ class OfflineRuntimeCoordinator(
     }
 
     /**
-     * Returns false and invalidates the local envelope on a server-confirmed
-     * revocation. F2 (recon fix): the persisted revocation state is only
-     * overwritten by SERVER-CONFIRMED verdicts — an unreachable refresh never
-     * trashes a previously-confirmed ACTIVE package (airplane mode must not
-     * destroy offline continuation). F12: trusted time only — an UNCERTAIN clock
-     * (null) fails closed without touching persisted state, and the raw wall
-     * clock is never consulted.
+     * W2 (revocation-confirm) — the pure store read behind a revocation/deletion
+     * confirmation UI: loads the stored record and counts its UNSYNCED answers.
+     * No network, no state mutation, nothing logged (answer content never leaves
+     * the store). Returns null when no record exists for this student/installation.
+     */
+    fun revocationDecision(session: OfflineSession, packageId: UUID): RevocationDecision? {
+        val stored = runCatching { packageStore.load(packageId, session.studentId, session.installationId) }.getOrNull()
+            ?: return null
+        val pending = runCatching {
+            packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+        }.getOrDefault(emptyList())
+        return RevocationDecision(
+            packageId = packageId,
+            pendingAnswerCount = pending.size,
+            revoked = stored.lastConfirmedStatus == RevocationStatus.REVOKED
+        )
+    }
+
+    /**
+     * Returns false on a server-confirmed revocation. F2 (recon fix): the persisted
+     * revocation state is only overwritten by SERVER-CONFIRMED verdicts — an
+     * unreachable refresh never trashes a previously-confirmed ACTIVE package
+     * (airplane mode must not destroy offline continuation). F12: trusted time
+     * only — an UNCERTAIN clock (null) fails closed without touching persisted
+     * state, and the raw wall clock is never consulted.
+     *
+     * W2 (revocation-confirm, Owner decision B): a server-confirmed revocation
+     * now PRESERVES the stored record — envelope AND every unsynced answer —
+     * when pending answers exist; only a record with NO pending answers is
+     * invalidated immediately (see [refreshStatusInternal]). The student must
+     * explicitly confirm before unsynced answers are ever deleted; dismissal,
+     * timeout, app closure, backgrounding, network interruption, or process
+     * death never confirms anything.
      */
     fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant? = null): Boolean {
         val effectiveNow = now ?: trustedNow() ?: return false
@@ -285,14 +327,35 @@ class OfflineRuntimeCoordinator(
         return outcome is OfflineRevocationRefresher.Outcome.Confirmed && outcome.active
     }
 
-    /** The typed refresh engine shared by download/open/sync — see [refreshStatus]. */
+    /**
+     * The typed refresh engine shared by download/open/sync — see [refreshStatus].
+     *
+     * W2 (revocation-confirm, Owner decision B): on a server-CONFIRMED non-active
+     * verdict the persisted status still flips to REVOKED (the record must never
+     * look usable), but the DELETION is now conditional on unsynced answers:
+     *  - NO pending answers → [IOfflinePackageStore.invalidate] runs immediately
+     *    (exactly the pre-W2 behavior; an empty record is junk, and a fresh
+     *    download lands here with no answers at all);
+     *  - pending answers exist → the record (envelope + answers) SURVIVES until
+     *    the student explicitly confirms the destructive removal through the
+     *    packages bridge (`removeOfflinePackageConfirmed`). No silent deletion.
+     */
     private fun refreshStatusInternal(session: OfflineSession, packageId: UUID, now: Instant): OfflineRevocationRefresher.Outcome {
         val outcome = revocationRefresher.refresh(packageId, session.installationId, now)
         when (outcome) {
             is OfflineRevocationRefresher.Outcome.Confirmed -> {
                 val state = if (outcome.active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED
                 packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
-                if (!outcome.active) packageStore.invalidate(packageId, session.studentId, session.installationId)
+                if (!outcome.active) {
+                    // W2: only an answer-free record goes now — a record holding
+                    // unsynced answers stays until the student confirms deletion.
+                    val pending = runCatching {
+                        packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+                    }.getOrDefault(emptyList())
+                    if (pending.isEmpty()) {
+                        packageStore.invalidate(packageId, session.studentId, session.installationId)
+                    }
+                }
             }
             is OfflineRevocationRefresher.Outcome.Stale -> {
                 // F12 (integrated): the server answered but the verdict failed the
