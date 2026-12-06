@@ -99,11 +99,9 @@ class OfflineRuntimeCoordinatorTest {
 
         assertEquals(OfflineSyncDisposition.FORBIDDEN, fixture.coordinator.sync(session, packageId).disposition)
         assertTrue(fixture.syncRequests.isEmpty())
-        val storedAfter = assertNotNull(
-            "a revoked record with pending answers must survive the sync refusal",
-            fixture.store.load(packageId, userId, session.installationId)
-        )
-        assertEquals(RevocationStatus.REVOKED, storedAfter.lastConfirmedStatus)
+        val storedAfter = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull("a revoked record with pending answers must survive the sync refusal", storedAfter)
+        assertEquals(RevocationStatus.REVOKED, storedAfter!!.lastConfirmedStatus)
         assertEquals("every pending answer stays intact, exactly as captured", before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
     }
 
@@ -150,11 +148,9 @@ class OfflineRuntimeCoordinatorTest {
         fixture.active = false
 
         assertFalse("the revocation verdict still denies the refresh", fixture.coordinator.refreshStatus(session, packageId))
-        val stored = assertNotNull(
-            "the record (envelope + answers) must survive for the student's decision",
-            fixture.store.load(packageId, userId, session.installationId)
-        )
-        assertEquals(RevocationStatus.REVOKED, stored.lastConfirmedStatus)
+        val stored = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull("the record (envelope + answers) must survive for the student's decision", stored)
+        assertEquals(RevocationStatus.REVOKED, stored!!.lastConfirmedStatus)
         assertEquals(before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
 
         // Repeated refreshes (open attempts, retries, panel sweeps) never delete.

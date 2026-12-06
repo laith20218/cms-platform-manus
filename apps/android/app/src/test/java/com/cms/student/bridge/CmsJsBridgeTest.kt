@@ -209,6 +209,7 @@ class CmsJsBridgeTest {
             assertEquals("downloadOfflinePackage must be denied for '$url'", CacheStatus.DENIED_ORIGIN, bridge.downloadOfflinePackage("""{"subjectId":"$packageId"}"""))
             assertEquals("offlinePackageStatus must be absent for '$url'", OfflinePackageBridgeService.ABSENT, bridge.offlinePackageStatus(packageId))
             assertEquals("removeOfflinePackage must be absent for '$url'", OfflinePackageBridgeService.ABSENT, bridge.removeOfflinePackage(packageId))
+            assertEquals("removeOfflinePackageConfirmed must be absent for '$url'", OfflinePackageBridgeService.ABSENT, bridge.removeOfflinePackageConfirmed(packageId))
             assertEquals("openOfflineExam must be denied for '$url'", CacheStatus.DENIED_ORIGIN, bridge.openOfflineExam(packageId))
             // Phase P: a foreign page must NEVER trigger the web-session-end wipe.
             assertEquals("notifyWebSessionEnded must be denied for '$url'", CacheStatus.DENIED_ORIGIN, bridge.notifyWebSessionEnded())
@@ -260,7 +261,7 @@ class CmsJsBridgeTest {
     }
 
     @Test
-    fun `the js surface is exactly the twenty four approved methods`() {
+    fun `the js surface is exactly the twenty five approved methods`() {
         val jsMethodNames = CmsJsBridge::class.java.methods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }
             .map { it.name }
@@ -272,7 +273,7 @@ class CmsJsBridgeTest {
                 "cancelDownload", "removeCached", "clearCache",
                 "sealForLocalPersistence", "unsealForLocalPersistence",
                 "listOfflinePackages", "downloadOfflinePackage", "offlinePackageStatus",
-                "removeOfflinePackage", "openOfflineExam", "notifyWebSessionEnded",
+                "removeOfflinePackage", "removeOfflinePackageConfirmed", "openOfflineExam", "notifyWebSessionEnded",
                 "listOfflineCourseEpisodes", "ensureCourseEpisodeLocal", "courseEpisodeStatus",
                 "removeOfflineCourseEpisode", "openOfflineCourseEpisode"
             ),
@@ -284,6 +285,8 @@ class CmsJsBridgeTest {
         // (never returns one), the Phase P wipe notification carries no
         // arguments and no data back, and the courses surface returns only
         // status codes and safe metadata rows (never chunk bytes or paths).
+        // W2 revocation-confirm adds the confirmed remove — a pure deletion
+        // trigger, no new readable surface.
         val forbidden = listOf(
             "getAccessToken", "getRefreshToken", "getToken", "getTokens",
             "getPassword", "getNativeSession", "setAccessToken", "setRefreshToken",
