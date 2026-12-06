@@ -93,6 +93,10 @@ class CmsJsBridgeTest {
         }
         override fun removeOfflinePackage(packageId: String?): String {
             packageCalls.add("remove:$packageId")
+            return OfflinePackageBridgeService.CONFIRM_REQUIRED
+        }
+        override fun removeOfflinePackageConfirmed(packageId: String?): String {
+            packageCalls.add("remove-confirmed:$packageId")
             return OfflinePackageBridgeService.REMOVED
         }
         override fun openOfflineExam(packageId: String?): String {
@@ -402,12 +406,23 @@ class CmsJsBridgeTest {
         val request = """{"subjectId":"$packageId","examId":null,"accessToken":"web.jwt.value","title":"حزمة"}"""
         assertEquals(OfflinePackageBridgeService.QUEUED, bridge.downloadOfflinePackage(request))
         assertEquals(OfflinePackageBridgeService.READY, bridge.offlinePackageStatus("  $packageId "))
-        assertEquals(OfflinePackageBridgeService.REMOVED, bridge.removeOfflinePackage("\t$packageId\n"))
+        // W2 revocation-confirm: the plain remove surfaces the fake's refusal code.
+        assertEquals(OfflinePackageBridgeService.CONFIRM_REQUIRED, bridge.removeOfflinePackage("\t$packageId\n"))
+        assertEquals(OfflinePackageBridgeService.REMOVED, bridge.removeOfflinePackageConfirmed(" $packageId "))
         assertEquals(OfflinePackageBridgeService.OPENING, bridge.openOfflineExam(" $packageId "))
         assertEquals(
-            listOf("download:$request", "status:$packageId", "remove:$packageId", "open:$packageId"),
+            listOf("download:$request", "status:$packageId", "remove:$packageId", "remove-confirmed:$packageId", "open:$packageId"),
             packageCalls
         )
+    }
+
+    @Test
+    fun `a non allowlisted origin answers absent for the confirmed package removal too`() {
+        // W2 revocation-confirm: the destructive method joins the same origin
+        // guard — a foreign page can neither probe nor delete anything.
+        val bridge = bridge { "https://evil.example.com/" }
+        assertEquals(OfflinePackageBridgeService.ABSENT, bridge.removeOfflinePackageConfirmed(packageId))
+        assertTrue(packageCalls.isEmpty())
     }
 
     @Test
@@ -420,6 +435,7 @@ class CmsJsBridgeTest {
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.offlinePackageStatus(""))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.offlinePackageStatus(null))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.removeOfflinePackage("x".repeat(300)))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.removeOfflinePackageConfirmed("../../etc/passwd"))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.openOfflineExam("../../etc/passwd"))
         assertTrue(packageCalls.isEmpty())
     }
@@ -431,6 +447,7 @@ class CmsJsBridgeTest {
             override fun downloadOfflinePackage(requestJson: String?): String = error("boom")
             override fun offlinePackageStatus(packageId: String?): String = error("boom")
             override fun removeOfflinePackage(packageId: String?): String = error("boom")
+            override fun removeOfflinePackageConfirmed(packageId: String?): String = error("boom")
             override fun openOfflineExam(packageId: String?): String = error("boom")
         }
         val bridge = bridge(packageApi = throwingPackages) { "https://app.cms.example.com/" }
@@ -438,6 +455,7 @@ class CmsJsBridgeTest {
         assertEquals(OfflinePackageBridgeService.ERROR, bridge.downloadOfflinePackage("""{"subjectId":"$packageId"}"""))
         assertEquals(OfflinePackageBridgeService.ABSENT, bridge.offlinePackageStatus(packageId))
         assertEquals(OfflinePackageBridgeService.ABSENT, bridge.removeOfflinePackage(packageId))
+        assertEquals(OfflinePackageBridgeService.ABSENT, bridge.removeOfflinePackageConfirmed(packageId))
         assertEquals(OfflinePackageBridgeService.ERROR, bridge.openOfflineExam(packageId))
     }
 

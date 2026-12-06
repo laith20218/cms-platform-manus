@@ -12,6 +12,7 @@ import java.util.UUID
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -66,7 +67,9 @@ class OfflinePackageBridgeServiceTest {
 
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean = false
 
-        override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> = emptyList()
+        /** W2 revocation-confirm: real pending answers so the confirm gate is testable. */
+        override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> =
+            load(packageId, userId, installationId)?.answers?.filterNot { it.synced } ?: emptyList()
 
         override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
 
@@ -143,6 +146,21 @@ class OfflinePackageBridgeServiceTest {
         lastConfirmedAt = now,
         answers = answers,
         questionIds = questionIds
+    )
+
+    /** A realistic unsynced answer for [storedPackage] fixtures. */
+    private fun pendingAnswer(
+        pkgId: UUID = packageId,
+        questionId: UUID = UUID.fromString("77777777-7777-4777-8777-777777777777")
+    ): OfflineAnswer = OfflineAnswer(
+        localAttemptId = UUID.randomUUID(),
+        packageId = pkgId,
+        questionId = questionId,
+        selectedOptionId = UUID.randomUUID(),
+        answeredAt = now,
+        durationSeconds = 12,
+        installationId = installation,
+        synced = false
     )
 
     /** Real unsigned JWT shape: base64url(header).base64url(payload).signature. */
@@ -583,6 +601,104 @@ class OfflinePackageBridgeServiceTest {
     fun `remove without any resolvable binding answers denied_native_session`() {
         val service = service(store = FakeStore(listOf(storedPackage())), nativeSession = null)
         assertEquals(OfflinePackageBridgeService.DENIED_NATIVE_SESSION, service.removeOfflinePackage(packageId.toString()))
+    }
+
+    // ------------------------------------------------------------------
+    // W2 (revocation-confirm, Owner decision B) — unsynced answers require
+    // the student's EXPLICIT confirmation before any deletion.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `remove with pending answers answers confirm_required and never deletes`() {
+        val store = FakeStore(listOf(storedPackage(answers = listOf(pendingAnswer(), pendingAnswer()))))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+
+        assertEquals(OfflinePackageBridgeService.CONFIRM_REQUIRED, service.removeOfflinePackage(packageId.toString()))
+        assertEquals("the record (envelope + answers) must survive the refusal", 1, store.size)
+        // The record is still observable (not absent) — the confirm UI has something to present.
+        assertNotEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
+        // Repeated plain removes stay confirm_required — never a silent deletion.
+        repeat(3) {
+            assertEquals(OfflinePackageBridgeService.CONFIRM_REQUIRED, service.removeOfflinePackage(packageId.toString()))
+        }
+        assertEquals(0, store.invalidations)
+        assertEquals(1, store.size)
+    }
+
+    @Test
+    fun `remove with pending answers on a revoked package also answers confirm_required`() {
+        // A revoked record holding unsynced answers is exactly the owner-decision
+        // case: the destructive warning must appear BEFORE anything is deleted.
+        val store = FakeStore(listOf(storedPackage(status = RevocationStatus.REVOKED, answers = listOf(pendingAnswer()))))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        assertEquals(OfflinePackageBridgeService.CONFIRM_REQUIRED, service.removeOfflinePackage(packageId.toString()))
+        assertEquals(0, store.invalidations)
+        assertEquals(1, store.size)
+    }
+
+    @Test
+    fun `removeConfirmed deletes the record unconditionally and absent ids answer absent`() {
+        val store = FakeStore(listOf(storedPackage(answers = listOf(pendingAnswer()))))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+
+        assertEquals(OfflinePackageBridgeService.REMOVED, service.removeOfflinePackageConfirmed(packageId.toString()))
+        assertEquals(1, store.invalidations)
+        assertEquals(0, store.size)
+        assertEquals("a second confirmed remove of the now-missing record answers absent", OfflinePackageBridgeService.ABSENT, service.removeOfflinePackageConfirmed(packageId.toString()))
+    }
+
+    @Test
+    fun `removeConfirmed keeps the fail-closed gates of the plain remove`() {
+        // Malformed id never reaches the store; a missing binding denies.
+        val store = FakeStore(listOf(storedPackage(answers = listOf(pendingAnswer()))))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service(store = store, nativeSession = OfflineSession(userId, "native-token", installation)).removeOfflinePackageConfirmed("not-a-uuid"))
+        assertEquals(OfflinePackageBridgeService.DENIED_NATIVE_SESSION, service(store = store, nativeSession = null).removeOfflinePackageConfirmed(packageId.toString()))
+        assertEquals(0, store.invalidations)
+    }
+
+    @Test
+    fun `remove with only synced answers still removes directly`() {
+        // Synced answers are history, not pending work — no destructive warning.
+        val synced = pendingAnswer().copy(synced = true)
+        val store = FakeStore(listOf(storedPackage(answers = listOf(synced))))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        assertEquals(OfflinePackageBridgeService.REMOVED, service.removeOfflinePackage(packageId.toString()))
+        assertEquals(1, store.invalidations)
+    }
+
+    @Test
+    fun `offlinePackageStatus answers revoked for a stored revoked record`() {
+        val store = FakeStore(listOf(storedPackage(status = RevocationStatus.REVOKED, answers = listOf(pendingAnswer()))))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        assertEquals(OfflinePackageBridgeService.REVOKED, service.offlinePackageStatus(packageId.toString()))
+    }
+
+    @Test
+    fun `offlinePackageStatus keeps ready for an active unexpired record and absent once removed`() {
+        val store = FakeStore(listOf(storedPackage()))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageStatus(packageId.toString()))
+        assertEquals(OfflinePackageBridgeService.REMOVED, service.removeOfflinePackage(packageId.toString()))
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
+    }
+
+    @Test
+    fun `the listing includes a revoked row with its pending answer count for the confirm UI`() {
+        // W2 (revocation-confirm): listAll keeps the revoked record, rowJson maps
+        // the stored status honestly ("revoked") and carries pendingAnswerCount —
+        // exactly what the panel's destructive warning needs to present.
+        val store = FakeStore(
+            listOf(
+                storedPackage(status = RevocationStatus.REVOKED, answers = listOf(pendingAnswer(), pendingAnswer())),
+                storedPackage(pkgId = UUID.randomUUID())
+            )
+        )
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        val rows = JsonParser.parseString(service.listOfflinePackages()).asJsonArray
+        assertEquals(2, rows.size())
+        val revokedRow = rows.map { it.asJsonObject }.single { it.get("packageId").asString == packageId.toString() }
+        assertEquals("revoked", revokedRow.get("status").asString)
+        assertEquals(2, revokedRow.get("pendingAnswerCount").asInt)
     }
 
     @Test

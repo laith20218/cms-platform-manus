@@ -48,9 +48,11 @@ internal class PackageDownloadState(val key: PackageDownloadKey) {
 internal data class PackageDownloadKey(val subjectId: UUID?, val examId: UUID?)
 
 /**
- * W2 (UX 3C) — orchestrator for the five offline-package bridge methods. Pure
- * JVM (all dependencies are injectable lambdas/interfaces — no Android types),
- * mirroring [com.cms.student.media.MediaCacheService]: a ConcurrentHashMap of
+ * W2 (UX 3C) — orchestrator for the six offline-package bridge methods (the
+ * plain + confirmed remove pair carries the revocation-confirm contract,
+ * Owner decision B). Pure JVM (all dependencies are injectable
+ * lambdas/interfaces — no Android types), mirroring
+ * [com.cms.student.media.MediaCacheService]: a ConcurrentHashMap of
  * download states keyed by subject scope, an executor for network work, stable
  * string status codes, and fail-closed deny codes.
  *
@@ -206,14 +208,50 @@ class OfflinePackageBridgeService(
 
     override fun offlinePackageStatus(packageId: String?): String {
         val id = packageUuid(packageId) ?: return INVALID_ARGS
+        // W2 (revocation-confirm) honesty: a stored record the SERVER confirmed
+        // REVOKED answers "revoked" — BEFORE any in-process download state is
+        // consulted (a READY download state only proves the download happened,
+        // never the current server verdict; the coordinator may have flipped the
+        // record to REVOKED while the state map still holds READY).
+        val user = storeBoundStudentId()
+        val stored = user?.let { runCatching { packageStore.load(id, it, installationId()) }.getOrNull() }
+        if (stored?.lastConfirmedStatus == RevocationStatus.REVOKED) return REVOKED
         packageIdToKey[id]?.let { key -> states[key]?.let { return stateCode(it) } }
         // No in-process state: a package persisted by an earlier download/process.
-        val user = storeBoundStudentId() ?: return ABSENT
-        val stored = runCatching { packageStore.load(id, user, installationId()) }.getOrNull() ?: return ABSENT
+        if (stored == null) return ABSENT
         return if (stored.envelope.manifest.expiresAt.isAfter(clock())) READY else ABSENT
     }
 
+    /**
+     * W2 (revocation-confirm, Owner decision B): the PLAIN remove is no longer
+     * unconditional. A record holding UNSYNCED answers is NOT deleted — the
+     * call answers [CONFIRM_REQUIRED] and the record (envelope + answers)
+     * survives untouched, so the web UI can present the destructive warning.
+     * Only an answer-free record (or one whose answers all synced) is removed
+     * directly, exactly like the pre-W2 behavior. Repeated calls stay
+     * `confirm_required` — nothing is ever deleted without the explicit
+     * [removeOfflinePackageConfirmed] confirmation.
+     */
     override fun removeOfflinePackage(packageId: String?): String {
+        val id = packageUuid(packageId) ?: return INVALID_ARGS
+        val user = storeBoundStudentId() ?: return DENIED_NATIVE_SESSION
+        val stored = runCatching { packageStore.load(id, user, installationId()) }.getOrNull() ?: return ABSENT
+        val pending = runCatching { packageStore.pendingAnswers(id, user, installationId()) }.getOrDefault(emptyList())
+        if (pending.isNotEmpty()) return CONFIRM_REQUIRED
+        packageIdToKey.remove(id)?.let { key -> states.remove(key) }
+        runCatching { packageStore.invalidate(id, user, installationId()) }
+        return REMOVED
+    }
+
+    /**
+     * W2 (revocation-confirm): the EXPLICIT confirmation path — the student saw
+     * the destructive warning ("the package AND its unsynced answers will be
+     * deleted") and pressed the destructive button. The record is invalidated
+     * unconditionally: envelope, question index, synced AND unsynced answers.
+     * Same argument validation and return codes as [removeOfflinePackage]
+     * (`removed` / `absent` / `invalid_args` / `denied_native_session`).
+     */
+    override fun removeOfflinePackageConfirmed(packageId: String?): String {
         val id = packageUuid(packageId) ?: return INVALID_ARGS
         packageIdToKey.remove(id)?.let { key -> states.remove(key) }
         val user = storeBoundStudentId() ?: return DENIED_NATIVE_SESSION
@@ -527,6 +565,8 @@ class OfflinePackageBridgeService(
 
         // offlinePackageStatus(packageId) → (plus the codes above)
         const val ABSENT = "absent"
+        /** W2 (revocation-confirm): the stored record is server-confirmed REVOKED. */
+        const val REVOKED = "revoked"
 
         // openOfflineExam(packageId) →
         const val OPENING = "opening"                        // exam webview launch handed to the examLauncher seam
@@ -534,6 +574,13 @@ class OfflinePackageBridgeService(
 
         // removeOfflinePackage(packageId) →
         const val REMOVED = "removed"
+
+        /**
+         * W2 (revocation-confirm): removeOfflinePackage refused to delete — the
+         * record holds UNSYNCED answers and needs the student's EXPLICIT
+         * confirmation (removeOfflinePackageConfirmed) first.
+         */
+        const val CONFIRM_REQUIRED = "confirm_required"
 
         // onWebSessionEnded() (Phase P — via WebSessionEndApi / bridge method #19) →
         const val WIPED = "wiped"                     // no native session survived: the FULL offline wipe ran

@@ -31,8 +31,9 @@ import com.cms.student.shell.ShellUrlPolicy
  * window.CmsNative.unsealForLocalPersistence(sealed)  // D-JS-AUTH: inverse of the seal
  * window.CmsNative.listOfflinePackages()   // W2: JSON array of safe package rows (no paths/tokens)
  * window.CmsNative.downloadOfflinePackage(requestJson) // W2: start a question-package download
- * window.CmsNative.offlinePackageStatus(packageId)      // W2: queued|downloading|ready|denied_auth|error:*|absent
- * window.CmsNative.removeOfflinePackage(packageId)      // W2: delete one stored package
+ * window.CmsNative.offlinePackageStatus(packageId)      // W2: queued|downloading|ready|revoked|denied_auth|error:*|absent
+ * window.CmsNative.removeOfflinePackage(packageId)      // W2: delete one stored package (confirm_required when unsynced answers exist)
+ * window.CmsNative.removeOfflinePackageConfirmed(packageId) // W2 revocation-confirm: the explicit post-warning deletion
  * window.CmsNative.openOfflineExam(packageId)           // W3: launch the hardened offline exam webview
  * window.CmsNative.notifyWebSessionEnded()              // Phase P: the page reports its session ended -> "wiped"|"kept_native_session"
  * window.CmsNative.listOfflineCourseEpisodes()          // W5b-i: JSON array of safe episode rows (no paths/tokens/bytes)
@@ -241,7 +242,7 @@ class CmsJsBridge(
             else guarded({ packageApi.downloadOfflinePackage(requestJson) }, OfflinePackageBridgeService.ERROR)
         } else CacheStatus.DENIED_ORIGIN
 
-    /** `absent | queued | downloading | ready | denied_auth | error:<code>` for one packageId. */
+    /** `absent | queued | downloading | ready | revoked | denied_auth | error:<code>` for one packageId. */
     @JavascriptInterface
     fun offlinePackageStatus(packageId: String?): String =
         if (isOriginAllowed()) {
@@ -249,12 +250,30 @@ class CmsJsBridge(
             else guarded({ packageApi.offlinePackageStatus(packageId!!.trim()) }, OfflinePackageBridgeService.ABSENT)
         } else OfflinePackageBridgeService.ABSENT
 
-    /** Deletes one stored package (encrypted store invalidation). */
+    /**
+     * Deletes one stored package (encrypted store invalidation). W2
+     * (revocation-confirm): answers `confirm_required` — deleting NOTHING — while
+     * the record holds unsynced answers; only [removeOfflinePackageConfirmed]
+     * (behind the web UI's destructive warning) actually deletes then.
+     */
     @JavascriptInterface
     fun removeOfflinePackage(packageId: String?): String =
         if (isOriginAllowed()) {
             if (!isUuidArgument(packageId)) OfflinePackageBridgeService.INVALID_ARGS
             else guarded({ packageApi.removeOfflinePackage(packageId!!.trim()) }, OfflinePackageBridgeService.ABSENT)
+        } else OfflinePackageBridgeService.ABSENT
+
+    /**
+     * W2 (revocation-confirm): the EXPLICIT post-warning deletion — the student
+     * confirmed the destructive removal of the package AND its unsynced answers.
+     * Mirrors [removeOfflinePackage] exactly (origin guard, UUID validation,
+     * fallback), only the destructive semantics differ.
+     */
+    @JavascriptInterface
+    fun removeOfflinePackageConfirmed(packageId: String?): String =
+        if (isOriginAllowed()) {
+            if (!isUuidArgument(packageId)) OfflinePackageBridgeService.INVALID_ARGS
+            else guarded({ packageApi.removeOfflinePackageConfirmed(packageId!!.trim()) }, OfflinePackageBridgeService.ABSENT)
         } else OfflinePackageBridgeService.ABSENT
 
     /** Launches the W3 offline exam webview (OfflineExamWebActivity) for a stored, unexpired package. */

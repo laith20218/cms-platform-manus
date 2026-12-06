@@ -84,16 +84,27 @@ class OfflineRuntimeCoordinatorTest {
         assertNotNull(fixture.store.load(packageId, userId, session.installationId))
     }
 
-    @Test fun `a server-confirmed revocation answers forbidden and invalidates the envelope`() {
+    @Test fun `a server-confirmed revocation answers forbidden but preserves the pending answers`() {
+        // W2 (revocation-confirm, Owner decision B): the FORBIDDEN sync verdict is
+        // unchanged, but the record — envelope AND every unsynced answer — now
+        // SURVIVES the refusal; only the student's explicit confirmation
+        // (removeOfflinePackageConfirmed) may delete them.
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
         assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        val before = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, before.size)
         fixture.active = false // the SERVER confirms the revocation
 
         assertEquals(OfflineSyncDisposition.FORBIDDEN, fixture.coordinator.sync(session, packageId).disposition)
         assertTrue(fixture.syncRequests.isEmpty())
-        assertNull("a server-confirmed revocation invalidates the local envelope", fixture.store.load(packageId, userId, session.installationId))
+        val storedAfter = assertNotNull(
+            "a revoked record with pending answers must survive the sync refusal",
+            fixture.store.load(packageId, userId, session.installationId)
+        )
+        assertEquals(RevocationStatus.REVOKED, storedAfter.lastConfirmedStatus)
+        assertEquals("every pending answer stays intact, exactly as captured", before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
     }
 
     @Test fun `a retry after connectivity restoration syncs the preserved answers`() {
@@ -122,6 +133,68 @@ class OfflineRuntimeCoordinatorTest {
         assertFalse(fixture.coordinator.refreshStatus(session, packageId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
         assertFalse(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 3, now))
+    }
+
+    // ------------------------------------------------------------------
+    // W2 (revocation-confirm, Owner decision B) — pending answers survive a
+    // server-confirmed revocation until the student explicitly confirms.
+    // ------------------------------------------------------------------
+
+    @Test fun `a server-confirmed revocation with pending answers preserves the record and repeated refreshes never delete`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+        val before = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, before.size)
+        fixture.active = false
+
+        assertFalse("the revocation verdict still denies the refresh", fixture.coordinator.refreshStatus(session, packageId))
+        val stored = assertNotNull(
+            "the record (envelope + answers) must survive for the student's decision",
+            fixture.store.load(packageId, userId, session.installationId)
+        )
+        assertEquals(RevocationStatus.REVOKED, stored.lastConfirmedStatus)
+        assertEquals(before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
+
+        // Repeated refreshes (open attempts, retries, panel sweeps) never delete.
+        repeat(3) {
+            assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+            assertNotNull(fixture.store.load(packageId, userId, session.installationId))
+            assertEquals(before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
+        }
+    }
+
+    @Test fun `a server-confirmed revocation with zero pending answers invalidates immediately`() {
+        // No pending answers → no destructive warning → the empty record is junk
+        // and goes exactly as before (no preservation of an empty record).
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
+        fixture.active = false
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNull("an answer-free revoked record is invalidated immediately", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `revocationDecision reports the stored verdict and pending count and null for absent packages`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 7, now))
+
+        // ACTIVE record: revoked=false, one pending answer.
+        val activeDecision = fixture.coordinator.revocationDecision(session, packageId)
+        assertEquals(RevocationDecision(packageId, pendingAnswerCount = 1, revoked = false), activeDecision)
+
+        // After the server-confirmed revocation: revoked=true, answers preserved.
+        fixture.active = false
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertEquals(RevocationDecision(packageId, pendingAnswerCount = 1, revoked = true), fixture.coordinator.revocationDecision(session, packageId))
+
+        // No record at all → null (nothing to confirm, nothing to delete).
+        assertNull(fixture.coordinator.revocationDecision(session, UUID.randomUUID()))
     }
 
     @Test fun `disabled configuration never calls package client`() {
