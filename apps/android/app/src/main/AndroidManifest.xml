@@ -21,8 +21,10 @@
             android:name=".OfflineExamWebActivity"
             android:exported="false"
             android:noHistory="true" />
-        <!-- W5b-ii (Phase Q): chunked offline course-episode player — FLAG_SECURE,
-             loopback-only reassembly channel, in-app only, never in recents. -->
+        <!-- W5b-ii (Phase Q; F1 recon fix 2026-12): chunked offline course-episode player —
+             FLAG_SECURE, MediaPlayer bound to the in-process encrypted-chunk
+             MediaDataSource (no network socket of any kind), in-app only, never in
+             recents. -->
         <activity
             android:name=".OfflineCoursePlayerActivity"
             android:exported="false"

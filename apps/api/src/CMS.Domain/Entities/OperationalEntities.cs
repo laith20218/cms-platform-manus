@@ -23,6 +23,24 @@ public class AttemptLog : BaseEntity
     public DateTime AnsweredAt { get; set; } = DateTime.UtcNow;
     public DateTime? SyncedAt { get; set; }
 
+    /// <summary>
+    /// F4 (2026-12) — the client-generated stable identity of ONE attempt of ONE
+    /// question ("$attemptId:$questionId"), delivered with offline syncs. A repeated
+    /// AttemptKey is the SAME attempt: idempotent redelivery acks without creating a
+    /// duplicate log. A NEW key (an intentional retake) is a NEW attempt identity and
+    /// is never deduplicated against a prior completed attempt. NULL on every legacy
+    /// row and on pre-F4 clients (which keep the legacy per-question dedup).
+    /// </summary>
+    public string? AttemptKey { get; set; }
+
+    /// <summary>
+    /// F4 — WHEN the server assigned its grade; NULL = recorded-but-ungraded (an
+    /// Essay answer — the D13 practice precedent: it counts as answered, never as
+    /// correct/incorrect, and no correctness is faked into [IsCorrect]). Graded
+    /// answer types always carry a value.
+    /// </summary>
+    public DateTime? GradedAt { get; set; }
+
     public Student Student { get; set; } = null!;
     public Question Question { get; set; } = null!;
     public ExamSession? ExamSession { get; set; }

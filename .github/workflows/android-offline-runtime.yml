@@ -1,12 +1,22 @@
 name: Android Offline Runtime
 
+# ============================================================
+# Connected instrumentation on the owner-mandated device matrix:
+# Android 10 / API 29 (the acceptance floor) AND a newer API (35).
+# Recon fix (2026-12): API 29 was never covered in CI — compatibility was
+# being inferred from minSdk/compileSdk only. Triggers extended to task
+# branches (fix/android-**, chore/android-**, wip/**) so every pushed task
+# branch records a connected-test result on its exact tree.
+# Actions are SHA-pinned (scripts/ci/verify-security-artifact.sh policy).
+# ============================================================
+
 on:
   pull_request:
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'fix/**', 'feat/**', 'chore/**', 'test/**', 'wip/**']
     paths:
       - 'apps/android/**'
       - '.github/workflows/android-offline-runtime.yml'
@@ -15,15 +25,30 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   connected-instrumentation:
-    name: API 35 connected instrumentation
+    name: API ${{ matrix.api-level }} connected instrumentation
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Job-level concurrency: the matrix context is only valid inside a job, never
+    # at workflow scope (a workflow-level matrix reference is a startup error
+    # that fails the run with zero jobs — observed on run 47426015653).
+    concurrency:
+      group: android-offline-runtime-${{ github.workflow }}-${{ github.ref }}-${{ matrix.api-level }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        # Owner decision: acceptance target is Android 10 (API 29)+ and one
+        # newer API. API 29 has no aosp_atd image — the AOSP `default`
+        # x86_64 image is used there; API 35 keeps the existing ATD image.
+        include:
+          - api-level: 29
+            target: default
+            profile: pixel_2
+          - api-level: 35
+            target: aosp_atd
+            profile: pixel_2
     steps:
       - name: Checkout
         # actions/checkout v4.2.2
@@ -51,17 +76,17 @@ jobs:
           set -euo pipefail
           ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
-      - name: Run Android 35 connected instrumentation
+      - name: Run Android ${{ matrix.api-level }} connected instrumentation
         # ReactiveCircus/android-emulator-runner v2 (peeled commit SHA)
         # N14: bound the whole step — emulator-boot-timeout (600s) covers boot
         # only; the outer step can hang beyond it on a wedged emulator.
         timeout-minutes: 15
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
-          target: aosp_atd
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
           arch: x86_64
-          profile: pixel_2
+          profile: ${{ matrix.profile }}
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
@@ -81,7 +106,7 @@ jobs:
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-offline-pre-diag-${{ github.run_id }}
+          name: android-offline-pre-diag-${{ matrix.api-level }}-${{ github.run_id }}
           retention-days: 7
           if-no-files-found: warn
           path: |
@@ -91,25 +116,31 @@ jobs:
 
       - name: Collect Android runtime diagnostics
         if: always()
-        # N14: adb against a wedged emulator can block indefinitely (observed:
-        # 35-min hang -> job-level timeout -> cancelled -> all logs lost).
+        # N14 (2026-12-04 second iteration): on the red matrix runs (47442279217 /
+        # 47442333380) adb was wedged AFTER the failing test step, and BOTH matrix
+        # jobs burned the full 5-minute step timeout inside `adb shell getprop`
+        # — a second "Collect Android runtime diagnostics" error annotation on
+        # top of the real one. Every adb invocation is now individually bounded
+        # with `timeout 60` (GNU timeout): a wedged emulator costs at most
+        # 3 minutes across all probes, the step ALWAYS completes, and the only
+        # error annotations left are the real failures.
         timeout-minutes: 5
         working-directory: apps/android
         run: |
           set -uo pipefail
           mkdir -p build/reports/phase45-runtime
-          adb devices -l > build/reports/phase45-runtime/adb-devices.txt 2>&1 || true
-          adb shell getprop > build/reports/phase45-runtime/device-properties.txt 2>&1 || true
-          adb logcat -d -v threadtime > build/reports/phase45-runtime/logcat.txt 2>&1 || true
+          timeout 60 adb devices -l > build/reports/phase45-runtime/adb-devices.txt 2>&1 || echo "adb devices timed out/failed" >> build/reports/phase45-runtime/adb-devices.txt
+          timeout 60 adb shell getprop > build/reports/phase45-runtime/device-properties.txt 2>&1 || echo "getprop timed out/failed" >> build/reports/phase45-runtime/device-properties.txt
+          timeout 90 adb logcat -d -v threadtime > build/reports/phase45-runtime/logcat.txt 2>&1 || echo "logcat timed out/failed" >> build/reports/phase45-runtime/logcat.txt
           find app/build/outputs -type f -name '*.apk' -print0 | xargs -0 -r sha256sum > build/reports/phase45-runtime/apk-sha256.txt
-          printf 'commit=%s\nrun_id=%s\napi=35\ntarget=aosp_atd\narch=x86_64\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" > build/reports/phase45-runtime/runtime-identity.txt
+          printf 'commit=%s\nrun_id=%s\napi=%s\ntarget=%s\narch=x86_64\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${{ matrix.api-level }}" "${{ matrix.target }}" > build/reports/phase45-runtime/runtime-identity.txt
 
       - name: Upload Android runtime evidence
         if: always()
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-offline-runtime-${{ github.run_id }}
+          name: android-offline-runtime-${{ matrix.api-level }}-${{ github.run_id }}
           if-no-files-found: warn
           path: |
             apps/android/app/build/reports/androidTests/

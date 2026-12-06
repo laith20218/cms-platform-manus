@@ -70,7 +70,7 @@ public sealed partial class OfflineHandlerSecurityTests
             ["Features:OfflineKeyReleaseImplemented"] = "true",
             ["Features:OfflinePackageIssuanceImplemented"] = "true"
         }).Build();
-        var handler = new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, lifecycle.Object, new Mock<ISecurityAuditWriter>().Object);
+        var handler = new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, lifecycle.Object, new Mock<ISecurityAuditWriter>().Object, new Mock<IPresignedUrlService>().Object);
 
         var result = await handler.Handle(new SyncOfflineAnswersCommand(
             student.Id, packageId, null,
@@ -109,7 +109,8 @@ public sealed partial class OfflineHandlerSecurityTests
             new Mock<ICacheService>().Object,
             OfflineEnabledConfiguration(),
             new Mock<IOfflinePackageLifecycleService>().Object,
-            new Mock<ISecurityAuditWriter>().Object);
+            new Mock<ISecurityAuditWriter>().Object,
+            new Mock<IPresignedUrlService>().Object);
 
         var result = await handler.Handle(new GetOfflinePackagesQuery(student.Id), CancellationToken.None);
 

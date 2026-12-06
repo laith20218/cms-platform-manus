@@ -61,7 +61,7 @@ public class OfflineSyncOwnershipTests
             ["Features:OfflinePackageIssuanceImplemented"] = "true"
         }).Build();
         var audit = new Mock<ISecurityAuditWriter>();
-        var handler = new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, new Mock<IOfflinePackageLifecycleService>().Object, audit.Object);
+        var handler = new OfflineHandlers(db, unitOfWork.Object, cache.Object, configuration, new Mock<IOfflinePackageLifecycleService>().Object, audit.Object, new Mock<IPresignedUrlService>().Object);
         return (handler, audit);
     }
 

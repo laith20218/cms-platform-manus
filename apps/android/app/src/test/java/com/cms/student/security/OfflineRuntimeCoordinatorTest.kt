@@ -17,6 +17,9 @@ class OfflineRuntimeCoordinatorTest {
     private val subjectId = UUID.fromString("22222222-2222-2222-2222-222222222222")
     private val questionId = UUID.fromString("33333333-3333-3333-3333-333333333333")
     private val optionId = UUID.fromString("44444444-4444-4444-4444-444444444444")
+    private val optionIdB = UUID.fromString("66666666-6666-4666-8666-666666666666")
+    private val matchingQuestionId = UUID.fromString("77777777-7777-4777-8777-777777777777")
+    private val essayQuestionId = UUID.fromString("88888888-8888-4888-8888-888888888888")
     private val packageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
     private val session = OfflineSession(userId, "test-access-token", "installation-a")
 
@@ -38,15 +41,77 @@ class OfflineRuntimeCoordinatorTest {
         assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
-    @Test fun `unknown revocation from network failure rejects continuation and sync`() {
+    @Test fun `network failure preserves the confirmed package, pending answers and answers network_failure`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+        fixture.statusFailure = true // airplane mode: no server verdict obtainable
+
+        // F2: the sync attempt reports the honest NETWORK failure — never 'revoked/forbidden'.
+        assertEquals(OfflineSyncDisposition.NETWORK_FAILURE, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue("the sync client must not be reached without a server verdict", fixture.syncRequests.isEmpty())
+        // F2: pending answers survive the failed attempt untouched.
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertNotNull("the envelope must survive a network failure", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `network failure no longer destroys offline continuation of a confirmed package`() {
+        // F2 regression: the pre-fix code overwrote the persisted ACTIVE status with
+        // UNKNOWN on every transport failure — airplane mode destroyed valid offline access.
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
         fixture.statusFailure = true
 
-        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
-        assertNull(fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1)))
+        assertFalse("refresh without a server verdict is not a confirmation", fixture.coordinator.refreshStatus(session, packageId))
+        assertNotNull(
+            "offline continuation must survive an unreachable refresh (previously denied)",
+            fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1))
+        )
+    }
+
+    @Test fun `a 401 status verdict answers auth_rejected and preserves answers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        fixture.statusRejectAuth = true // the server rejected the session — NOT a revocation
+
+        assertEquals(OfflineSyncDisposition.AUTH_REJECTED, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue(fixture.syncRequests.isEmpty())
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertNotNull(fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `a server-confirmed revocation answers forbidden and invalidates the envelope`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        fixture.active = false // the SERVER confirms the revocation
+
         assertEquals(OfflineSyncDisposition.FORBIDDEN, fixture.coordinator.sync(session, packageId).disposition)
+        assertTrue(fixture.syncRequests.isEmpty())
+        assertNull("a server-confirmed revocation invalidates the local envelope", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `a retry after connectivity restoration syncs the preserved answers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+
+        // Airplane mode …
+        fixture.statusFailure = true
+        assertEquals(OfflineSyncDisposition.NETWORK_FAILURE, fixture.coordinator.sync(session, packageId).disposition)
+
+        // … connectivity restored: the SAME pending answers sync on the retry.
+        fixture.statusFailure = false
+        assertEquals(OfflineSyncDisposition.SYNCED, fixture.coordinator.sync(session, packageId).disposition)
+        assertEquals(1, fixture.syncRequests.size)
+        assertEquals(questionId, fixture.syncRequests.single().answers.single().questionId)
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
     @Test fun `revoked response invalidates package and prevents opening or capture`() {
@@ -85,14 +150,169 @@ class OfflineRuntimeCoordinatorTest {
         assertNull(fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(60L * 60L * 24L)))
     }
 
-    private inner class Fixture(active: Boolean, enabled: Boolean = true, manifestValiditySeconds: Long = 600) {
+    // ------------------------------------------------------------------
+    // F3 — contentVersion 2 (camelCase, content-complete) + v1 legacy
+    // ------------------------------------------------------------------
+
+    @Test fun `a mixed-type v2 package parses with every content-complete field camelCase`() {
+        val fixture = Fixture(active = true, contentVersion = 2, plaintext = ::v2MixedQuestionJson)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+
+        val questions = fixture.coordinator.openOnline(session, packageId, subjectId)
+        assertNotNull(questions)
+        assertEquals(3, questions!!.size)
+
+        val mcq = questions[0]
+        assertEquals("Mcq", mcq.type)
+        assertEquals("<p>نص غني</p>", mcq.textHtml)
+        assertEquals(2024, mcq.year)
+        assertEquals("الفصل الأول", mcq.paragraphTag)
+        assertEquals("مرجع القلب", mcq.reference)
+        assertEquals("شرح عادي", mcq.explanation)
+        assertEquals("<p>شرح غني</p>", mcq.explanationHtml)
+        assertEquals("<b>خيار غني</b>", mcq.options[0].textHtml)
+        assertEquals("data:image/png;base64,BBBB", mcq.options[0].imageUrl)
+        assertEquals(1, mcq.images!!.size)
+        assertEquals("data:image/png;base64,iVBORw0KGgo", mcq.images!![0].imageUrl)
+        assertEquals("وصف بديل", mcq.images!![0].altText)
+        assertEquals("تعليق الصورة", mcq.images!![0].caption)
+        assertEquals(0, mcq.images!![0].sortOrder)
+        assertEquals(1, mcq.omittedImageCount)
+
+        val matching = questions[1]
+        assertEquals("Matching", matching.type)
+        assertTrue(matching.options.isEmpty())
+        assertEquals(2, matching.matching!!.prompts!!.size)
+        assertEquals(2, matching.matching!!.targets!!.size)
+        assertEquals("prompt-a", matching.matching!!.prompts!![0].text)
+        assertEquals(1, matching.matching!!.prompts!![0].sortOrder)
+        assertTrue(matching.matching!!.allowMultiMap)
+        assertEquals("digits", matching.matching!!.promptNumbering)
+        assertNull(matching.matching!!.targetNumbering)
+
+        val essay = questions[2]
+        assertEquals("Essay", essay.type)
+        assertTrue(essay.options.isEmpty())
+        assertNull(essay.matching)
+    }
+
+    @Test fun `a v1 legacy package with only the six camelCase fields still parses`() {
+        val fixture = Fixture(active = true) // contentVersion 1, legacy questionJson()
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+
+        val questions = fixture.coordinator.openOnline(session, packageId, subjectId)
+        assertNotNull(questions)
+        val question = questions!!.single()
+        assertEquals(questionId, question.id)
+        // Gson (no no-arg constructor on the model) leaves absent fields NULL — the
+        // consumers must be null-safe; omittedImageCount is a primitive (0 default).
+        assertNull(question.textHtml)
+        assertNull(question.year)
+        assertNull(question.paragraphTag)
+        assertNull(question.reference)
+        assertNull(question.explanation)
+        assertNull(question.explanationHtml)
+        assertNull(question.matching)
+        assertNull(question.images)
+        assertEquals(0, question.omittedImageCount)
+        assertNull(question.options[0].textHtml)
+        assertNull(question.options[0].imageUrl)
+    }
+
+    // ------------------------------------------------------------------
+    // F3 — per-type validation
+    // ------------------------------------------------------------------
+
+    @Test fun `a Matching question without a matching payload is rejected`() {
+        val fixture = Fixture(
+            active = true,
+            plaintext = { """[{"id":"$questionId","text":"صل العناصر","type":"Matching","difficulty":"Easy","tags":[],"options":[]}]""" }
+        )
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("Matching without prompts/targets must fail closed", fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    @Test fun `a Matching payload with a single target is rejected`() {
+        val fixture = Fixture(active = true, plaintext = { oneTargetMatchingJson() })
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    @Test fun `an Essay question without options is accepted`() {
+        val fixture = Fixture(active = true, plaintext = { essayJson() })
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        val questions = fixture.coordinator.openOnline(session, packageId, subjectId)
+        assertNotNull(questions)
+        assertEquals(essayQuestionId, questions!!.single().id)
+    }
+
+    @Test fun `an Mcq question with a single option is rejected`() {
+        val fixture = Fixture(
+            active = true,
+            plaintext = { """[{"id":"$questionId","text":"سؤال","type":"Mcq","difficulty":"Easy","tags":[],"options":[{"id":"$optionId","letter":"A","text":"وحيد"}]}]""" }
+        )
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("One option is never a valid choice set", fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    @Test fun `a blank-option Mcq question is rejected`() {
+        val fixture = Fixture(
+            active = true,
+            plaintext = {
+                """[{"id":"$questionId","text":"سؤال","type":"Mcq","difficulty":"Easy","tags":[],""" +
+                    """"options":[{"id":"$optionId","letter":"A","text":""},{"id":"$optionIdB","letter":"B","text":"خيار"}]}]"""
+            }
+        )
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    // ------------------------------------------------------------------
+    // F3 — contentVersion compatibility guard
+    // ------------------------------------------------------------------
+
+    @Test fun `a contentVersion 3 manifest is rejected as an unsupported content contract`() {
+        val fixture = Fixture(active = true, contentVersion = 3)
+        assertNull("A manifest this build cannot parse must fail closed at download", fixture.coordinator.download(session, subjectId))
+    }
+
+    @Test fun `an already-stored contentVersion 3 package refuses to open or continue`() {
+        val fixture = Fixture(active = true)
+        // A v3 record that predates this build's download guard must fail closed at
+        // BOTH open paths (decryptAndParse re-checks the stored manifest version).
+        fixture.store.saveEnvelope(envelope(contentVersion = 3), session.studentId, session.installationId)
+        fixture.store.updateConfirmedStatus(packageId, RevocationStatus.ACTIVE, now, session.studentId, session.installationId)
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertNull(fixture.coordinator.continueOffline(session, packageId, subjectId))
+    }
+
+    @Test fun `a contentVersion 2 manifest downloads and opens`() {
+        val fixture = Fixture(active = true, contentVersion = 2)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    private inner class Fixture(
+        active: Boolean,
+        enabled: Boolean = true,
+        manifestValiditySeconds: Long = 600,
+        contentVersion: Int = 1,
+        plaintext: () -> String = ::questionJson
+    ) {
         var active = active
         var statusFailure = false
+        var statusRejectAuth = false
         var downloadCalls = 0
         val store = InMemoryStore()
         val syncRequests = mutableListOf<OfflineSyncRequest>()
         private val cache = CachedOfflineRevocationStatusProvider()
-        private val envelope = envelope(validitySeconds = manifestValiditySeconds)
+        /** F12 — the trusted clock anchored at this fixture's `now` (elapsed frozen). */
+        private val trustedClock = TrustedClock(
+            FakeTrustedClockAnchorStore(),
+            wallClock = { now },
+            elapsedRealtime = { 0L }
+        ).apply { anchor(now) }
+        private val envelope = envelope(validitySeconds = manifestValiditySeconds, contentVersion = contentVersion)
         private val client = object : IOfflinePackageClient, ISyncClient {
             override fun issueEntitlement(session: OfflineSession) = "entitlement"
             override fun download(session: OfflineSession, entitlementToken: String, request: OfflinePackageRequest, devicePublicKeySpkiBase64: String): OfflinePackageEnvelope {
@@ -105,10 +325,11 @@ class OfflineRuntimeCoordinatorTest {
             }
         }
         private val statusApi = OfflinePackageStatusApi { id, _ ->
-            if (statusFailure) throw IllegalStateException("network unavailable")
+            if (statusFailure) throw OfflineTransportException(message = "network unavailable")
+            if (statusRejectAuth) throw OfflineTransportException(401, message = "unauthorized")
             OfflinePackageStatus(id, if (this.active) "active" else "revoked", now.plusSeconds(600), if (this.active) null else now, now)
         }
-        private val decryptor = IOfflinePackageDecryptor { _, _, _, _, _ -> questionJson().toByteArray(StandardCharsets.UTF_8) }
+        private val decryptor = IOfflinePackageDecryptor { _, _, _, _, _ -> plaintext().toByteArray(StandardCharsets.UTF_8) }
         val coordinator = OfflineRuntimeCoordinator(
             trustConfiguration = OfflineTrustConfiguration(enabled, "test-public-key", "test-alias"),
             verifier = decryptor,
@@ -117,6 +338,7 @@ class OfflineRuntimeCoordinatorTest {
             packageStore = store,
             revocationCache = cache,
             revocationRefresher = OfflineRevocationRefresher(statusApi, cache),
+            trustedClock = trustedClock,
             publicKeyProvider = { "test-device-public-key" }
         )
     }
@@ -145,7 +367,12 @@ class OfflineRuntimeCoordinatorTest {
             if (current.envelope.manifest.userId != userId || current.envelope.manifest.installationId != installationId ||
                 current.lastConfirmedStatus != RevocationStatus.ACTIVE || answer.questionId !in current.questionIds ||
                 !current.envelope.manifest.expiresAt.isAfter(Instant.now())) return false
-            records[answer.packageId] = current.copy(answers = current.answers + answer)
+            // F4 LATEST-WINS — the fake mirrors the encrypted store's merge
+            // semantics (same pure ops), so the coordinator tests exercise the
+            // real dedup/replace contract.
+            records[answer.packageId] = current.copy(
+                answers = OfflineAnswerListOps.mergeAnswerDraft(current.answers, answer)
+            )
             return true
         }
         override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> =
@@ -154,6 +381,17 @@ class OfflineRuntimeCoordinatorTest {
             val current = records[packageId] ?: return
             val ids = localAttemptIds.toSet()
             records[packageId] = current.copy(answers = current.answers.map { if (it.localAttemptId in ids) it.copy(synced = true) else it })
+        }
+        /** F4 — removes ONLY the acknowledged answers; rejected/ambiguous stay pending. */
+        override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) {
+            if (accepted.isEmpty()) return
+            accepted.groupBy(OfflineAnswer::packageId).forEach { (packageId, acknowledged) ->
+                val current = records[packageId]?.takeIf {
+                    it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
+                } ?: return@forEach
+                val remaining = OfflineAnswerListOps.removeAcknowledged(current.answers, acknowledged)
+                records[packageId] = current.copy(answers = remaining)
+            }
         }
         override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
             val current = records[packageId] ?: return
@@ -171,10 +409,45 @@ class OfflineRuntimeCoordinatorTest {
             private set
     }
 
-    private fun envelope(validitySeconds: Long = 600) = OfflinePackageEnvelope(
-        OfflinePackageManifest(packageId, userId, session.installationId, 1, listOf(subjectId), now.minusSeconds(10), now.plusSeconds(validitySeconds), "nonce", "aad", "signature"),
+    private fun envelope(validitySeconds: Long = 600, contentVersion: Int = 1) = OfflinePackageEnvelope(
+        OfflinePackageManifest(packageId, userId, session.installationId, contentVersion, listOf(subjectId), now.minusSeconds(10), now.plusSeconds(validitySeconds), "nonce", "aad", "signature"),
         "ciphertext", "tag", "wrapped", "receipt"
     )
 
-    private fun questionJson() = """[{"id":"$questionId","text":"سؤال حقيقي من حزمة مفكوكة","type":"SingleChoice","difficulty":"Easy","tags":["phase45"],"options":[{"id":"$optionId","letter":"A","text":"خيار"}]}]"""
+    /** The v1 legacy shape: exactly the six camelCase fields, one choice (two options). */
+    private fun questionJson() =
+        """[{"id":"$questionId","text":"سؤال حقيقي من حزمة مفكوكة","type":"SingleChoice","difficulty":"Easy","tags":["phase45"],"options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}]}]"""
+
+    /** F3 — the contentVersion 2 shape: every field of the frozen camelCase contract, three question types. */
+    private fun v2MixedQuestionJson() = """[
+        {"id":"$questionId","text":"سؤال غني","textHtml":"<p>نص غني</p>","type":"Mcq","difficulty":"Hard","year":2024,
+         "tags":["cardiology"],"paragraphTag":"الفصل الأول","reference":"مرجع القلب",
+         "explanation":"شرح عادي","explanationHtml":"<p>شرح غني</p>","matching":null,
+         "options":[{"id":"$optionId","letter":"A","text":"خيار أول","textHtml":"<b>خيار غني</b>","imageUrl":"data:image/png;base64,BBBB"},
+                    {"id":"$optionIdB","letter":"B","text":"خيار ثانٍ","textHtml":null,"imageUrl":null}],
+         "images":[{"id":"99999999-9999-4999-8999-999999999999","imageUrl":"data:image/png;base64,iVBORw0KGgo","altText":"وصف بديل","caption":"تعليق الصورة","sortOrder":0}],
+         "omittedImageCount":1},
+        {"id":"$matchingQuestionId","text":"صل كل عنصر بزوج","textHtml":null,"type":"Matching","difficulty":"Easy","year":null,
+         "tags":[],"paragraphTag":null,"reference":null,"explanation":"","explanationHtml":null,
+         "matching":{"prompts":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","text":"prompt-a","sortOrder":1},
+                            {"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2","text":"prompt-b","sortOrder":2}],
+                  "targets":[{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1","text":"target-x","sortOrder":1},
+                            {"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2","text":"target-y","sortOrder":2}],
+                  "allowMultiMap":true,"promptNumbering":"digits","targetNumbering":null},
+         "options":[],"images":[],"omittedImageCount":0},
+        {"id":"$essayQuestionId","text":"اكتب مقالاً عن...","textHtml":null,"type":"Essay","difficulty":"Medium","year":null,
+         "tags":[],"paragraphTag":null,"reference":null,"explanation":"شرح المقال","explanationHtml":null,"matching":null,
+         "options":[],"images":[],"omittedImageCount":0}
+    ]"""
+
+    private fun oneTargetMatchingJson() =
+        """[{"id":"$matchingQuestionId","text":"صل","type":"Matching","difficulty":"Easy","tags":[],
+            "matching":{"prompts":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","text":"p1","sortOrder":0},
+                              {"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2","text":"p2","sortOrder":1}],
+                     "targets":[{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1","text":"t1","sortOrder":0}],
+                     "allowMultiMap":false,"promptNumbering":null,"targetNumbering":null},
+            "options":[],"images":[],"omittedImageCount":0}]"""
+
+    private fun essayJson() =
+        """[{"id":"$essayQuestionId","text":"اكتب مقالاً","type":"Essay","difficulty":"Hard","tags":[],"options":[],"images":[],"omittedImageCount":0}]"""
 }

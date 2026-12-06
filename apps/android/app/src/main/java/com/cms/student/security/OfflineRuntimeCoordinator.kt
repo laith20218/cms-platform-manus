@@ -18,28 +18,71 @@ class OfflineRuntimeCoordinator(
     private val packageStore: IOfflinePackageStore,
     private val revocationCache: CachedOfflineRevocationStatusProvider,
     private val revocationRefresher: OfflineRevocationRefresher,
+    private val trustedClock: TrustedClock,
     private val publicKeyProvider: () -> String
 ) {
     private val gson = Gson()
 
     /**
+     * F12 — trusted 'now' for every expiry/freshness decision, or null when the
+     * server-anchored clock is UNCERTAIN (never anchored, or the device wall
+     * clock contradicts the persisted anchor beyond the ±301 s tolerance).
+     * Every caller DENIES on null — a device clock set backwards must never keep
+     * an expired package open, and an unknown server time must never authorize
+     * anything. The raw wall clock (`Instant.now()`) is never a fallback here.
+     */
+    private fun trustedNow(): Instant? = trustedClock.now()
+
+    /**
      * Authenticated online download. A server-confirmed active status is required before the
      * package can be opened. Envelope persistence is encrypted and initially UNKNOWN.
+     *
+     * F2 (recon fix): a refresh that could not obtain a server verdict during the
+     * download flow rethrows the transport failure (instead of a silent null) so the
+     * caller can surface the honest network/auth code.
+     *
+     * F8 (recon fix): [subjectId] is nullable for EXAM-ONLY requests — the server
+     * derives the subject from the (published) exam and validates it; the manifest
+     * must then still carry a non-empty subject scope (fail-closed), while the
+     * per-subject membership check only applies when the caller KNEW a subject.
      */
-    fun download(session: OfflineSession, subjectId: UUID, examId: UUID? = null): UUID? {
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val entitlement = packageClient.issueEntitlement(session)
         val request = OfflinePackageRequest(subjectId, examId, UUID.randomUUID().toString())
         val envelope = packageClient.download(session, entitlement, request, publicKeyProvider())
-        if (!manifestMatches(envelope.manifest, session, subjectId)) return null
+        // F12: the download interactions above just re-anchored the trusted
+        // clock (production wires the anchor into every HTTPS response) — an
+        // uncertain clock here fails the download closed.
+        val now = trustedNow() ?: return null
+        if (!manifestMatches(envelope.manifest, session, subjectId, now)) return null
         packageStore.saveEnvelope(envelope, session.studentId, session.installationId)
-        if (!refreshStatus(session, envelope.manifest.packageId)) return null
+        when (val refresh = refreshStatusInternal(session, envelope.manifest.packageId, now)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+            is OfflineRevocationRefresher.Outcome.Stale ->
+                throwStaleDownload(envelope.manifest.packageId, session)
+            is OfflineRevocationRefresher.Outcome.Unreachable -> {
+                // No server verdict — the download cannot complete, but the failure
+                // must surface honestly (network/auth), never as a silent rejection.
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                throw OfflineTransportException(refresh.statusCode, message = "Offline package status could not be confirmed")
+            }
+        }
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, Instant.now()) == null) {
+        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now) == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
         }
         return envelope.manifest.packageId
+    }
+
+    /** F12 (integrated): a stale status confirmation also fails the download honestly. */
+    private fun throwStaleDownload(packageId: UUID, session: OfflineSession): Nothing {
+        packageStore.invalidate(packageId, session.studentId, session.installationId)
+        throw OfflineTransportException(null, message = "Offline package status confirmation is stale")
     }
 
     /** Online package opening forces a fresh status confirmation before decrypting. */
@@ -58,12 +101,15 @@ class OfflineRuntimeCoordinator(
      * next online contact (openOnline / sync always force a fresh status check).
      * UNKNOWN, REVOKED, expired, mismatched, or stale packages are rejected.
      */
-    fun continueOffline(session: OfflineSession, packageId: UUID, subjectId: UUID, now: Instant = Instant.now()): List<OfflineQuestion>? {
+    fun continueOffline(session: OfflineSession, packageId: UUID, subjectId: UUID, now: Instant? = null): List<OfflineQuestion>? {
+        // F12: explicit `now` (tests / deterministic callers) wins; otherwise
+        // the TRUSTED clock — an uncertain clock denies continuation closed.
+        val effectiveNow = now ?: trustedNow() ?: return null
         val stored = packageStore.load(packageId, session.studentId, session.installationId) ?: return null
         val confirmedAt = stored.lastConfirmedAt ?: return null
         if (
             stored.lastConfirmedStatus != RevocationStatus.ACTIVE ||
-            !stored.envelope.manifest.expiresAt.isAfter(now)
+            !stored.envelope.manifest.expiresAt.isAfter(effectiveNow)
         ) return null
         revocationCache.applyConfirmedStatus(packageId, RevocationStatus.ACTIVE)
         return decryptAndParse(session, packageId, subjectId)
@@ -76,56 +122,183 @@ class OfflineRuntimeCoordinator(
         questionId: UUID,
         selectedOptionId: UUID,
         durationSeconds: Int,
-        answeredAt: Instant = Instant.now()
+        /** F12 (L3): null → stamped with the TRUSTED clock at capture time (never raw wall). */
+        answeredAt: Instant? = null
     ): Boolean {
         if (durationSeconds < 0) return false
-        return packageStore.recordAnswer(
-            OfflineAnswer(
-                localAttemptId = UUID.randomUUID(),
-                packageId = packageId,
-                questionId = questionId,
-                selectedOptionId = selectedOptionId,
-                answeredAt = answeredAt,
-                durationSeconds = durationSeconds,
-                installationId = session.installationId
-            ),
-            session.studentId,
-            session.installationId
+        return captureStructuredAnswer(
+            session, packageId, questionId, durationSeconds, answeredAt,
+            singleOptionId = selectedOptionId
         )
+    }
+
+    /**
+     * F4 — captures one STRUCTURED answer draft (single option / option-id SET /
+     * matching pairs / essay text — exactly one shape per capture). LATEST-WINS: the
+     * attempt identity of the question's current PENDING answer is REUSED, so a
+     * re-answer of the same question replaces its draft under the SAME attemptKey
+     * (the store merges on it); only a question with no pending draft (never
+     * answered, or the previous attempt already acknowledged) generates a NEW
+     * localAttemptId — an intentional retake with a fresh attempt identity.
+     * On app death mid-sync nothing is lost: the draft is persisted (encrypted)
+     * BEFORE any sync request, and only an explicit per-answer acknowledgment
+     * removes it.
+     */
+    fun captureStructuredAnswer(
+        session: OfflineSession,
+        packageId: UUID,
+        questionId: UUID,
+        durationSeconds: Int,
+        /** F12 (L3): null → stamped with the TRUSTED clock at capture time (never raw wall). */
+        answeredAt: Instant? = null,
+        singleOptionId: UUID? = null,
+        selectedOptionIds: List<UUID>? = null,
+        matchingPairs: List<OfflineAnswerPair>? = null,
+        essayText: String? = null
+    ): Boolean {
+        if (durationSeconds < 0) return false
+        // F12 remediation (M1/L3): capture consumes TRUSTED time. An uncertain
+        // clock (never anchored, or the wall clock contradicting the persisted
+        // anchor beyond ±301 s) DENIES capture — fail closed, never a wall-clock
+        // stamp that the server would reject as future-dated or that a rewound
+        // clock could sneak past the expiry window.
+        val trustedNow = trustedClock.now() ?: return false
+        val stampedAnsweredAt = answeredAt ?: trustedNow
+        val cappedEssay = essayText?.trim()?.takeIf(String::isNotBlank)?.take(OfflineAnswerLimits.MAX_ESSAY_TEXT_LENGTH)
+        val draft = OfflineAnswer(
+            localAttemptId = pendingAttemptId(session, packageId, questionId),
+            packageId = packageId,
+            questionId = questionId,
+            selectedOptionId = singleOptionId,
+            answeredAt = stampedAnsweredAt,
+            durationSeconds = durationSeconds,
+            installationId = session.installationId,
+            selectedOptionIds = selectedOptionIds?.takeIf { it.isNotEmpty() }?.distinct(),
+            matchingPairs = matchingPairs?.takeIf { it.isNotEmpty() },
+            essayText = cappedEssay
+        )
+        if (!draft.hasPayload()) return false
+        return packageStore.recordAnswer(draft, session.studentId, session.installationId)
+    }
+
+    /** The stable attempt identity for the question's current PENDING answer, or a fresh retake id. */
+    private fun pendingAttemptId(session: OfflineSession, packageId: UUID, questionId: UUID): UUID {
+        val existing = runCatching {
+            packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+        }.getOrNull()
+        return existing?.firstOrNull { it.questionId == questionId }?.localAttemptId ?: UUID.randomUUID()
     }
 
     /** Returns encrypted-store answers for Activity recreation; the caller receives no plaintext package key. */
     fun pendingAnswers(session: OfflineSession, packageId: UUID): List<OfflineAnswer> =
         packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
 
-    /** Refreshes revocation before any online sync and uses a stable per-batch idempotency key. */
+    /**
+     * F4 — reliable acknowledgments: refreshes revocation first, delivers EVERY
+     * pending answer with its per-type payload + attemptKey, then removes ONLY
+     * the answers the server explicitly acknowledged (AnswerResults, submission
+     * order). A network failure keeps everything pending; a partial
+     * acknowledgment keeps the rejected answers retryable (a retry redelivers
+     * them under the SAME attemptKey — the server acks idempotently).
+     *
+     * F2 (recon fix): the sync disposition is HONEST about WHY it could not run —
+     * server-confirmed revocation/expiry -> FORBIDDEN; server-confirmed denial
+     * (403) -> FORBIDDEN; rejected session (401) -> AUTH_REJECTED; no server
+     * verdict (transport) -> NETWORK_FAILURE. Every non-SYNCED path PRESERVES
+     * the encrypted pending answers — a failed sync never destroys or marks them.
+     */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
-        if (!refreshStatus(session, packageId)) return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+        // F12: trusted time only — an UNCERTAIN clock is an honest no-verdict:
+        // answers stay pending and the retry re-anchors on the server response.
+        val now = trustedNow() ?: return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
+        when (val refresh = refreshStatusInternal(session, packageId, now)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
+                return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+            }
+            is OfflineRevocationRefresher.Outcome.Stale ->
+                // A stale verdict is no verdict: keep every pending answer and retry.
+                return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
+            is OfflineRevocationRefresher.Outcome.Unreachable -> when (refresh.statusCode) {
+                401 -> return OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
+                403 -> return OfflineSyncOutcome(OfflineSyncDisposition.FORBIDDEN)
+                null -> return OfflineSyncOutcome(OfflineSyncDisposition.NETWORK_FAILURE)
+                else -> return OfflineSyncOutcome(OfflineSyncDisposition.RETRYABLE_FAILURE)
+            }
+        }
         val answers = packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
         if (answers.isEmpty()) return OfflineSyncOutcome(OfflineSyncDisposition.NO_PENDING_ANSWERS)
         val idempotencyKey = stableSyncIdempotencyKey(packageId, answers)
         return try {
             val result = syncClient.sync(session, OfflineSyncRequest(packageId, examSessionId, idempotencyKey, answers))
-            packageStore.markAnswersSynced(packageId, answers.map(OfflineAnswer::localAttemptId), session.studentId, session.installationId)
+            packageStore.acknowledgeAnswers(acceptedAnswers(answers, result), session.studentId, session.installationId)
             OfflineSyncOutcome(OfflineSyncDisposition.SYNCED, result)
         } catch (error: OfflineTransportException) {
             OfflineSyncOutcome(error.toSyncDisposition())
         }
     }
 
-    /** Returns false and invalidates local envelope on revoke, expiry, mismatch, or transport error. */
-    fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant = Instant.now()): Boolean {
-        val active = revocationRefresher.refresh(packageId, session.installationId, now)
-        val state = revocationCache.status(packageId)
-        packageStore.updateConfirmedStatus(packageId, state, if (active) now else null, session.studentId, session.installationId)
-        if (!active && state == RevocationStatus.REVOKED) packageStore.invalidate(packageId, session.studentId, session.installationId)
-        return active
+    /**
+     * Maps the per-answer acknowledgments back onto the submitted answers. The F4
+     * server returns one entry per answer IN SUBMISSION ORDER; an entry is honored
+     * only when its questionId matches the answer at that position (defensive — a
+     * mismatched or missing entry keeps the answer pending, never drops it
+     * unacknowledged). A pre-F4 server sends no AnswerResults at all: fall back to
+     * the legacy all-or-nothing contract (ack everything only when nothing failed —
+     * redelivery of already-persisted answers is idempotent server-side).
+     */
+    internal fun acceptedAnswers(answers: List<OfflineAnswer>, result: OfflineSyncResult): List<OfflineAnswer> {
+        val results = result.answerResults ?: return if (result.failedCount == 0) answers else emptyList()
+        if (results.isEmpty()) return emptyList()
+        return answers.filterIndexed { index, answer ->
+            val acknowledgment = results.getOrNull(index)
+            acknowledgment != null && acknowledgment.accepted && acknowledgment.questionId == answer.questionId
+        }
+    }
+
+    /**
+     * Returns false and invalidates the local envelope on a server-confirmed
+     * revocation. F2 (recon fix): the persisted revocation state is only
+     * overwritten by SERVER-CONFIRMED verdicts — an unreachable refresh never
+     * trashes a previously-confirmed ACTIVE package (airplane mode must not
+     * destroy offline continuation). F12: trusted time only — an UNCERTAIN clock
+     * (null) fails closed without touching persisted state, and the raw wall
+     * clock is never consulted.
+     */
+    fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant? = null): Boolean {
+        val effectiveNow = now ?: trustedNow() ?: return false
+        val outcome = refreshStatusInternal(session, packageId, effectiveNow)
+        return outcome is OfflineRevocationRefresher.Outcome.Confirmed && outcome.active
+    }
+
+    /** The typed refresh engine shared by download/open/sync — see [refreshStatus]. */
+    private fun refreshStatusInternal(session: OfflineSession, packageId: UUID, now: Instant): OfflineRevocationRefresher.Outcome {
+        val outcome = revocationRefresher.refresh(packageId, session.installationId, now)
+        when (outcome) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> {
+                val state = if (outcome.active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED
+                packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
+                if (!outcome.active) packageStore.invalidate(packageId, session.studentId, session.installationId)
+            }
+            is OfflineRevocationRefresher.Outcome.Stale -> {
+                // F12 (integrated): the server answered but the verdict failed the
+                // freshness window — degrade the persisted confirmation to UNKNOWN so
+                // offline continuation fails closed, WITHOUT invalidating the envelope
+                // (this is not a revocation; a fresh confirmation can re-activate it).
+                packageStore.updateConfirmedStatus(packageId, RevocationStatus.UNKNOWN, null, session.studentId, session.installationId)
+            }
+            is OfflineRevocationRefresher.Outcome.Unreachable -> {
+                // No server verdict (transport): keep the persisted confirmation untouched —
+                // a transport failure must never look like (or cause) a revocation (F2).
+            }
+        }
+        return outcome
     }
 
     private fun decryptAndParse(session: OfflineSession, packageId: UUID, subjectId: UUID): List<OfflineQuestion>? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val stored = packageStore.load(packageId, session.studentId, session.installationId) ?: return null
-        val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, Instant.now()) ?: return null
+        if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
+        val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, trustedNow() ?: return null) ?: return null
         try {
             val questions: List<OfflineQuestion> = gson.fromJson(
                 plaintext.toString(StandardCharsets.UTF_8),
@@ -144,22 +317,62 @@ class OfflineRuntimeCoordinator(
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =
         if (trustConfiguration.offlineEnabled) verifier else null
 
-    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID): Boolean =
+    private fun manifestMatches(manifest: OfflinePackageManifest, session: OfflineSession, subjectId: UUID?, now: Instant): Boolean =
         manifest.userId == session.studentId &&
             manifest.installationId == session.installationId &&
-            manifest.contentVersion >= 1 &&
-            subjectId in manifest.allowedSubjects &&
-            manifest.expiresAt.isAfter(Instant.now())
+            supportedContentVersion(manifest.contentVersion) &&
+            // F8: an exam-only request (caller-known subject == null) still requires a
+            // server-derived, non-empty subject scope on the manifest; the strict
+            // membership check stays for every caller that knew a subject.
+            (if (subjectId == null) manifest.allowedSubjects.isNotEmpty() else subjectId in manifest.allowedSubjects) &&
+            // F12: trusted time only — never the raw wall clock.
+            manifest.expiresAt.isAfter(now)
 
+    /** F3 — package content contract versions this build can parse: v1 legacy and v2 content-complete. */
+    private fun supportedContentVersion(contentVersion: Int): Boolean =
+        contentVersion in 1..MAX_SUPPORTED_CONTENT_VERSION
+
+    /**
+     * F3 — per-type validation. The old rule (every question needs options) wrongly
+     * excluded option-less Matching and Essay questions. Now:
+     *  - text non-blank ALWAYS;
+     *  - Mcq/TrueFalse/MultipleSelect/Ordering/Clinical/ImageBased/Interactive (and any
+     *    unknown/legacy type name, fail-closed) need at least two options with distinct
+     *    ids and non-blank letter+text (as before, plus the >=2 floor);
+     *  - Matching needs a matching payload with >=2 prompts and >=2 targets — options
+     *    may be empty (targets are the answer surface);
+     *  - Essay needs no options (free-text capture).
+     */
     private fun validQuestions(questions: List<OfflineQuestion>): Boolean =
         questions.isNotEmpty() &&
             questions.map(OfflineQuestion::id).distinct().size == questions.size &&
-            questions.all { question ->
-                question.text.isNotBlank() &&
-                    question.options.isNotEmpty() &&
-                    question.options.map(OfflineQuestionOption::id).distinct().size == question.options.size &&
-                    question.options.all { it.letter.isNotBlank() && it.text.isNotBlank() }
-            }
+            questions.all(::validQuestion)
+
+    private fun validQuestion(question: OfflineQuestion): Boolean {
+        if (question.text.isBlank()) return false
+        return when (question.type) {
+            OfflineQuestionTypes.MATCHING -> validMatchingPayload(question.matching)
+            OfflineQuestionTypes.ESSAY -> true
+            else -> validOptions(question.options)
+        }
+    }
+
+    private fun validOptions(options: List<OfflineQuestionOption>): Boolean =
+        options.size >= 2 &&
+            options.map(OfflineQuestionOption::id).distinct().size == options.size &&
+            options.all { it.letter.isNotBlank() && it.text.isNotBlank() }
+
+    private fun validMatchingPayload(matching: OfflineMatchingPayload?): Boolean {
+        if (matching == null) return false
+        val prompts = matching.prompts.orEmpty()
+        val targets = matching.targets.orEmpty()
+        return prompts.size >= 2 &&
+            targets.size >= 2 &&
+            prompts.map(OfflineMatchingItem::id).distinct().size == prompts.size &&
+            targets.map(OfflineMatchingItem::id).distinct().size == targets.size &&
+            prompts.all { it.text.isNotBlank() } &&
+            targets.all { it.text.isNotBlank() }
+    }
 
     private fun stableSyncIdempotencyKey(packageId: UUID, answers: List<OfflineAnswer>): String {
         val material = buildString {
@@ -176,5 +389,17 @@ class OfflineRuntimeCoordinator(
         429 -> OfflineSyncDisposition.RATE_LIMITED
         null -> OfflineSyncDisposition.NETWORK_FAILURE
         else -> OfflineSyncDisposition.RETRYABLE_FAILURE
+    }
+
+    companion object {
+        /**
+         * F3 — the highest offline package content contract this build understands.
+         * contentVersion 1 = the legacy six-field payload, 2 = the content-complete
+         * payload (rich text, explanations, matching, inlined images). A manifest
+         * carrying a NEWER version fails closed at download AND at open: this build
+         * cannot parse its questions, and the exam surfaces report the honest
+         * `unsupported_version` outcome instead of a decrypt/parse denial.
+         */
+        const val MAX_SUPPORTED_CONTENT_VERSION = 2
     }
 }

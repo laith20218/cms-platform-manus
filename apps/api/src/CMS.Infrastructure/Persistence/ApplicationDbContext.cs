@@ -275,6 +275,13 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext, IDataProte
         modelBuilder.Entity<AttemptLog>(entity =>
         {
             entity.HasIndex(x => new { x.ExamSessionId, x.QuestionId }).IsUnique().HasFilter("exam_session_id IS NOT NULL");
+            // F4 — idempotent-redelivery lookup key (student + AttemptKey).
+            // UNIQUE (partial): legacy rows and pre-F4 clients carry NULL keys,
+            // which PostgreSQL's partial index excludes — but any two rows that
+            // DO carry the same key for one student are a duplicate redelivery,
+            // and the database itself now rejects the second grade (the F4
+            // audit's H1: check-then-act dedup raced under concurrent syncs).
+            entity.HasIndex(x => new { x.StudentId, x.AttemptKey }).IsUnique().HasFilter("attempt_key IS NOT NULL");
             entity.HasOne(x => x.ExamSessionQuestion).WithMany().HasForeignKey(x => x.ExamSessionQuestionId).OnDelete(DeleteBehavior.Restrict);
         });
 

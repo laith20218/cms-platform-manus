@@ -21,7 +21,6 @@ import com.cms.student.security.OfflineSyncOutcome
 import com.cms.student.shell.ShellError
 import com.cms.student.shell.ShellUrlPolicy
 import com.cms.student.shell.WebViewHost
-import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -90,7 +89,25 @@ class OfflineExamWebActivity : AppCompatActivity() {
                     ?: OfflineSyncOutcome(OfflineSyncDisposition.AUTH_REJECTED)
             },
             executor = executor,
-            clock = Instant::now
+            // F12 — the pre-gate expiry check consumes TRUSTED time only; an
+            // uncertain clock (never anchored / wall clock jumped beyond the
+            // ±301 s tolerance) denies with the honest denied_clock code.
+            clock = { app.trustedClock().now() },
+            // F4 — the structured per-type capture (single option / option SET /
+            // matching pairs / essay text) over the same runtime facade.
+            structuredCapture = { pkg, question, capture, duration ->
+                binding?.runtime?.let {
+                    runCatching {
+                        it.captureStructuredAnswer(
+                            pkg, question, duration,
+                            singleOptionId = capture.singleOptionId,
+                            selectedOptionIds = capture.selectedOptionIds,
+                            matchingPairs = capture.matchingPairs,
+                            essayText = capture.essayText
+                        )
+                    }.getOrDefault(false)
+                } ?: false
+            }
         )
         runner.start()
 
@@ -105,7 +122,11 @@ class OfflineExamWebActivity : AppCompatActivity() {
                     runner.captureAnswer(questionId, optionId, durationSeconds)
                 },
                 submitRequest = { runner.requestSubmit() },
-                syncStatus = { runner.syncStatus() }
+                syncStatus = { runner.syncStatus() },
+                structuredAnswerCapture = { questionId, capture, durationSeconds ->
+                    runner.captureStructured(questionId, capture, durationSeconds)
+                },
+                syncAck = { runner.syncAck() }
             )
         )
 

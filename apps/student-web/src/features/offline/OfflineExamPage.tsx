@@ -1,22 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { toast } from 'sonner';
-import { AlertTriangle, Clock, CloudOff, Flag, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, BookOpen, CheckCircle2, Clock, CloudOff, Flag, ImageOff, Loader2, XCircle } from 'lucide-react';
 import { QuestionRow, type QuestionRowData } from '@/components/QuestionRow';
+import { isMatchingType } from '@/features/questions/services/matching';
 // D-24 parity — the submit confirm rides the shared Radix CenteredDialog
 // (focus-trapped + ESC), exactly like the online ExamPage.
 import { CenteredDialog } from '@/components/ui/Overlays';
 import {
   captureOfflineAnswer,
+  captureOfflineStructuredAnswer,
   getOfflineExamPayload,
+  getOfflineExamSyncAck,
   getOfflineExamSyncStatus,
   isOfflineExamBridgeActive,
   OFFLINE_EXAM_MAX_DURATION_SECONDS,
   OFFLINE_EXAM_SYNC_MESSAGES,
   submitOfflineExam,
+  type OfflineExamAnswerAck,
   type OfflineExamPayload,
   type OfflineExamQuestionPayload,
+  type OfflineStructuredAnswerPayload,
 } from '@/utils/native-offline-exam';
 import { formatDate } from '@/utils';
 
@@ -30,14 +35,21 @@ import { formatDate } from '@/utils';
  *                 payload; the native runner resolves openOnline/continueOffline.
  *  - 'denied'   → the honest Arabic message per deny code (denied_session /
  *                 denied_package / absent / default).
- *  - 'ready'    → the exam: pendingAnswers restore the selection map, selections
- *                 capture through the encrypted store (deny → revert + toast),
- *                 submit enqueues the package sync and polls its status.
+ *  - 'ready'    → the exam: pendingAnswers restore the per-type draft maps,
+ *                 every capture rides the F4 structured contract (single /
+ *                 set / pairs / essay — latest-wins, never a duplicate), submit
+ *                 enqueues the package sync, polls its status, then surfaces
+ *                 the PER-ANSWER acknowledgments (accepted / rejected + reason).
  *  - 'browser'  → no bridge: this page works only inside the Android exam
  *                 webview after downloading a question package.
  *
  * Memory only: NOTHING is written to localStorage/sessionStorage — answers
  * live in the encrypted native store, restored via pendingAnswers.
+ *
+ * F4 (2026-12) — on an OLDER build (a bridge without the structured methods)
+ * every capture degrades to the legacy single-option path: MultipleSelect
+ * records its first element, وصل its first target, essays stay page-state
+ * drafts — the same honest pre-F4 behavior, never a fake capture.
  */
 
 type Phase = 'loading' | 'timeout' | 'denied' | 'ready' | 'browser';
@@ -53,6 +65,8 @@ const SYNC_TIMEOUT_MS = 60_000;
 const DENY_MESSAGES: Record<string, string> = {
   denied_session: 'الجلسة غير متاحة؛ لا يمكن فتح محتوى Offline محمي.',
   denied_package: 'تم رفض الحزمة أو انتهت نافذة الاستخدام المسموح بها.',
+  denied_clock: 'تعذّر التحقق من نافذة صلاحية الحزمة (الوقت غير الموثوق).',
+  unsupported_version: 'إصدار حزمة غير مدعوم — حدّث التطبيق.',
   absent: 'لا توجد حزمة محفوظة بهذا المعرف.',
 };
 
@@ -61,6 +75,35 @@ const BROWSER_MESSAGE = 'هذه الصفحة تعمل داخل تطبيق أند
 const CAPTURE_DENY_MESSAGE = 'تعذر حفظ الإجابة لأن الحزمة لم تعد صالحة.';
 const SYNC_FALLBACK_MESSAGE = 'تعذّر تأكيد حالة المزامنة؛ بقيت الإجابات المحلية محفوظة.';
 const SYNC_SUCCESS_CODES = new Set(['synced', 'no_pending_answers']);
+/** F4 — per-answer acknowledgment strings (Arabic, the page's banner patterns). */
+const ACK_ACCEPTED_MESSAGE = 'تم قبول الإجابة ومزامنتها.';
+const ACK_REJECTED_PREFIX = 'لم تُقبل الإجابة: ';
+const ACK_REJECTED_RETRY_NOTE = '؛ بقيت محفوظة محلياً ويمكن إعادة المزامنة.';
+/** F4 — the essay capture debounce: one write per settled draft, never per keystroke. */
+const ESSAY_CAPTURE_DEBOUNCE_MS = 1_200;
+
+/** F4 — flattens a promptId → targetId pairing map into the structured pairs payload. */
+function pairsFromMap(map: Record<string, string>): Array<{ promptId: string; targetId: string }> | null {
+  const pairs = Object.entries(map)
+    .filter(([, targetId]) => Boolean(targetId))
+    .map(([promptId, targetId]) => ({ promptId, targetId }));
+  return pairs.length > 0 ? pairs : null;
+}
+
+/**
+ * F3 — the offline server contract grades MultipleSelect, Ordering, Clinical,
+ * ImageBased and Interactive by OPTION-SET equality (`OfflineHandlers.GradeAnswer`
+ * accepts `selectedOptionIds` ONLY for these five types; a single-option shape is
+ * rejected with "هذا النوع من الأسئلة يقبل مجموعة خيارات فقط"). The web player
+ * must therefore capture TOGGLED SETS for all five — exactly like the Android
+ * native fallback — or every answer for the four non-MultipleSelect types is
+ * silently unanswerable (captured single, then rejected at sync). Mcq/TrueFalse
+ * stay single-choice (their server branch requires exactly one option).
+ */
+const SET_ANSWER_TYPES = new Set(['multipleselect', 'ordering', 'clinical', 'imagebased', 'interactive']);
+function isSetAnswerType(type: string): boolean {
+  return SET_ANSWER_TYPES.has(type.trim().toLowerCase());
+}
 
 export default function OfflineExamPage() {
   // The route param is display/context only — the bridge owns the package identity.
@@ -69,12 +112,44 @@ export default function OfflineExamPage() {
   const [denyCode, setDenyCode] = useState('');
   const [payload, setPayload] = useState<OfflineExamPayload | null>(null);
   const [selection, setSelection] = useState<Record<string, string[]>>({});
+  /**
+   * The structured drafts for the non-single answer types — the page's live
+   * state the shared row renders (and restores from the encrypted store):
+   *  - MultipleSelect: the full checked set ALSO lives in `selection`;
+   *  - Essay: the free-text draft (F4: persisted through the structured
+   *    capture once it settles — one write per settled draft);
+   *  - وصل (Matching): the promptId → targetId pairing maps (F4: every map
+   *    change captures the full pairing as the structured pairs payload).
+   * F4 — every draft captures through the per-type structured contract;
+   * only an older bridge build degrades to the legacy single-option capture.
+   */
+  const [essayDrafts, setEssayDrafts] = useState<Record<string, string>>({});
+  const [matchingPairs, setMatchingPairs] = useState<Record<string, Record<string, string>>>({});
+  const [matchingMultiPairs, setMatchingMultiPairs] = useState<Record<string, Record<string, string[]>>>({});
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [syncPhase, setSyncPhase] = useState<SyncPhase>('idle');
   const [resultMessage, setResultMessage] = useState<string | null>(null);
+  /**
+   * F4 — the per-answer acknowledgments of the last sync (mapped per question:
+   * a question is accepted only when EVERY entry for it was accepted; a
+   * rejection carries the server's localized reason). Null until the last sync
+   * produced acknowledgments (an older build / network failure).
+   */
+  const [answerAcks, setAnswerAcks] = useState<Record<string, OfflineExamAnswerAck> | null>(null);
   /** Per-question Date.now() accumulator — think-time since the last answer/reset. */
   const questionStartedAt = useRef<Record<string, number>>({});
   const syncTimer = useRef<number | null>(null);
+  /** F4 — one pending debounce timer per essay question (a settled draft = one write). */
+  const essayTimers = useRef<Record<string, number>>({});
+
+  // Clear any live sync poll + essay debounce on unmount.
+  useEffect(() => {
+    const timers = essayTimers.current;
+    return () => {
+      if (syncTimer.current != null) window.clearInterval(syncTimer.current);
+      Object.values(timers).forEach((timer) => window.clearTimeout(timer));
+    };
+  }, []);
 
   // ---- Phase machine: poll the bridge for the decrypted payload. ----
   useEffect(() => {
@@ -110,10 +185,46 @@ export default function OfflineExamPage() {
       }
       settled = true;
       const { payload: ready } = result;
-      // Restore the encrypted store's pending answers into the selection map.
-      setSelection(
-        Object.fromEntries(ready.pendingAnswers.map((answer) => [answer.questionId, [answer.selectedOptionId]])),
+      // F4 — restore the encrypted store's pending answers into their per-type
+      // draft maps (single selection, option set, وصل pairing, essay text).
+      const restoredSelection: Record<string, string[]> = {};
+      const restoredEssays: Record<string, string> = {};
+      const restoredPairs: Record<string, Record<string, string>> = {};
+      const restoredMultiPairs: Record<string, Record<string, string[]>> = {};
+      const multiMapQuestions = new Set(
+        ready.questions
+          .filter((question) => question.matching?.allowMultiMap === true)
+          .map((question) => question.id),
       );
+      for (const answer of ready.pendingAnswers) {
+        if (answer.selectedOptionId) {
+          restoredSelection[answer.questionId] = [answer.selectedOptionId];
+        } else if (answer.selectedOptionIds?.length) {
+          restoredSelection[answer.questionId] = answer.selectedOptionIds;
+        }
+        if (answer.matchingPairs?.length) {
+          const pairMap: Record<string, string> = {};
+          const multiMap: Record<string, string[]> = {};
+          for (const pair of answer.matchingPairs) {
+            pairMap[pair.promptId] = pair.targetId;
+            if (multiMapQuestions.has(answer.questionId)) {
+              multiMap[pair.promptId] = [pair.targetId];
+            }
+          }
+          if (multiMapQuestions.has(answer.questionId)) {
+            restoredMultiPairs[answer.questionId] = multiMap;
+          } else {
+            restoredPairs[answer.questionId] = pairMap;
+          }
+        }
+        if (answer.essayText) {
+          restoredEssays[answer.questionId] = answer.essayText;
+        }
+      }
+      setSelection(restoredSelection);
+      setEssayDrafts(restoredEssays);
+      setMatchingPairs(restoredPairs);
+      setMatchingMultiPairs(restoredMultiPairs);
       const now = Date.now();
       questionStartedAt.current = Object.fromEntries(ready.questions.map((question) => [question.id, now]));
       setPayload(ready);
@@ -127,38 +238,200 @@ export default function OfflineExamPage() {
     };
   }, [phase]);
 
-  // Clear any live sync poll on unmount.
-  useEffect(() => () => {
-    if (syncTimer.current != null) window.clearInterval(syncTimer.current);
-  }, []);
-
-  const answeredCount = useMemo(
-    () => Object.values(selection).filter((answer) => answer.length > 0).length,
-    [selection],
-  );
+  // F3 — per-type answered counting: an option set, a non-empty essay draft or
+  // any وصل pairing each count as answered (the وصل semantics mirror the online
+  // ExamPage: any saved pair = answered).
+  const answeredCount = useMemo(() => {
+    if (!payload) return 0;
+    let count = 0;
+    for (const question of payload.questions) {
+      if (isMatchingType(question.type)) {
+        const hasPairs = question.matching?.allowMultiMap
+          ? Object.values(matchingMultiPairs[question.id] ?? {}).some((targets) => targets.length > 0)
+          : Object.keys(matchingPairs[question.id] ?? {}).length > 0;
+        if (hasPairs) count++;
+      } else if (question.type.toLowerCase() === 'essay') {
+        if ((essayDrafts[question.id] ?? '').trim().length > 0) count++;
+      } else if ((selection[question.id] ?? []).length > 0) {
+        count++;
+      }
+    }
+    return count;
+  }, [payload, selection, essayDrafts, matchingPairs, matchingMultiPairs]);
   const total = payload?.questions.length ?? 0;
 
-  // ---- Selection: optimistic set + synchronous native capture (deny → revert). ----
-  const handleSelect = useCallback((question: OfflineExamQuestionPayload, optionId: string) => {
-    const previous = selection[question.id] ?? [];
-    setSelection((prev) => ({ ...prev, [question.id]: [optionId] }));
-    const startedAt = questionStartedAt.current[question.id] ?? Date.now();
+  /** Think-time since this question's last captured answer (floored + bridge-capped). */
+  const takeDurationSeconds = useCallback((questionId: string) => {
+    const startedAt = questionStartedAt.current[questionId] ?? Date.now();
     const durationSeconds = Math.min(
       OFFLINE_EXAM_MAX_DURATION_SECONDS,
       Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
     );
-    questionStartedAt.current[question.id] = Date.now();
-    const code = captureOfflineAnswer(question.id, optionId, durationSeconds);
-    if (code !== 'recorded') {
-      toast.error(CAPTURE_DENY_MESSAGE);
-      setSelection((prev) => ({ ...prev, [question.id]: previous }));
-    }
-  }, [selection]);
+    questionStartedAt.current[questionId] = Date.now();
+    return durationSeconds;
+  }, []);
 
-  // ---- Submit: confirm dialog → enqueue sync → poll the disposition. ----
+  /** Legacy single-optionId capture (an older bridge build); false → revert + toast. */
+  const recordCapture = useCallback(
+    (questionId: string, optionId: string) =>
+      captureOfflineAnswer(questionId, optionId, takeDurationSeconds(questionId)) === 'recorded',
+    [takeDurationSeconds],
+  );
+
+  /**
+   * One single-option capture with the F4 structured contract first; null (an
+   * older bridge build without the method) falls back to the legacy path.
+   */
+  const captureSingleChoice = useCallback(
+    (questionId: string, optionId: string) => {
+      const structured = captureOfflineStructuredAnswer(questionId, { kind: 'single', optionId }, takeDurationSeconds(questionId));
+      if (structured === null) return recordCapture(questionId, optionId);
+      return structured === 'recorded';
+    },
+    [recordCapture, takeDurationSeconds],
+  );
+
+  /**
+   * F4 — one structured capture with the honest pre-F4 degradation: when the
+   * bridge build lacks the structured method (null), the legacy single-option
+   * capture records the fallback element (the first option / first target); a
+   * shape the legacy method cannot carry (an essay, an emptied set) simply
+   * stays a page-state draft — never a fake capture.
+   */
+  const captureStructuredWithLegacyFallback = useCallback(
+    (questionId: string, structured: OfflineStructuredAnswerPayload, legacyOptionId: string | undefined) => {
+      const code = captureOfflineStructuredAnswer(questionId, structured, takeDurationSeconds(questionId));
+      if (code === null) {
+        if (!legacyOptionId) return true; // cannot ride the legacy method — the draft stays page-state
+        return recordCapture(questionId, legacyOptionId);
+      }
+      return code === 'recorded';
+    },
+    [recordCapture, takeDurationSeconds],
+  );
+
+  // ---- Selection: optimistic set + synchronous native capture (deny → revert). ----
+  const handleSelect = useCallback(
+    (question: OfflineExamQuestionPayload, optionId: string) => {
+      const previous = selection[question.id] ?? [];
+      // F3 — every set-graded type (MultipleSelect + Ordering/Clinical/
+      // ImageBased/Interactive) TOGGLES inside the set (the full set renders as
+      // checked checkboxes); the single-choice types replace the set. The set
+      // types ride the structured SET capture (exact set-equality grading); a
+      // single-choice captures its one option. An emptied set has nothing to
+      // record — the last captured answer honestly stays pending.
+      const isMulti = isSetAnswerType(question.type);
+      const next = isMulti
+        ? (previous.includes(optionId) ? previous.filter((id) => id !== optionId) : [...previous, optionId])
+        : [optionId];
+      setSelection((prev) => ({ ...prev, [question.id]: next }));
+      // F4 — set types capture the FULL checked set (exact set-equality
+      // grading); a single-choice captures its one option. An emptied set has
+      // nothing to record — the last captured answer honestly stays pending.
+      if (isMulti) {
+        if (next.length === 0) return;
+        if (!captureStructuredWithLegacyFallback(question.id, { kind: 'set', optionIds: next }, next[0])) {
+          toast.error(CAPTURE_DENY_MESSAGE);
+          setSelection((prev) => ({ ...prev, [question.id]: previous }));
+        }
+        return;
+      }
+      if (!captureSingleChoice(question.id, optionId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setSelection((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [selection, captureStructuredWithLegacyFallback, captureSingleChoice],
+  );
+
+  // ---- Essay: the debounced structured free-text draft (the row's essayDraft surface). ----
+  // F4 — once the draft settles (no keystroke for the debounce window, or the
+  // submit click flushing it), the full text rides the structured capture; a
+  // blank draft is simply not re-captured. On an older build the structured
+  // capture returns null and the draft stays in this page state (pre-F4 behavior).
+  const handleEssayChange = useCallback((questionId: string, value: string) => {
+    setEssayDrafts((prev) => ({ ...prev, [questionId]: value }));
+    window.clearTimeout(essayTimers.current[questionId]);
+    essayTimers.current[questionId] = window.setTimeout(() => {
+      const text = value.trim();
+      if (!text) return; // a blank draft is not re-captured
+      const captured = captureOfflineStructuredAnswer(questionId, { kind: 'essay', text }, 0);
+      if (captured === 'denied' || captured === 'invalid_args') {
+        toast.error(CAPTURE_DENY_MESSAGE);
+      }
+    }, ESSAY_CAPTURE_DEBOUNCE_MS);
+  }, []);
+
+  /** Flushes an essay draft immediately (before submit). */
+  const flushEssayDraft = useCallback((questionId: string) => {
+    window.clearTimeout(essayTimers.current[questionId]);
+    const text = (essayDrafts[questionId] ?? '').trim();
+    if (!text) return;
+    captureOfflineStructuredAnswer(questionId, { kind: 'essay', text }, 0);
+  }, [essayDrafts]);
+
+  // ---- وصل pairing: optimistic map + capture of the FULL pairing. ----
+  const handleMatchingPairsChange = useCallback(
+    (question: OfflineExamQuestionPayload, pairs: Record<string, string>) => {
+      const previous = matchingPairs[question.id] ?? {};
+      setMatchingPairs((prev) => ({ ...prev, [question.id]: pairs }));
+      const structured = pairsFromMap(pairs);
+      if (!structured) return; // no pairing yet — the last captured draft honestly stays pending
+      const firstTargetId = structured[0]?.targetId;
+      if (!captureStructuredWithLegacyFallback(question.id, { kind: 'pairs', pairs: structured }, firstTargetId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setMatchingPairs((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [matchingPairs, captureStructuredWithLegacyFallback],
+  );
+
+  // ---- وصل multi-map pairing: promptId → the selected target set. ----
+  const handleMatchingMultiPairsChange = useCallback(
+    (question: OfflineExamQuestionPayload, multi: Record<string, string[]>) => {
+      const previous = matchingMultiPairs[question.id] ?? {};
+      setMatchingMultiPairs((prev) => ({ ...prev, [question.id]: multi }));
+      // Flatten EVERY prompt's target set into the pairs payload — a prompt may
+      // legitimately pair with several targets (allowMultiMap set-equality grading).
+      const structured: Array<{ promptId: string; targetId: string }> = [];
+      for (const [promptId, targets] of Object.entries(multi)) {
+        for (const targetId of targets) structured.push({ promptId, targetId });
+      }
+      if (structured.length === 0) return;
+      const firstTargetId = structured[0]?.targetId;
+      if (!captureStructuredWithLegacyFallback(question.id, { kind: 'pairs', pairs: structured }, firstTargetId)) {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setMatchingMultiPairs((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [matchingMultiPairs, captureStructuredWithLegacyFallback],
+  );
+
+  /**
+   * Per-row answered gate for the SHARED row. Single-choice types keep today's
+   * behavior (the row locks after the first captured answer). Set-graded types
+   * (F3), Essay and وصل rows stay interactive while their structured drafts grow —
+   * the row's `answered` flag disables its controls, which would make
+   * multi-answer capture impossible after the first toggle/keystroke/pair.
+   * (The header's answered count is computed per-type above, not from this.)
+   */
+  const isRowAnswered = useCallback(
+    (question: OfflineExamQuestionPayload) => {
+      if (isSetAnswerType(question.type) || isMatchingType(question.type) || question.type.toLowerCase() === 'essay') {
+        return false;
+      }
+      return (selection[question.id] ?? []).length > 0;
+    },
+    [selection],
+  );
+
+  // ---- Submit: confirm dialog → enqueue sync → poll the disposition + acks. ----
   const submit = useCallback(() => {
     if (syncPhase === 'submitting') return;
     setShowSubmitConfirm(false);
+    // F4 — every unsettled essay draft persists BEFORE the sync leaves (the
+    // store keeps it pending even if the process dies mid-sync).
+    Object.keys(essayDrafts).forEach(flushEssayDraft);
     const code = submitOfflineExam();
     if (code !== 'submitting') {
       toast.error(SYNC_FALLBACK_MESSAGE);
@@ -168,9 +441,37 @@ export default function OfflineExamPage() {
     }
     setSyncPhase('submitting');
     setResultMessage(null);
+    setAnswerAcks(null);
     const startedAt = Date.now();
     const finish = (status: string) => {
       const message = OFFLINE_EXAM_SYNC_MESSAGES[status] ?? SYNC_FALLBACK_MESSAGE;
+      // F4 — the per-answer acknowledgments refine the honest summary: HTTP 2xx
+      // ≠ everything synced; only Accepted entries persisted server-side.
+      const acks = getOfflineExamSyncAck();
+      const ackByQuestion: Record<string, OfflineExamAnswerAck> = {};
+      if (acks) {
+        for (const ack of acks) {
+          const existing = ackByQuestion[ack.questionId];
+          // A question with several attempt entries is accepted only when EVERY
+          // entry was accepted; a rejection keeps the server's first reason.
+          if (existing?.accepted && !ack.accepted) {
+            ackByQuestion[ack.questionId] = { ...ack };
+          } else if (!existing) {
+            ackByQuestion[ack.questionId] = ack;
+          }
+        }
+        const acceptedCount = Object.values(ackByQuestion).filter((ack) => ack.accepted).length;
+        const rejectedCount = Object.values(ackByQuestion).length - acceptedCount;
+        if (acceptedCount > 0 || rejectedCount > 0) {
+          const summary = `${message} (قُبلت ${acceptedCount} ورُفضت ${rejectedCount})`;
+          if (rejectedCount === 0) toast.success(message);
+          else toast.warning(summary);
+          setResultMessage(summary);
+          setAnswerAcks(ackByQuestion);
+          setSyncPhase('done');
+          return;
+        }
+      }
       if (SYNC_SUCCESS_CODES.has(status)) toast.success(message);
       else toast.error(message);
       setResultMessage(message);
@@ -191,7 +492,7 @@ export default function OfflineExamPage() {
       finish(status);
     }, SYNC_POLL_MS);
     syncTimer.current = timer;
-  }, [syncPhase]);
+  }, [syncPhase, essayDrafts, flushEssayDraft]);
 
   // ---- Screens ----
   if (phase === 'loading') {
@@ -233,14 +534,37 @@ export default function OfflineExamPage() {
 
   if (!payload || payload.questions.length === 0) return null;
 
+  // F3 — the package-level incompleteness aggregate: the sum of every
+  // question's omittedImageCount (question AND option images the server
+  // could not inline). Surfaced as a FIRST-CLASS banner — a package with
+  // omitted required images is never presented as content-complete.
+  const packageOmittedImageCount = payload.questions.reduce(
+    (sum, question) => sum + (question.omittedImageCount ?? 0),
+    0,
+  );
+
   const rowData = (question: OfflineExamQuestionPayload, index: number): QuestionRowData => ({
     id: question.id,
     // «السؤال N من M» rides every row header (the shared row renders it), while
     // the page header carries the answered count + the package expiry window.
     number: index + 1,
+    // The shared row renders the PLAIN text (it exposes no rich-text prop);
+    // textHtml/explanationHtml stay wrapper-parsed for contract parity only.
     text: question.text,
     type: question.type,
-    options: question.options.map((option) => ({ id: option.id, letter: option.letter, text: option.text })),
+    paragraphTag: question.paragraphTag ?? null,
+    options: question.options.map((option) => ({
+      id: option.id,
+      letter: option.letter,
+      text: option.text,
+      imageUrl: option.imageUrl ?? null,
+    })),
+    images: (question.images ?? []).map((image) => ({
+      id: image.id,
+      imageUrl: image.imageUrl,
+      altText: image.altText ?? null,
+    })),
+    matching: question.matching ?? null,
   });
 
   return (
@@ -280,6 +604,22 @@ export default function OfflineExamPage() {
         />
       </div>
 
+      {/* F3 — the package-level incompleteness banner: the server omitted N
+          images (question or option) it could not inline. The package is NOT
+          content-complete; this is surfaced up-front, never silently. */}
+      {packageOmittedImageCount > 0 && (
+        <div
+          role="note"
+          data-testid="offline-exam-omitted-images-package"
+          className="flex items-start gap-2 rounded-2xl border border-[var(--c-warning-200)] bg-[var(--c-warning-50)] p-4 text-sm text-[var(--c-warning-700)]"
+        >
+          <ImageOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            محتوى غير مكتمل: لم تُرفق <strong lang="en">{packageOmittedImageCount}</strong> صورة/صور (تعذّر جلبها أو تجاوزت الحد الحجمي) — الأسئلة والإجابات متاحة، والصور الناقصة مُشار إليها تحت كل سؤال.
+          </span>
+        </div>
+      )}
+
       {/* Sync result banner (inline, honest per disposition). */}
       {resultMessage && (
         <div
@@ -303,16 +643,94 @@ export default function OfflineExamPage() {
         data-testid="offline-exam-list"
       >
         {payload.questions.map((question, index) => (
-          <QuestionRow
-            key={question.id}
-            testIdPrefix="offline-exam"
-            question={rowData(question, index)}
-            index={index}
-            total={total}
-            isAnswered={(selection[question.id] ?? []).length > 0}
-            selected={selection[question.id] ?? []}
-            onSelect={(optionId) => handleSelect(question, optionId)}
-          />
+          <Fragment key={question.id}>
+            {/* NOTE: the row's essay capture rides essayDraft/onEssayChange (its
+                controlled textarea surface). Its onConfirm button is practice-only
+                UI («التصحيح فوري — إجابتك تُحفظ على الخادم») — that immediate
+                server-grading claim is never true offline, so it stays unwired. */}
+            <QuestionRow
+              testIdPrefix="offline-exam"
+              question={rowData(question, index)}
+              index={index}
+              total={total}
+              isAnswered={isRowAnswered(question)}
+              selected={selection[question.id] ?? []}
+              onSelect={(optionId) => handleSelect(question, optionId)}
+              /* F3 — the offline server contract grades all five set types by
+                 set equality; the row must render checkbox semantics for them
+                 (online pages keep their own MultipleSelect-only default). */
+              multi={isSetAnswerType(question.type)}
+              essayDraft={essayDrafts[question.id] ?? ''}
+              onEssayChange={(value) => handleEssayChange(question.id, value)}
+              matchingPairs={matchingPairs[question.id] ?? {}}
+              onMatchingPairsChange={(pairs) => handleMatchingPairsChange(question, pairs)}
+              matchingMultiPairs={matchingMultiPairs[question.id] ?? {}}
+              onMatchingMultiPairsChange={(multi) => handleMatchingMultiPairsChange(question, multi)}
+            />
+            {/* F4 — the per-answer acknowledgment: only an Accepted entry was
+                persisted server-side; a rejection keeps the localized reason and
+                the answer stays pending (retryable with the next submit). */}
+            {syncPhase === 'done' && answerAcks?.[question.id] && (
+              <p
+                role="status"
+                data-testid={`offline-exam-ack-${question.id}`}
+                className={`flex items-center gap-1.5 pb-3 text-xs font-bold ${
+                  answerAcks[question.id].accepted
+                    ? 'text-[var(--c-success-600)]'
+                    : 'text-[var(--c-danger-500)]'
+                }`}
+              >
+                {answerAcks[question.id].accepted ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    {ACK_ACCEPTED_MESSAGE}
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    {ACK_REJECTED_PREFIX}
+                    {answerAcks[question.id].reason ?? ''}
+                    {ACK_REJECTED_RETRY_NOTE}
+                  </>
+                )}
+              </p>
+            )}
+            {/* F3 — honest per-question note: the server OMITTED images it could
+                not inline (unfetchable/oversized); the question itself stays valid. */}
+            {(question.omittedImageCount ?? 0) > 0 && (
+              <p
+                role="note"
+                data-testid={`offline-exam-omitted-images-${question.id}`}
+                className="flex items-center gap-1.5 pb-3 text-xs text-[var(--cms-text-muted)]"
+              >
+                <ImageOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                صور غير متاحة دون اتصال ({question.omittedImageCount})
+              </p>
+            )}
+            {/* F3 — the post-submit explanation reveal. The shared row's feedback
+                prop cannot carry it (its banner claims immediate server grading,
+                which never happens offline), so a collapsed <details> below the
+                row reveals the plain explanation + reference once the exam's
+                sync settles. Correct answers NEVER ship in the payload. */}
+            {syncPhase === 'done' && (question.explanation || question.reference) && (
+              <details
+                data-testid={`offline-exam-explanation-${question.id}`}
+                className="mb-3 rounded-xl border border-[var(--cms-line)] p-3.5"
+              >
+                <summary className="flex cursor-pointer items-center gap-1.5 text-xs font-bold text-[var(--cms-teal-800)]">
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" /> الشرح
+                </summary>
+                {question.explanation && (
+                  <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--cms-text-soft)]">
+                    {question.explanation}
+                  </p>
+                )}
+                {question.reference && (
+                  <p className="mt-2 text-xs text-[var(--cms-text-muted)]">المرجع: {question.reference}</p>
+                )}
+              </details>
+            )}
+          </Fragment>
         ))}
       </div>
 

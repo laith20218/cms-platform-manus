@@ -1,5 +1,7 @@
 package com.cms.student.bridge
 
+import com.cms.student.media.CachePolicy
+import com.cms.student.media.SharedQuotaLedger
 import com.cms.student.security.IOfflinePackageStore
 import com.cms.student.security.OfflineSession
 import com.cms.student.security.OfflineTransportException
@@ -24,8 +26,13 @@ import java.util.concurrent.Executor
  * surface fails closed with `denied_disabled`.
  */
 fun interface AuthenticatedOfflineRuntimeFacade {
-    /** Server-side package acquisition; returns the persisted packageId, or null on rejection. */
-    fun download(session: OfflineSession, subjectId: UUID, examId: UUID?): UUID?
+    /**
+     * Server-side package acquisition; returns the persisted packageId, or null on
+     * rejection. F8 (recon fix): [subjectId] is nullable for EXAM-ONLY requests —
+     * the server derives the subject from the (published) exam and validates it;
+     * the client cannot know the subject the exam page's CTA never carried.
+     */
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID?
 }
 
 /** Download bookkeeping for one subjectId(+optional examId) request key. */
@@ -38,7 +45,7 @@ internal class PackageDownloadState(val key: PackageDownloadKey) {
 }
 
 /** Requests are keyed by subject scope exactly like MediaCacheService keys by contentId. */
-internal data class PackageDownloadKey(val subjectId: UUID, val examId: UUID?)
+internal data class PackageDownloadKey(val subjectId: UUID?, val examId: UUID?)
 
 /**
  * W2 (UX 3C) — orchestrator for the five offline-package bridge methods. Pure
@@ -93,7 +100,20 @@ class OfflinePackageBridgeService(
     private val examLauncher: (String) -> Unit = {},
     /** Phase P (containment): fired when a web-session end triggers the FULL wipe. */
     private val onFullWipe: () -> Unit = {},
-    private val packageListMax: Int = DEFAULT_PACKAGE_LIST_MAX
+    private val packageListMax: Int = DEFAULT_PACKAGE_LIST_MAX,
+    /**
+     * F5 remediation (audit H3): the COMBINED on-disk usage of every offline store
+     * (real directory bytes). Package downloads finally join the 10 GiB budget:
+     * the pre-gate refuses a download when the combined usage (+ other stores'
+     * live reservations) already leaves no headroom, and the post-gate deletes the
+     * fresh envelope when its persisted bytes push the footprint over the cap.
+     * Default: -1 disables the gates (legacy tests); production always injects it.
+     */
+    private val combinedUsedBytes: () -> Long = { -1L },
+    /** F5 remediation (H3): device free-storage floor (StatFs in production). */
+    private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+    /** F5 remediation (C1): the shared cross-store reservation ledger. */
+    private val sharedQuota: SharedQuotaLedger? = null
 ) : OfflinePackageBridgeSurface {
 
     private val states = ConcurrentHashMap<PackageDownloadKey, PackageDownloadState>()
@@ -101,6 +121,15 @@ class OfflinePackageBridgeService(
 
     /** Last student bound by a successful web-session download (memory only, never persisted). */
     @Volatile private var lastWebStudentId: UUID? = null
+
+    /**
+     * F7 (recon fix, 2026-12): session-death generation guard, bumped by [reset]
+     * and [onWebSessionEnded]. A download captures its generation at start and
+     * re-checks after the facade returns — a wipe mid-download must never let
+     * the in-flight task publish READY, rebind a dead web session, or leave the
+     * envelope it just persisted behind after the wipe.
+     */
+    @Volatile private var generation = 0L
 
     // =====================================================================
     // Bridge-facing API (string codes — see companion constants)
@@ -148,7 +177,10 @@ class OfflinePackageBridgeService(
         // "ready" with a PURE STORE READ — no network, no executor, no facade.
         // Exam-scoped requests are treated the same: manifest scope is by
         // subject; exam binding is a server-side concern.
-        if (readyPackageInStore(request)) {
+        // F8 (recon fix): an EXAM-ONLY request (no subjectId) cannot be matched
+        // against manifest subjects (the client never knew the subject), so it
+        // takes the in-memory READY-state path below instead of this store read.
+        if (request.subjectId != null && readyPackageInStore(request)) {
             // The fast path re-confirms the store binding for this student — a
             // web-token-resolved student is remembered so status/list/remove
             // keep answering without any live session (binding = memory only).
@@ -246,6 +278,7 @@ class OfflinePackageBridgeService(
             states.clear()
             packageIdToKey.clear()
             lastWebStudentId = null
+            generation++ // F7: any in-flight download belongs to the dead session
             onFullWipe()
             return WIPED
         }
@@ -260,6 +293,7 @@ class OfflinePackageBridgeService(
         states.clear()
         packageIdToKey.clear()
         lastWebStudentId = null
+        generation++ // F7: same containment semantics for the web binding death
         return KEPT_NATIVE_SESSION
     }
 
@@ -270,11 +304,15 @@ class OfflinePackageBridgeService(
      * native session-death path owns the full store wipe
      * ([IOfflinePackageStore.wipeAll]) and the media-cache wipe. Pure state
      * reset, safe to call from any thread.
+     *
+     * F7 (recon fix): also bumps the generation guard so an in-flight download
+     * cannot publish READY or rebind a dead web session after this reset.
      */
     fun reset() {
         states.clear()
         packageIdToKey.clear()
         lastWebStudentId = null
+        generation++
     }
 
     // =====================================================================
@@ -288,10 +326,46 @@ class OfflinePackageBridgeService(
         fromWebSession: Boolean
     ) {
         if (states[state.key] !== state) return // removed while queued — abandon silently
+        val runGeneration = generation // F7: the wipe-generation this run belongs to
         state.phase = PackageDownloadState.Phase.DOWNLOADING
+        // F5 remediation (H3): package downloads join the 10 GiB combined budget.
+        // Pre-gate: the disk floor + the combined usage + other stores' live
+        // reservations must leave headroom for the incoming envelope (the server
+        // bounds package sizes — images ≤ 8 MiB + the question payload).
+        val reservationId = "package:${state.key.subjectId}:${state.key.examId ?: "all"}"
+        val quotaLedger = sharedQuota
+        if (combinedUsedBytes() >= 0) {
+            if (availableDiskBytes() < CachePolicy.DISK_FLOOR_BYTES) {
+                return fail(state, QUOTA)
+            }
+            if (quotaLedger != null && !quotaLedger.begin(reservationId)) {
+                return fail(state, QUOTA)
+            }
+            if (quotaLedger != null && !quotaLedger.grow(reservationId, PACKAGE_RESERVATION_HEADROOM_BYTES)) {
+                quotaLedger.release(reservationId)
+                return fail(state, QUOTA)
+            }
+        }
         try {
             val packageId = facade.download(session, state.key.subjectId, state.key.examId)
                 ?: return fail(state, ERROR_DOWNLOAD_FAILED)
+            // F7: a session death during the facade download must not publish READY,
+            // rebind the dead web session, or keep the envelope that just landed —
+            // the coordinator persisted it inside the facade, so the envelope is
+            // invalidated here (the store was already wiped at reset time).
+            if (generation != runGeneration || states[state.key] !== state) {
+                runCatching { packageStore.invalidate(packageId, session.studentId, session.installationId) }
+                return
+            }
+            // F5 remediation (H3): post-gate — the persisted envelope's real bytes
+            // must keep the COMBINED footprint under the cap; if they do not, the
+            // fresh package is deleted and the row answers the honest quota error
+            // (packages are never auto-evicted; only the fresh one is refused).
+            val combined = combinedUsedBytes()
+            if (combined >= 0 && combined > CachePolicy.MAX_CACHE_BYTES) {
+                runCatching { packageStore.invalidate(packageId, session.studentId, session.installationId) }
+                return fail(state, QUOTA)
+            }
             state.packageId = packageId
             packageIdToKey[packageId] = state.key
             state.phase = PackageDownloadState.Phase.READY
@@ -308,6 +382,9 @@ class OfflinePackageBridgeService(
             }
         } catch (error: Exception) {
             fail(state, ERROR_DOWNLOAD_FAILED)
+        } finally {
+            // F5 remediation (C1): the reservation is released on every exit path.
+            quotaLedger?.release(reservationId)
         }
     }
 
@@ -340,11 +417,12 @@ class OfflinePackageBridgeService(
      * touches the network, the facade, or the executor.
      */
     private fun readyPackageInStore(request: DownloadRequest): Boolean {
+        val subject = request.subjectId ?: return false // exam-only requests cannot match a subject scope
         val user = resolveSession(request.accessToken)?.studentId ?: lastWebStudentId ?: return false
         val now = clock()
         return runCatching {
             packageStore.listAll(user, installationId()).any { stored ->
-                request.subjectId in stored.envelope.manifest.allowedSubjects &&
+                subject in stored.envelope.manifest.allowedSubjects &&
                     stored.lastConfirmedStatus == RevocationStatus.ACTIVE &&
                     stored.envelope.manifest.expiresAt.isAfter(now)
             }
@@ -356,7 +434,7 @@ class OfflinePackageBridgeService(
     // optional, fail-closed on anything malformed)
     // =====================================================================
 
-    private data class DownloadRequest(val subjectId: UUID, val examId: UUID?, val accessToken: String?)
+    private data class DownloadRequest(val subjectId: UUID?, val examId: UUID?, val accessToken: String?)
 
     private fun parseDownloadRequest(raw: String?): DownloadRequest? {
         if (raw.isNullOrBlank() || raw.length > MAX_REQUEST_JSON_CHARS) return null
@@ -364,15 +442,22 @@ class OfflinePackageBridgeService(
         if (!root.isJsonObject) return null
         val parsed = root.asJsonObject
 
-        val subjectElement = parsed.get("subjectId") ?: return null
-        if (subjectElement.isJsonNull || !subjectElement.isJsonPrimitive) return null
-        val subjectId = uuidOrNull(subjectElement.asString.trim()) ?: return null
+        // F8 (recon fix): the exam-page CTA only knows the exam id — subjectId is
+        // OPTIONAL when examId is present (the server derives the exam's subject
+        // and validates it). A request with NEITHER scope id stays invalid_args.
+        var subjectId: UUID? = null
+        parsed.get("subjectId")?.takeUnless { it.isJsonNull }?.let { element ->
+            if (!element.isJsonPrimitive) return null
+            subjectId = uuidOrNull(element.asString.trim()) ?: return null
+        }
 
         var examId: UUID? = null
         parsed.get("examId")?.takeUnless { it.isJsonNull }?.let { element ->
             if (!element.isJsonPrimitive) return null
             examId = uuidOrNull(element.asString.trim()) ?: return null
         }
+
+        if (subjectId == null && examId == null) return null
 
         var accessToken: String? = null
         parsed.get("accessToken")?.takeUnless { it.isJsonNull }?.let { element ->
@@ -480,5 +565,17 @@ class OfflinePackageBridgeService(
         private const val ERROR_RATE_LIMITED = "rate_limited"
         private const val ERROR_NETWORK = "network"
         private const val ERROR_HTTP_PREFIX = "http_"
+
+        /** F5 remediation (H3): the honest quota refusal code for package downloads. */
+        private const val QUOTA = "quota"
+
+        /**
+         * F5 remediation (C1): the per-package reservation headroom taken before the
+         * envelope download starts — the server's own package caps bound an envelope
+         * (images ≤ 8 MiB inline + the question payload), so reserving a conservative
+         * 128 MiB slice keeps concurrent package downloads from jointly overshooting
+         * while never blocking a legitimate download.
+         */
+        private const val PACKAGE_RESERVATION_HEADROOM_BYTES: Long = 128L * 1024 * 1024
     }
 }

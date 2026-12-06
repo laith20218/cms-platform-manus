@@ -71,6 +71,14 @@ export interface QuestionRowProps {
   selected: string[];
   pending?: boolean;
   onSelect?: (optionId: string) => void;
+  /**
+   * F3 — overrides the row's MultipleSelect-only default multi-select semantics.
+   * The offline exam contract grades MultipleSelect, Ordering, Clinical,
+   * ImageBased and Interactive by option-SET equality, so the OFFLINE page
+   * passes `multi` for all five; every other consumer keeps the default
+   * (online exam/practice surfaces render their own type semantics).
+   */
+  multi?: boolean;
   /** Confirm-gated reveal: correctness shows only after the server answers. */
   onConfirm?: () => void;
   feedback?: QuestionRowFeedback | null;
@@ -120,6 +128,7 @@ export function QuestionRow({
   selected,
   pending,
   onSelect,
+  multi,
   onConfirm,
   feedback,
   previouslyAnswered,
@@ -145,7 +154,7 @@ export function QuestionRow({
 }: QuestionRowProps) {
   const prefix = testIdPrefix;
   const isEssay = question.type.toLowerCase() === 'essay';
-  const isMultiple = question.type === 'MultipleSelect';
+  const isMultiple = multi === true || question.type === 'MultipleSelect';
   const isMatching = isMatchingType(question.type) && Boolean(question.matching);
   const hasOptions = question.options.length > 0;
   const answered = isAnswered || readOnly === true;

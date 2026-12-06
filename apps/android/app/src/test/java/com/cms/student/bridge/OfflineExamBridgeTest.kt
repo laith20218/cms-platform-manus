@@ -1,6 +1,7 @@
 package com.cms.student.bridge
 
 import android.webkit.JavascriptInterface
+import com.cms.student.security.OfflineAnswerLimits
 import com.cms.student.shell.ShellUrlPolicy
 import com.google.gson.JsonParser
 import java.util.UUID
@@ -37,6 +38,14 @@ class OfflineExamBridgeTest {
     private var syncAnswer = OfflineExamSessionRunner.SYNC_IDLE
     private var syncThrows = false
 
+    /** F4 — the structured-capture fake seam: one recorded call + its parsed capture. */
+    private data class StructuredCaptureCall(val question: UUID, val capture: ExamAnswerCapture, val duration: Int)
+    private val structuredCaptureCalls = mutableListOf<StructuredCaptureCall>()
+    private var structuredCaptureResult = true
+    private var structuredCaptureThrows = false
+    private var ackAnswer = ""
+    private var ackThrows = false
+
     private fun bridge(
         currentUrl: () -> String?,
         state: ExamPayloadState = ExamPayloadState.Loading
@@ -56,6 +65,15 @@ class OfflineExamBridgeTest {
         syncStatus = {
             if (syncThrows) error("boom")
             syncAnswer
+        },
+        structuredAnswerCapture = { question, capture, durationSeconds ->
+            if (structuredCaptureThrows) error("boom")
+            structuredCaptureCalls.add(StructuredCaptureCall(question, capture, durationSeconds))
+            structuredCaptureResult
+        },
+        syncAck = {
+            if (ackThrows) error("boom")
+            ackAnswer
         }
     )
 
@@ -136,11 +154,95 @@ class OfflineExamBridgeTest {
             payloadProvider = { error("boom") },
             answerCapture = { _, _, _ -> true },
             submitRequest = {},
-            syncStatus = { OfflineExamSessionRunner.SYNC_IDLE }
+            syncStatus = { OfflineExamSessionRunner.SYNC_IDLE },
+            structuredAnswerCapture = { _, _, _ -> true },
+            syncAck = { "" }
         )
         val root = JsonParser.parseString(throwing.getOfflineExamPayload()).asJsonObject
         assertEquals(OfflineExamBridge.PHASE_DENIED, root.get(OfflineExamBridge.PHASE).asString)
         assertEquals(OfflineExamBridge.DENIED, root.get("code").asString)
+    }
+
+    @Test
+    fun `payload json carries the f3 content-complete fields camelCase and never synthesizes matching`() {
+        val payload = ExamPayload(
+            packageId = packageId,
+            subjectIds = listOf(subjectId),
+            expiresAt = "2027-01-01T00:00:00Z",
+            questions = listOf(
+                ExamQuestionPayload(
+                    id = questionIdString,
+                    text = "سؤال غني",
+                    type = "Mcq",
+                    difficulty = "Hard",
+                    tags = listOf("cardiology"),
+                    options = listOf(
+                        ExamQuestionOptionPayload(optionIdString, "A", "ألم صدري ضاغط", textHtml = "<b>ألم</b>", imageUrl = "data:image/png;base64,AAAA"),
+                        ExamQuestionOptionPayload(otherOptionIdString, "B", "طنين في الأذن")
+                    ),
+                    textHtml = "<p>نص غني</p>",
+                    year = 2024,
+                    paragraphTag = "الفصل الأول",
+                    reference = "مرجع",
+                    explanation = "شرح عادي",
+                    explanationHtml = "<p>شرح غني</p>",
+                    matching = ExamMatchingPayload(
+                        prompts = listOf(ExamMatchingItemPayload("p1", "الأول", 0), ExamMatchingItemPayload("p2", "الثاني", 1)),
+                        targets = listOf(ExamMatchingItemPayload("t1", "الأولى", 0), ExamMatchingItemPayload("t2", "الثانية", 1)),
+                        allowMultiMap = true,
+                        promptNumbering = "digits",
+                        targetNumbering = "arabicLetters"
+                    ),
+                    images = listOf(
+                        ExamQuestionImagePayload("img1", "data:image/png;base64,iVBORw0KGgo", altText = "وصف بديل", caption = "تعليق", sortOrder = 3)
+                    ),
+                    omittedImageCount = 2
+                ),
+                // An Essay row: no optional fields, no matching — the serializer must
+                // not synthesize keys the question never carried.
+                ExamQuestionPayload(
+                    id = UUID.randomUUID().toString(),
+                    text = "اكتب مقالاً",
+                    type = "Essay",
+                    difficulty = "Easy",
+                    tags = emptyList(),
+                    options = emptyList()
+                )
+            ),
+            pendingAnswers = emptyList()
+        )
+        val root = JsonParser.parseString(serializeExamPayload(payload)).asJsonObject
+        val rich = root.get("questions").asJsonArray[0].asJsonObject
+        assertEquals("<p>نص غني</p>", rich.get("textHtml").asString)
+        assertEquals(2024, rich.get("year").asInt)
+        assertEquals("الفصل الأول", rich.get("paragraphTag").asString)
+        assertEquals("مرجع", rich.get("reference").asString)
+        assertEquals("شرح عادي", rich.get("explanation").asString)
+        assertEquals("<p>شرح غني</p>", rich.get("explanationHtml").asString)
+        val matchingPayload = rich.get("matching").asJsonObject
+        assertTrue(matchingPayload.get("allowMultiMap").asBoolean)
+        assertEquals("digits", matchingPayload.get("promptNumbering").asString)
+        assertEquals("arabicLetters", matchingPayload.get("targetNumbering").asString)
+        assertEquals("الأول", matchingPayload.get("prompts").asJsonArray[0].asJsonObject.get("text").asString)
+        assertEquals(1, matchingPayload.get("prompts").asJsonArray[1].asJsonObject.get("sortOrder").asInt)
+        assertEquals(2, matchingPayload.get("targets").asJsonArray.size())
+        val option = rich.get("options").asJsonArray[0].asJsonObject
+        assertEquals("<b>ألم</b>", option.get("textHtml").asString)
+        assertEquals("data:image/png;base64,AAAA", option.get("imageUrl").asString)
+        val image = rich.get("images").asJsonArray.single().asJsonObject
+        assertEquals("img1", image.get("id").asString)
+        assertEquals("data:image/png;base64,iVBORw0KGgo", image.get("imageUrl").asString)
+        assertEquals("وصف بديل", image.get("altText").asString)
+        assertEquals("تعليق", image.get("caption").asString)
+        assertEquals(3, image.get("sortOrder").asInt)
+        assertEquals(2, rich.get("omittedImageCount").asInt)
+
+        val essay = root.get("questions").asJsonArray[1].asJsonObject
+        assertFalse("matching must never be synthesized", essay.has("matching"))
+        assertFalse("null fields must be omitted, not serialized", essay.has("textHtml"))
+        assertFalse(essay.has("year"))
+        assertEquals(0, essay.get("images").asJsonArray.size())
+        assertEquals(0, essay.get("omittedImageCount").asInt)
     }
 
     // ------------------------------------------------------------------
@@ -180,7 +282,9 @@ class OfflineExamBridgeTest {
             payloadProvider = { ExamPayloadState.Ready(payloadFixture()) },
             answerCapture = { _, _, _ -> true },
             submitRequest = { submitCount++ },
-            syncStatus = { "synced" }
+            syncStatus = { "synced" },
+            structuredAnswerCapture = { _, _, _ -> true },
+            syncAck = { "[]" }
         )
         val root = JsonParser.parseString(bridge.getOfflineExamPayload()).asJsonObject
         assertEquals(OfflineExamBridge.PHASE_DENIED, root.get(OfflineExamBridge.PHASE).asString)
@@ -283,8 +387,161 @@ class OfflineExamBridgeTest {
             .map { it.name }
             .toSet()
         assertEquals(
-            setOf("getOfflineExamPayload", "captureOfflineAnswer", "submitOfflineExam", "getOfflineExamSyncStatus"),
+            setOf(
+                "getOfflineExamPayload", "captureOfflineAnswer", "submitOfflineExam", "getOfflineExamSyncStatus",
+                // F4 — the additive structured-capture + per-answer-ack surface.
+                "captureOfflineStructuredAnswer", "getOfflineExamSyncAck"
+            ),
             jsMethodNames
         )
+    }
+
+    // ------------------------------------------------------------------
+    // F4 — captureOfflineStructuredAnswer
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `structured capture parses every well-formed single shape and reaches the runner`() {
+        val bridge = bridge({ allowedUrl })
+        val setJson = """{"selectedOptionIds":["$optionIdString","$otherOptionIdString"]}"""
+        val pairsJson =
+            """{"matchingPairs":[{"promptId":"$optionIdString","targetId":"$otherOptionIdString"}]}"""
+
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, "{\"selectedOptionId\":\"$optionIdString\"}", 7))
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, setJson, 8))
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, pairsJson, 9))
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, "{\"essayText\":\"الضغط الشعري\"}", 10))
+
+        assertEquals(
+            listOf(
+                StructuredCaptureCall(questionId, ExamAnswerCapture(singleOptionId = optionId), 7),
+                StructuredCaptureCall(questionId, ExamAnswerCapture(selectedOptionIds = listOf(optionId, UUID.fromString(otherOptionIdString))), 8),
+                StructuredCaptureCall(
+                    questionId,
+                    ExamAnswerCapture(matchingPairs = listOf(com.cms.student.security.OfflineAnswerPair(optionId, UUID.fromString(otherOptionIdString)))),
+                    9
+                ),
+                StructuredCaptureCall(questionId, ExamAnswerCapture(essayText = "الضغط الشعري"), 10)
+            ),
+            structuredCaptureCalls
+        )
+        assertTrue(captureCalls.isEmpty()) // the legacy single capture stays untouched
+    }
+
+    @Test
+    fun `structured capture rejects malformed multi-shape empty and junk payloads without reaching the runner`() {
+        val bridge = bridge({ allowedUrl })
+        val invalid = listOf(
+            null,
+            "",
+            "   ",
+            "not json at all",
+            "[1,2,3]",
+            "{}",
+            "{\"selectedOptionId\":\"$optionIdString\",\"essayText\":\"نص\"}",
+            "{\"selectedOptionIds\":[]}",
+            "{\"matchingPairs\":[]}",
+            "{\"essayText\":\"\"",
+            "{\"selectedOptionId\":\"not-a-uuid\"}",
+            "{\"selectedOptionIds\":[\"$optionIdString\",\"$optionIdString\"]}",
+            "{\"matchingPairs\":[{\"promptId\":\"$optionIdString\"}]}",
+            "{\"unknown\":\"shape\"}",
+            "{\"essayText\":\"${"أ".repeat(OfflineAnswerLimits.MAX_ESSAY_TEXT_LENGTH + 1)}\"}",
+            "x".repeat(OfflineExamBridge.MAX_ANSWER_JSON_CHARS + 1) // raw oversized payload
+        )
+        invalid.forEach { payload ->
+            assertEquals("invalid payload must answer invalid_args: '$payload'", OfflineExamBridge.INVALID_ARGS, bridge.captureOfflineStructuredAnswer(questionIdString, payload, 5))
+        }
+        // duration bounds answer invalid_args too
+        assertEquals(OfflineExamBridge.INVALID_ARGS, bridge.captureOfflineStructuredAnswer(questionIdString, "{\"essayText\":\"نص\"}", -1))
+        assertEquals(OfflineExamBridge.INVALID_ARGS, bridge.captureOfflineStructuredAnswer(questionIdString, "{\"essayText\":\"نص\"}", OfflineExamBridge.MAX_DURATION_SECONDS + 1))
+        assertTrue(structuredCaptureCalls.isEmpty())
+    }
+
+    @Test
+    fun `structured capture success denial and throw map to recorded denied denied`() {
+        val bridge = bridge({ allowedUrl })
+        val payload = "{\"selectedOptionId\":\"$optionIdString\"}"
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, payload, 42))
+        structuredCaptureResult = false
+        assertEquals(OfflineExamBridge.DENIED, bridge.captureOfflineStructuredAnswer(questionIdString, payload, 42))
+        structuredCaptureThrows = true
+        // The throwing fake records nothing — the guarded wrapper still degrades to DENIED.
+        assertEquals(OfflineExamBridge.DENIED, bridge.captureOfflineStructuredAnswer(questionIdString, payload, 42))
+        assertEquals(2, structuredCaptureCalls.size)
+    }
+
+    @Test
+    fun `structured capture stays denied outside the allowlisted origin`() {
+        val bridge = bridge({ "https://evil.example.com/" })
+        assertEquals(OfflineExamBridge.DENIED, bridge.captureOfflineStructuredAnswer(questionIdString, "{\"essayText\":\"نص\"}", 1))
+        assertTrue(structuredCaptureCalls.isEmpty())
+    }
+
+    // ------------------------------------------------------------------
+    // F4 — getOfflineExamSyncAck
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `sync ack passes the runner answer through and empty stays empty`() {
+        val bridge = bridge({ allowedUrl })
+        assertEquals("", bridge.getOfflineExamSyncAck())
+        ackAnswer = """[{"questionId":"$questionIdString","accepted":true}]"""
+        assertEquals(ackAnswer, bridge.getOfflineExamSyncAck())
+    }
+
+    @Test
+    fun `a throwing ack degrades to empty and stays origin-guarded`() {
+        ackThrows = true
+        assertEquals("", bridge({ allowedUrl }).getOfflineExamSyncAck())
+        assertEquals("", bridge({ "https://evil.example.com/" }).getOfflineExamSyncAck())
+    }
+
+    // ------------------------------------------------------------------
+    // F4 — structured pendingAnswers serialization
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `pending answers serialize every structured shape and omit absent fields`() {
+        val payload = ExamPayload(
+            packageId = packageId,
+            subjectIds = listOf(subjectId),
+            expiresAt = "2027-01-01T00:00:00Z",
+            questions = emptyList(),
+            pendingAnswers = listOf(
+                ExamPendingAnswerPayload(questionId = questionIdString, selectedOptionId = optionIdString),
+                ExamPendingAnswerPayload(questionIdString, selectedOptionIds = listOf(optionIdString, otherOptionIdString)),
+                ExamPendingAnswerPayload(
+                    questionIdString,
+                    matchingPairs = listOf(ExamPendingPairPayload(optionIdString, otherOptionIdString))
+                ),
+                ExamPendingAnswerPayload(questionIdString, essayText = "نص التحرير"),
+                ExamPendingAnswerPayload(questionIdString)
+            )
+        )
+        val root = JsonParser.parseString(serializeExamPayload(payload)).asJsonObject
+        val pending = root.get("pendingAnswers").asJsonArray
+
+        val single = pending[0].asJsonObject
+        assertEquals(questionIdString, single.get("questionId").asString)
+        assertEquals(optionIdString, single.get("selectedOptionId").asString)
+        assertFalse(single.has("selectedOptionIds"))
+        assertFalse(single.has("matchingPairs"))
+        assertFalse(single.has("essayText"))
+
+        val set = pending[1].asJsonObject
+        assertFalse(set.has("selectedOptionId"))
+        assertEquals(listOf(optionIdString, otherOptionIdString), set.get("selectedOptionIds").asJsonArray.map { it.asString })
+
+        val pairs = pending[2].asJsonObject
+        val pair = pairs.get("matchingPairs").asJsonArray.single().asJsonObject
+        assertEquals(optionIdString, pair.get("promptId").asString)
+        assertEquals(otherOptionIdString, pair.get("targetId").asString)
+
+        assertEquals("نص التحرير", pending[3].asJsonObject.get("essayText").asString)
+        // A structurally empty pending answer serializes only its question id.
+        val empty = pending[4].asJsonObject
+        assertEquals(1, empty.size())
+        assertEquals(questionIdString, empty.get("questionId").asString)
     }
 }

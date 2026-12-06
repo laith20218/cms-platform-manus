@@ -268,6 +268,23 @@ describe('offline packages wrapper (native-packages.ts)', () => {
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
 
+  // F8 (recon fix): the exam-page CTA only knows the exam id — the wrapper must
+  // serialize an EXAM-ONLY request (no subjectId field) so the server can derive
+  // the subject from the published exam. This is the exact Web→bridge→API
+  // contract shape the exam page sends.
+  it('serializes the exam-only download request WITHOUT a subjectId field', async () => {
+    const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'queued');
+    installFullBridge({ downloadOfflinePackage: downloadSpy });
+    const { nativeDownloadOfflinePackage } = await import('@/utils/native-packages');
+    const code = nativeDownloadOfflinePackage({ examId: '  exam-only-1  ', accessToken: ' tok ' });
+    expect(code).toBe('queued');
+    expect(downloadSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({
+      examId: 'exam-only-1',
+      accessToken: 'tok',
+    });
+  });
+
   it('deny message map hits the exact Arabic strings (spot-check)', async () => {
     const { nativePackageDenyMessage } = await import('@/utils/native-packages');
     expect(nativePackageDenyMessage('denied_disabled')).toBe('ميزة الحزم دون اتصال غير مفعّلة في هذا الإصدار من التطبيق.');

@@ -5,6 +5,7 @@ using CMS.Application.Commands.Offline;
 using CMS.Application.DTOs.Offline;
 using CMS.Application.Interfaces;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 
 namespace CMS.Api.Controllers;
 
@@ -34,23 +35,63 @@ public class OfflineController : ControllerBase
     /// Download a package of questions for offline use.
     /// Package includes questions + options but NOT correct answers.
     /// Correct answers are stored server-side and verified on sync.
+    ///
+    /// F8 (recon fix, 2026-12): the request may carry a SUBJECT scope, an EXAM
+    /// scope, or both. An exam-only request (the exam-page CTA knows only the
+    /// exam id) resolves its subject SERVER-SIDE from the exam — derived from
+    /// a PUBLISHED, non-deleted exam only, and the entitlement check runs on
+    /// the resolved subject. Unknown/draft/deleted exams are rejected; the
+    /// scope never widens silently to the whole subject.
     /// </summary>
     [HttpPost("download")]
     public async Task<IActionResult> DownloadPackage(
         [FromBody] DownloadPackageRequestDto request, CancellationToken ct)
     {
         var studentId = GetStudentId();
+        if (request.SubjectId == Guid.Empty) request = request with { SubjectId = null };
+        if (request.ExamId == Guid.Empty) request = request with { ExamId = null };
+        if (request.SubjectId is null && request.ExamId is null)
+            return BadRequest("SubjectId or ExamId is required");
+
+        Guid subjectId;
+        if (request.SubjectId is null)
+        {
+            // Exam-only request: derive the subject from a PUBLISHED, non-deleted
+            // exam. Unknown or unpublished exams fail closed (404) — never a silent
+            // whole-subject download.
+            var derived = await SubjectIdForExamAsync(request.ExamId!.Value, ct);
+            if (derived is null) return NotFound("الاختبار غير موجود أو غير منشور");
+            subjectId = derived.Value;
+        }
+        else
+        {
+            subjectId = request.SubjectId.Value;
+        }
+
         var installationId = Request.Headers["X-Installation-Id"].FirstOrDefault()
             ?? Request.Headers["X-Device-Fingerprint"].FirstOrDefault();
         var idempotencyKey = Request.Headers["X-Idempotency-Key"].FirstOrDefault();
         var offlinePackagePublicKeySpki = Request.Headers["X-Offline-Package-Public-Key"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(installationId) || string.IsNullOrWhiteSpace(idempotencyKey)) return BadRequest("X-Installation-Id and X-Idempotency-Key are required");
-        var rejection = await RequireEntitlementAsync(studentId, request.SubjectId, ct);
+        var rejection = await RequireEntitlementAsync(studentId, subjectId, ct);
         if (rejection is not null) return rejection;
         var result = await _mediator.Send(new DownloadOfflinePackageCommand(
-            studentId, request.SubjectId, request.ExamId, idempotencyKey, installationId, offlinePackagePublicKeySpki
+            studentId, subjectId, request.ExamId, idempotencyKey, installationId, offlinePackagePublicKeySpki
         ), ct);
         return Ok(result);
+    }
+
+    /// <summary>
+    /// The subject of a PUBLISHED, non-deleted exam (fail-closed null otherwise) —
+    /// the same rule ExamsController applies before starting an exam.
+    /// </summary>
+    private async Task<Guid?> SubjectIdForExamAsync(Guid examId, CancellationToken ct)
+    {
+        var db = HttpContext.RequestServices.GetRequiredService<IApplicationDbContext>();
+        return await db.Exams.AsNoTracking()
+            .Where(exam => exam.Id == examId && exam.Status == CMS.Domain.Enums.ContentStatus.Published && exam.DeletedAt == null)
+            .Select(exam => (Guid?)exam.SubjectId)
+            .FirstOrDefaultAsync(ct);
     }
 
     private async Task<IActionResult?> RequireEntitlementAsync(Guid studentId, Guid subjectId, CancellationToken ct)
@@ -115,8 +156,11 @@ public class OfflineController : ControllerBase
 
 /// <summary>
 /// Request DTO for downloading an offline package.
+/// F8 (recon fix): SubjectId is OPTIONAL when ExamId is present — the server
+/// derives the subject from the (published) exam. At least one scope id is
+/// required; an exam-only request must never widen to a whole subject.
 /// </summary>
 public record DownloadPackageRequestDto(
-    Guid SubjectId,
+    Guid? SubjectId,
     Guid? ExamId
 );

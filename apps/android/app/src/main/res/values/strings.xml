@@ -34,6 +34,35 @@
     <string name="offline_invalid_ids">معرف المادة أو الامتحان غير صالح.</string>
     <string name="offline_rejected">رُفضت الحزمة أو تعذر التحقق منها.</string>
     <string name="offline_authorized_only">اطلب فقط package IDs من شاشة المحتوى المصرح بها.</string>
+    <!-- F3: native fallback offline exam screen (per-type rendering, Arabic-first). -->
+    <string name="offline_exam_verifying">جارٍ التحقق من الحزمة المحمية…</string>
+    <string name="offline_exam_session_unavailable">الجلسة غير متاحة؛ لا يمكن فتح محتوى Offline محمي.</string>
+    <string name="offline_exam_rejected">تم رفض الحزمة أو انتهت نافذة الاستخدام المسموح بها.</string>
+    <!-- F12: the trusted (server-anchored) clock is uncertain — device clock jumped/never anchored. -->
+    <string name="offline_exam_denied_clock">تعذر التحقق من وقت الجهاز بشكل موثوق — اتصل بالإنترنت مرة واحدة ثم أعد المحاولة.</string>
+    <string name="offline_exam_unsupported_version">إصدار محتوى هذه الحزمة أحدث من هذا التطبيق؛ حدّث التطبيق لفتحها.</string>
+    <string name="offline_exam_progress_fmt">السؤال %1$d من %2$d — الحزمة موثقة.</string>
+    <string name="offline_exam_capture_failed">تعذر حفظ الإجابة لأن الحزمة لم تعد صالحة.</string>
+    <string name="offline_exam_previous">السابق</string>
+    <string name="offline_exam_next">التالي</string>
+    <string name="offline_exam_finish">إنهاء ومزامنة</string>
+    <string name="offline_exam_sync_later">مزامنة الإجابات عند الاتصال</string>
+    <string name="offline_exam_sync_checking">جارٍ فحص حالة الإبطال ثم المزامنة…</string>
+    <string name="offline_exam_synced">تمت مزامنة الإجابات بنجاح.</string>
+    <string name="offline_exam_no_pending">لا توجد إجابات بانتظار المزامنة.</string>
+    <string name="offline_exam_auth_rejected">انتهت الجلسة؛ سجّل الدخول مجدداً.</string>
+    <string name="offline_exam_forbidden">تم رفض الحزمة أو تم إبطالها.</string>
+    <string name="offline_exam_conflict">تعارض في المزامنة؛ لم تُفقد الإجابات المحلية.</string>
+    <string name="offline_exam_rate_limited">تم تقييد المزامنة مؤقتاً؛ أعد المحاولة لاحقاً.</string>
+    <string name="offline_exam_network_failure">لا توجد شبكة؛ بقيت الإجابات مشفرة محلياً للمحاولة اللاحقة.</string>
+    <string name="offline_exam_retryable">تعذر إكمال المزامنة؛ بقيت الإجابات المحلية محفوظة.</string>
+    <string name="offline_exam_essay_hint">اكتب إجابتك هنا…</string>
+    <string name="offline_exam_matching_choose">اختر…</string>
+    <string name="offline_exam_image_unavailable">تعذر عرض صورة السؤال.</string>
+    <string name="offline_exam_omitted_images_fmt">لم تُرفق %1$d صورة لضيق المساحة.</string>
+<string name="offline_exam_omitted_images_package_fmt">محتوى غير مكتمل: لم تُرفق %1$d صورة/صور ضمن الحزمة (تعذّر جلبها أو تجاوزت الحد الحجمي) — الأسئلة متاحة، والصور الناقصة مُشار إليها تحت كل سؤال.</string>
+        <string name="offline_exam_explanations_title">التفسيرات (بعد إنهاء الامتحان)</string>
+    <string name="offline_exam_retry_sync">إعادة محاولة المزامنة</string>
     <!-- Batch 4: encrypted media cache — offline catalog «وضع بدون إنترنت» + native viewers. -->
     <string name="shell_offline_catalog">وضع بدون إنترنت (المحتوى المحفوظ)</string>
     <string name="offline_catalog_title">وضع بدون إنترنت</string>
@@ -62,4 +91,11 @@
     <string name="media_audio_error">تعذّر تشغيل الملف الصوتي المحفوظ.</string>
     <string name="media_zoom_in">تكبير</string>
     <string name="media_zoom_out">تصغير</string>
+    <!-- F1 (recon fix 2026-12): chunked offline course-episode playback via
+         MediaDataSource (the cleartext loopback server is gone). -->
+    <string name="course_playback_unavailable">لم يعد هذا الملف متاحاً دون اتصال — أعد تحميله من صفحة الكورس.</string>
+    <string name="course_playback_error">تعذر تشغيل الملف دون اتصال — أعد المحاولة.</string>
+    <string name="course_playback_audio_fallback">ملف صوتي دون اتصال</string>
+    <string name="course_playback_audio_note">يعمل التشغيل من النسخة المشفّرة المحلية — أوقف المشغّل عند الانتهاء.</string>
+    <string name="course_playback_overlay">عرض دون اتصال</string>
 </resources>

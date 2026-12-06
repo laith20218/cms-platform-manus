@@ -104,6 +104,34 @@ class OfflinePackageVerifierExpiryTest {
         assertNull(verifier(enabled = true, knownKey = key).verifyAndDecrypt(envelope, userId, installationId, subjectId, now))
     }
 
+    // ------------------------------------------------------------------
+    // F12 — future-issued manifests: tolerant within the ±301 s policy
+    // tolerance (HTTP Date headers truncate to whole seconds), fail closed
+    // beyond it.
+    // ------------------------------------------------------------------
+
+    @Test fun `a manifest issued 300 s ahead of trusted time is tolerated`() {
+        val key = ByteArray(32) { it.toByte() }
+        val envelope = buildEnvelope(issuedAt = now.plusSeconds(300), expiresAt = now.plusSeconds(3600), key = key)
+        assertArrayEquals(
+            plaintext,
+            verifier(enabled = true, knownKey = key).verifyAndDecrypt(envelope, userId, installationId, subjectId, now)
+        )
+    }
+
+    @Test fun `a manifest issued beyond the 301 s tolerance fails closed before key material is touched`() {
+        val key = ByteArray(32) { it.toByte() }
+        val envelope = buildEnvelope(issuedAt = now.plusSeconds(302), expiresAt = now.plusSeconds(3600), key = key)
+        val providerMustNotRun = OfflinePackageVerifier(
+            enabled = true,
+            manifestSignatureVerifier = { true },
+            keyReleaseTokenVerifier = { true },
+            revocationStatusProvider = { RevocationStatus.ACTIVE },
+            packageKeyProvider = { _, _ -> throw IllegalStateException("key provider must not be invoked for a future-issued manifest") }
+        )
+        assertNull(providerMustNotRun.verifyAndDecrypt(envelope, userId, installationId, subjectId, now))
+    }
+
     @Test fun `a disabled verifier rejects without touching key material`() {
         val key = ByteArray(32) { it.toByte() }
         val envelope = buildEnvelope(issuedAt = now.minusSeconds(10), expiresAt = now.plusSeconds(3600), key = key)

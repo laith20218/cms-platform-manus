@@ -28,6 +28,7 @@ class OfflinePackageBridgeServiceTest {
     private val subjectId = UUID.fromString("22222222-2222-2222-2222-222222222222")
     private val otherSubjectId = UUID.fromString("33333333-3333-3333-3333-333333333333")
     private val packageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
+    private val examId = UUID.fromString("66666666-6666-6666-6666-666666666666")
     private val installation = "installation-a"
     private val now = Instant.parse("2026-12-01T12:00:00Z")
 
@@ -69,6 +70,9 @@ class OfflinePackageBridgeServiceTest {
 
         override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
 
+        /** F4 — the packages surface never acknowledges answers (no exam flow here). */
+        override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) = Unit
+
         override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) {
             val current = records[packageId] ?: return
             records[packageId] = current.copy(lastConfirmedStatus = status, lastConfirmedAt = confirmedAt)
@@ -89,13 +93,13 @@ class OfflinePackageBridgeServiceTest {
 
     /** Facade that records every call; the outcome lambda fakes the coordinator result. */
     private class RecordingFacade(
-        private val outcome: (OfflineSession, UUID, UUID?) -> UUID?
+        private val outcome: (OfflineSession, UUID?, UUID?) -> UUID?
     ) : AuthenticatedOfflineRuntimeFacade {
         val sessions = mutableListOf<OfflineSession>()
-        val subjects = mutableListOf<UUID>()
+        val subjects = mutableListOf<UUID?>()
         val exams = mutableListOf<UUID?>()
 
-        override fun download(session: OfflineSession, subjectId: UUID, examId: UUID?): UUID? {
+        override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
             sessions += session
             subjects += subjectId
             exams += examId
@@ -155,7 +159,10 @@ class OfflinePackageBridgeServiceTest {
         nativeSession: OfflineSession? = null,
         executor: Executor = Executor { it.run() },
         listMax: Int = 200,
-        examLauncher: (String) -> Unit = {}
+        examLauncher: (String) -> Unit = {},
+        combinedUsedBytes: () -> Long = { -1L },
+        availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+        sharedQuota: com.cms.student.media.SharedQuotaLedger? = null
     ): OfflinePackageBridgeService = OfflinePackageBridgeService(
         runtime = runtime,
         packageStore = store,
@@ -164,12 +171,22 @@ class OfflinePackageBridgeServiceTest {
         executor = executor,
         clock = { now },
         examLauncher = examLauncher,
-        packageListMax = listMax
+        packageListMax = listMax,
+        combinedUsedBytes = combinedUsedBytes,
+        availableDiskBytes = availableDiskBytes,
+        sharedQuota = sharedQuota
     )
 
     private fun requestJson(subject: UUID, examId: UUID? = null, accessToken: String? = null): String {
         val fields = mutableListOf("\"subjectId\":\"$subject\"")
         examId?.let { fields += "\"examId\":\"$it\"" }
+        accessToken?.let { fields += "\"accessToken\":\"$it\"" }
+        return "{${fields.joinToString(",")}}"
+    }
+
+    /** The exam-only request shape the exam-page CTA sends (F8): examId, no subjectId. */
+    private fun examOnlyRequestJson(examId: UUID, accessToken: String? = null): String {
+        val fields = mutableListOf("\"examId\":\"$examId\"")
         accessToken?.let { fields += "\"accessToken\":\"$it\"" }
         return "{${fields.joinToString(",")}}"
     }
@@ -187,6 +204,59 @@ class OfflinePackageBridgeServiceTest {
             service.downloadOfflinePackage(requestJson(subjectId))
         )
         assertTrue(executor.runnables.isEmpty())
+    }
+
+    @Test
+    fun `a nearly full device refuses the package download up front (F5 H3 disk floor)`() {
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(
+            runtime = { facade },
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { 0L },
+            availableDiskBytes = { com.cms.student.media.CachePolicy.DISK_FLOOR_BYTES - 1 },
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
+    }
+
+    @Test
+    fun `a combined-budget pre-gate breach refuses the package download and releases the reservation`() {
+        // F5 remediation (H3/C1): with the other stores' footprint at the cap, the
+        // pre-gate (ledger grow) refuses the download before any network work and
+        // the reservation is released.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val shared = com.cms.student.media.SharedQuotaLedger(
+            maxBytes = com.cms.student.media.CachePolicy.MAX_CACHE_BYTES,
+            usedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES }, // other stores own the whole budget
+            availableDiskBytes = { Long.MAX_VALUE },
+            diskFloorBytes = 0,
+        )
+        val service = service(
+            runtime = { facade },
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES },
+            sharedQuota = shared,
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("the reservation is released after the refusal", 0L, shared.reservedBytes())
+    }
+
+    @Test
+    fun `a persisted envelope that pushes the combined footprint over the cap is invalidated (H3 post-gate)`() {
+        // The facade downloads fine, but the post-persist footprint (combined
+        // usage read AFTER the envelope landed) exceeds the cap → the fresh
+        // package is invalidated and the row answers the honest quota error.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val store = FakeStore()
+        val service = service(
+            runtime = { facade },
+            store = store,
+            nativeSession = OfflineSession(userId, "token", installation),
+            combinedUsedBytes = { com.cms.student.media.CachePolicy.MAX_CACHE_BYTES + 1 },
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId)))
+        assertEquals("${OfflinePackageBridgeService.ERROR}:quota", service.downloadOfflinePackage(requestJson(subjectId)))
     }
 
     @Test
@@ -209,7 +279,8 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage(null))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("   "))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("{not-json"))
-        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"examId":"${UUID.randomUUID()}"}"""))
+        // F8: an exam-only request is VALID now (the server derives the subject) —
+        // the exam-only shape is covered by its own tests below.
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"subjectId":"not-a-uuid"}"""))
         assertEquals(
             OfflinePackageBridgeService.INVALID_ARGS,
@@ -219,6 +290,55 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.offlinePackageStatus("../../etc/passwd"))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.removeOfflinePackage(""))
         assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.openOfflineExam(" "))
+    }
+
+    // ------------------------------------------------------------------
+    // F8 (recon fix) — exam-scoped downloads
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `an exam-only request is accepted and reaches the facade with a null subject and the exam id`() {
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(runtime = { facade }, nativeSession = OfflineSession(userId, "token", installation))
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+        // The facade saw subjectId == null (the server derives the subject) + the exam id.
+        assertEquals(null, facade.subjects.single())
+        assertEquals(examId, facade.exams.single())
+    }
+
+    @Test
+    fun `an exam-only request never matches a stored subject package fast path`() {
+        // The exam CTA cannot prove a stored SUBJECT package covers the exam — the
+        // exam-only request must always ask the server instead of answering ready
+        // from a subject-scoped store hit.
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(
+            runtime = { facade },
+            store = FakeStore(listOf(storedPackage())),
+            nativeSession = OfflineSession(userId, "token", installation)
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+    }
+
+    @Test
+    fun `an exam-only request answers ready from its own completed in-memory download`() {
+        // After one exam-scoped download completes, the in-memory READY state answers
+        // ready without a second download (duplicate-download avoidance).
+        val facade = RecordingFacade { _, _, _ -> packageId }
+        val service = service(runtime = { facade }, nativeSession = OfflineSession(userId, "token", installation))
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(OfflinePackageBridgeService.READY, service.downloadOfflinePackage(examOnlyRequestJson(examId)))
+        assertEquals(1, facade.sessions.size)
+    }
+
+    @Test
+    fun `a request with neither scope id answers invalid_args`() {
+        val service = service()
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("{}"))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"accessToken":"x"}"""))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage("""{"examId":"not-a-uuid"}"""))
     }
 
     // ------------------------------------------------------------------
@@ -584,6 +704,71 @@ class OfflinePackageBridgeServiceTest {
         // Runtime state + web binding are gone: no state row, no store binding → absent.
         assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
         assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, service.listOfflinePackages())
+    }
+
+    // ------------------------------------------------------------------
+    // F7 (recon fix) — session death during in-flight package downloads
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `a session death during an in-flight web download never publishes ready or rebinds the dead session`() {
+        val token = webJwt(userId.toString())
+        val store = FakeStore()
+        lateinit var serviceRef: OfflinePackageBridgeService
+        val facade = RecordingFacade { session, _, _ ->
+            // The coordinator persists the envelope mid-facade (production behavior)…
+            store.saveEnvelope(envelope(), session.studentId, session.installationId)
+            // …then the full web-session wipe lands BEFORE the facade returns.
+            serviceRef.onWebSessionEnded()
+            packageId
+        }
+        var webBindings = 0
+        val service = OfflinePackageBridgeService(
+            runtime = { facade },
+            packageStore = store,
+            sessionProvider = { null },
+            installationId = { installation },
+            executor = Executor { it.run() },
+            clock = { now },
+            onWebStudentBound = { webBindings++ }
+        )
+        serviceRef = service
+
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId, accessToken = token)))
+
+        // The envelope that landed during the dead download must be INVALIDATED
+        // (never restored after the wipe), no state may answer ready, and the dead
+        // web session must not be re-bound.
+        assertEquals("the dead download's envelope must be invalidated after the wipe", 0, store.size)
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
+        assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, service.listOfflinePackages())
+        assertEquals("a wiped session must never be re-bound", 0, webBindings)
+    }
+
+    @Test
+    fun `a native logout reset during an in-flight download abandons the state instead of publishing ready`() {
+        val store = FakeStore()
+        lateinit var serviceRef: OfflinePackageBridgeService
+        val facade = RecordingFacade { session, _, _ ->
+            store.saveEnvelope(envelope(), session.studentId, session.installationId)
+            serviceRef.reset() // native session death mid-download (logout/401)
+            packageId
+        }
+        val service = OfflinePackageBridgeService(
+            runtime = { facade },
+            packageStore = store,
+            sessionProvider = { null },
+            installationId = { installation },
+            executor = Executor { it.run() },
+            clock = { now }
+        )
+        serviceRef = service
+
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(requestJson(subjectId, accessToken = webJwt(userId.toString()))))
+        // reset() cleared the state map mid-run: the run must abandon (invalidate the
+        // freshly persisted envelope) instead of flipping the orphaned state to READY.
+        assertEquals(0, store.size)
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
     }
 
     @Test
