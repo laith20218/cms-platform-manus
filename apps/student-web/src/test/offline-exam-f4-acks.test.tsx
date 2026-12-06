@@ -18,6 +18,13 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
  *     F4 build and stays only as the honest older-build degradation; the submit
  *     flow surfaces the PER-ANSWER acknowledgments (accepted + rejected with
  *     the server's Arabic reason) in the banner and under each question.
+ *
+ * W1b (owner decision A) — Ordering LEFT the set-graded family: the student's
+ * SEQUENCE is the answer, so the offline player renders the numbered
+ * arrangement board and captures {"orderedOptionIds":[…]} instead of a set
+ * (covered by offline-ordering-capture.test.tsx). This suite keeps locking
+ * the three remaining non-MultipleSelect set types (Clinical/ImageBased/
+ * Interactive) as checkbox sets.
  */
 
 type MutableGlobal = Record<string, unknown>;
@@ -53,8 +60,8 @@ const MULTI_OPTION_A = 'aaaa1111-2222-4333-8444-555555555555';
 const MULTI_OPTION_B = 'bbbb2222-3333-4444-8555-666666666666';
 const MATCH_QUESTION_ID = '33333333-4444-5555-8666-777777777777';
 const ESSAY_QUESTION_ID = '44444444-5555-6666-8777-888888888888';
-/** F3 — the four set-graded types share one option-pair fixture. */
-const SET_TYPE_QUESTION_ID = '66666666-7777-4555-8555-666666666666';
+/** F3 — the three set-graded types share one option-pair fixture (W1b moved
+ *  Ordering to the ordered-sequence suite — offline-ordering-capture.test.tsx). */
 const SET_TYPE_OPTION_A = '77777777-1111-4222-8333-444444444441';
 const SET_TYPE_OPTION_B = '77777777-2222-4333-8444-444444444442';
 const CLINICAL_QUESTION_ID = '88888888-8888-4555-8555-666666666666';
@@ -309,27 +316,20 @@ describe('OfflineExamPage — F4', () => {
     expect(JSON.parse(structuredSpy.mock.calls[0][1])).toEqual({ selectedOptionId: OPTION_A });
   });
 
-  it('F3 — Ordering/Clinical/ImageBased/Interactive capture the FULL checked set (never a server-rejected single shape)', async () => {
-    // The offline server contract (OfflineHandlers.GradeAnswer) grades these four
+  it('F3 — Clinical/ImageBased/Interactive capture the FULL checked set (never a server-rejected single shape)', async () => {
+    // The offline server contract (OfflineHandlers.GradeAnswer) grades these
     // types by option-SET equality and REJECTS the single-option shape with
     // "هذا النوع من الأسئلة يقبل مجموعة خيارات فقط". Before the F3 web fix the
     // player rendered them as radio → every answer was unanswerable. The rows
     // must render checkbox semantics and capture the full set.
+    // (W1b — Ordering used to ride this family; it now captures the ORDERED
+    // sequence through the numbered board instead — see
+    // offline-ordering-capture.test.tsx. The updated owner decision changed
+    // that behavior deliberately.)
     const structuredSpy = vi.fn<(questionId: string, answerJson: string, durationSeconds: number) => string>(() => 'recorded');
     installF4Bridge({
       getOfflineExamPayload: () => readyPayloadJson({
         questions: [
-          {
-            id: SET_TYPE_QUESTION_ID,
-            text: 'رتّب خطوات الفحص السريري.',
-            type: 'Ordering',
-            difficulty: 'Medium',
-            tags: ['clinical'],
-            options: [
-              { id: SET_TYPE_OPTION_A, letter: 'A', text: 'الخطوة الأولى' },
-              { id: SET_TYPE_OPTION_B, letter: 'B', text: 'الخطوة الثانية' },
-            ],
-          },
           {
             id: CLINICAL_QUESTION_ID,
             text: 'اختر العلامات السريرية المطابقة.',
@@ -370,36 +370,32 @@ describe('OfflineExamPage — F4', () => {
     renderPage();
     await screen.findByTestId('offline-exam-list');
 
-    // All four types render CHECKBOX semantics (multi-select sets).
+    // All three types render CHECKBOX semantics (multi-select sets).
     for (const option of [SET_TYPE_OPTION_A, SET_TYPE_OPTION_B]) {
       expect(screen.getAllByTestId(`offline-exam-option-${option}`).every((node) => node)).toBeTruthy();
     }
-    expect(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`).length).toBe(4);
-    // The FIRST click already captures a structured SET for the Ordering question.
-    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`)[0]);
-    expect(structuredSpy).toHaveBeenCalledTimes(1);
-    expect(structuredSpy.mock.calls[0][0]).toBe(SET_TYPE_QUESTION_ID);
-    expect(JSON.parse(structuredSpy.mock.calls[0][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_A] });
-    // The row stays interactive (never locks after the first toggle)…
-    expect(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_B}`)[0]).not.toBeDisabled();
-    // …and the second toggle delivers the FULL set (the server's set-equality shape).
+    expect(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`).length).toBe(3);
+
+    // Clinical captures a structured SET (the set shape, not a single optionId).
     fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_B}`)[0]);
+    expect(structuredSpy).toHaveBeenCalledTimes(1);
+    expect(structuredSpy.mock.calls[0][0]).toBe(CLINICAL_QUESTION_ID);
+    expect(JSON.parse(structuredSpy.mock.calls[0][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_B] });
+    // The row stays interactive (never locks after the first toggle)…
+    expect(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`)[0]).not.toBeDisabled();
+    // …and the second toggle delivers the FULL set (the server's set-equality shape).
+    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`)[0]);
     expect(JSON.parse(structuredSpy.mock.calls[1][1])).toEqual({
-      selectedOptionIds: [SET_TYPE_OPTION_A, SET_TYPE_OPTION_B],
+      selectedOptionIds: [SET_TYPE_OPTION_B, SET_TYPE_OPTION_A],
     });
 
-    // Clinical behaves identically (the set shape, not a single optionId).
-    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_B}`)[1]);
-    expect(structuredSpy.mock.calls[2][0]).toBe(CLINICAL_QUESTION_ID);
-    expect(JSON.parse(structuredSpy.mock.calls[2][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_B] });
-
     // ImageBased + Interactive likewise capture sets.
-    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`)[2]);
-    expect(structuredSpy.mock.calls[3][0]).toBe(IMAGE_QUESTION_ID);
-    expect(JSON.parse(structuredSpy.mock.calls[3][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_A] });
-    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_B}`)[3]);
-    expect(structuredSpy.mock.calls[4][0]).toBe(INTERACTIVE_QUESTION_ID);
-    expect(JSON.parse(structuredSpy.mock.calls[4][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_B] });
+    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_A}`)[1]);
+    expect(structuredSpy.mock.calls[2][0]).toBe(IMAGE_QUESTION_ID);
+    expect(JSON.parse(structuredSpy.mock.calls[2][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_A] });
+    fireEvent.click(screen.getAllByTestId(`offline-exam-option-${SET_TYPE_OPTION_B}`)[2]);
+    expect(structuredSpy.mock.calls[3][0]).toBe(INTERACTIVE_QUESTION_ID);
+    expect(JSON.parse(structuredSpy.mock.calls[3][1])).toEqual({ selectedOptionIds: [SET_TYPE_OPTION_B] });
   });
 
   it('captures the FULL وصل pairing as the structured pairs payload', async () => {
