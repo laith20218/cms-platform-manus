@@ -1,5 +1,6 @@
 package com.cms.student.security
 
+import com.google.gson.Gson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -33,6 +34,7 @@ class OfflineAnswerSyncFlowTest {
     private val questionIdB = UUID.fromString("99999999-9999-4999-8999-999999999999")
     private val optionId = UUID.fromString("44444444-4444-4444-4444-444444444444")
     private val optionIdB = UUID.fromString("66666666-6666-4666-8666-666666666666")
+    private val optionIdC = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
     private val promptId = UUID.fromString("77777777-7777-4777-8777-777777777777")
     private val targetId = UUID.fromString("88888888-8888-4888-8888-888888888888")
     private val packageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
@@ -280,6 +282,71 @@ class OfflineAnswerSyncFlowTest {
     }
 
     // ------------------------------------------------------------------
+    // W1a — the wire shape: orderedOptionIds reaches the sync request JSON
+    // (regression for review finding C1: the hand-built per-answer body
+    // silently dropped the new field)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `the built sync request json carries orderedOptionIds in the submitted order (C1 regression)`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // A three-option arrangement in an order that is neither the payload order
+        // nor its reverse — the wire array must be EXACTLY the submitted sequence.
+        val studentOrder = listOf(optionIdC, optionId, optionIdB)
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, orderedOptionIds = studentOrder))
+        fixture.coordinator.sync(session, packageId)
+
+        // The C1 finding: HttpsOfflinePackageClient built each answer's JSON
+        // field-by-field, so a new structured field that only the model carried
+        // would never reach the server DTO. Assert the RAW wire JSON — parsed
+        // back from the exact builder the client posts through.
+        val delivered = fixture.syncRequests.single()
+        assertEquals(listOf(questionId), delivered.answers.map { it.questionId })
+        assertEquals(studentOrder, delivered.answers.single().orderedOptionIds)
+
+        val body = buildOfflineSyncRequestBody(Gson(), delivered)
+        assertEquals(packageId.toString(), body.get("packageId").asString)
+        val answerJson = body.getAsJsonArray("answers").single().asJsonObject
+        assertEquals(questionId.toString(), answerJson.get("questionId").asString)
+        assertEquals(
+            "the wire array preserves THE STUDENT'S ORDER verbatim",
+            studentOrder.map(UUID::toString),
+            answerJson.getAsJsonArray("orderedOptionIds").map { it.asString }
+        )
+    }
+
+    @Test
+    fun `the built sync request json keeps every existing per-type shape and omits orderedOptionIds when absent`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, singleOptionId = optionId)
+        fixture.coordinator.captureStructuredAnswer(session, packageId, questionIdB, 10, essayText = "نص")
+        fixture.coordinator.sync(session, packageId)
+
+        val body = buildOfflineSyncRequestBody(Gson(), fixture.syncRequests.single())
+        val answers = body.getAsJsonArray("answers").map { it.asJsonObject }
+        assertEquals(2, answers.size)
+        val single = answers.first { it.get("questionId").asString == questionId.toString() }
+        assertEquals(optionId.toString(), single.get("selectedOptionId").asString)
+        assertFalse(
+            "an answer without an ordering payload OMITS the key (never an empty array)",
+            single.has("orderedOptionIds")
+        )
+        val essay = answers.first { it.get("questionId").asString == questionIdB.toString() }
+        assertEquals("نص", essay.get("essayText").asString)
+        assertFalse(essay.has("orderedOptionIds"))
+        // The shared per-answer envelope fields stay exactly as before.
+        assertTrue(single.get("isCorrect").asBoolean.not())
+        assertTrue(single.has("attemptKey"))
+        assertTrue(single.has("durationSeconds"))
+        assertTrue(single.has("answeredAt"))
+    }
+
+    // ------------------------------------------------------------------
     // Fixture — the coordinator graph over an honest store fake
     // ------------------------------------------------------------------
 
@@ -340,7 +407,7 @@ class OfflineAnswerSyncFlowTest {
         /** Two indexed questions (Mcq + Essay) — the index is what recordAnswer validates. */
         private fun questionsJson() =
             """[{"id":"$questionId","text":"سؤال","type":"Mcq","difficulty":"Easy","tags":[],
-                "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],"images":[],"omittedImageCount":0},
+                "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"},{"id":"$optionIdC","letter":"C","text":"خيار ثالث"}],"images":[],"omittedImageCount":0},
                {"id":"$questionIdB","text":"مقال","type":"Essay","difficulty":"Easy","tags":[],
                 "options":[],"images":[],"omittedImageCount":0}]"""
     }

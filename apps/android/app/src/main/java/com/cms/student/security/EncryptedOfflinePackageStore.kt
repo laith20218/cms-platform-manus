@@ -315,7 +315,16 @@ class EncryptedOfflinePackageStore(
         val attemptKey: String? = null,
         val selectedOptionIds: List<String>? = null,
         val matchingPairs: List<StoredPair>? = null,
-        val essayText: String? = null
+        val essayText: String? = null,
+        /**
+         * W1a — the ordered option-id SEQUENCE of an Ordering answer, in THE
+         * STUDENT'S ORDER (order IS the answer). Mapped BOTH WAYS exactly like
+         * [selectedOptionIds] — including the null-silent per-element UUID parse
+         * (a corrupted id drops out; the arrangement restore then falls back to
+         * the deterministic initial display, so a shortened sequence never
+         * renders as a valid arrangement).
+         */
+        val orderedOptionIds: List<String>? = null
     ) {
         fun toDomain() = OfflineAnswer(
             localAttemptId = UUID.fromString(localAttemptId),
@@ -329,7 +338,8 @@ class EncryptedOfflinePackageStore(
             attemptKey = attemptKey,
             selectedOptionIds = selectedOptionIds?.mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() },
             matchingPairs = matchingPairs?.mapNotNull { it.toDomainOrNull() },
-            essayText = essayText
+            essayText = essayText,
+            orderedOptionIds = orderedOptionIds?.mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() }
         )
 
         companion object {
@@ -339,7 +349,8 @@ class EncryptedOfflinePackageStore(
                 answer.installationId, answer.synced, answer.attemptKey,
                 answer.selectedOptionIds?.map(UUID::toString),
                 answer.matchingPairs?.map { StoredPair.from(it) },
-                answer.essayText
+                answer.essayText,
+                answer.orderedOptionIds?.map(UUID::toString)
             )
 
             fun listFrom(answers: List<OfflineAnswer>) = answers.map(::from)

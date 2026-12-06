@@ -11,6 +11,56 @@ import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
 /**
+ * W1a (2026-12, review finding C1) — the `offline/sync` request body, extracted
+ * from [HttpsOfflinePackageClient.sync] into a PURE builder so the JVM tests can
+ * pin the exact per-answer wire shape. The body is hand-built field-by-field
+ * (never whole-object Gson serialization), which is exactly why this is a
+ * reviewed seam: a structured answer field missing from this builder is
+ * SILENTLY DROPPED from the wire — the C1 finding was that `orderedOptionIds`
+ * would never have reached the server DTO (the bridge/store/coordinator all
+ * carried it, the wire did not). Every new structured shape MUST be added here
+ * and pinned by a raw-JSON test in OfflineAnswerSyncFlowTest.
+ */
+internal fun buildOfflineSyncRequestBody(gson: Gson, request: OfflineSyncRequest): JsonObject = JsonObject().apply {
+    addProperty("packageId", request.packageId.toString())
+    request.examSessionId?.let { addProperty("examSessionId", it.toString()) }
+    // F4 — every pending answer rides with its per-type payload (exactly ONE
+    // shape per answer, the server's contract) + its stable AttemptKey: an
+    // idempotent redelivery acks without a duplicate attempt log, and a new
+    // attemptId (an intentional retake) is a new attempt identity.
+    add("answers", gson.toJsonTree(request.answers.map { answer ->
+        JsonObject().apply {
+            addProperty("questionId", answer.questionId.toString())
+            addProperty("durationSeconds", answer.durationSeconds)
+            addProperty("answeredAt", answer.answeredAt.toString())
+            // The server, not the client, calculates correctness. This field is kept false.
+            addProperty("isCorrect", false)
+            addProperty("attemptKey", answer.effectiveAttemptKey)
+            answer.selectedOptionId?.let { addProperty("selectedOptionId", it.toString()) }
+            answer.selectedOptionIds?.let { ids ->
+                add("selectedOptionIds", gson.toJsonTree(ids.map(UUID::toString)))
+            }
+            // W1a (C1 fix) — the ORDERED sequence of an Ordering answer, in THE
+            // STUDENT'S ORDER (order IS the answer; the server grades the
+            // sequence against the expected order). Emitted exactly like the set
+            // field above; omitted when the answer carries no ordering payload.
+            answer.orderedOptionIds?.takeIf { it.isNotEmpty() }?.let { ids ->
+                add("orderedOptionIds", gson.toJsonTree(ids.map(UUID::toString)))
+            }
+            answer.matchingPairs?.let { pairs ->
+                add("matchingPairs", gson.toJsonTree(pairs.map { pair ->
+                    JsonObject().apply {
+                        addProperty("promptId", pair.promptId.toString())
+                        addProperty("targetId", pair.targetId.toString())
+                    }
+                }))
+            }
+            answer.essayText?.let { addProperty("essayText", it) }
+        }
+    }))
+}
+
+/**
  * HTTPS-only implementation of every backend endpoint consumed by the Android Offline flow.
  * Callers must invoke it off the Android main thread. Tokens and envelopes are never logged.
  *
@@ -102,37 +152,9 @@ class HttpsOfflinePackageClient(
     }
 
     override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {
-        val body = JsonObject().apply {
-            addProperty("packageId", request.packageId.toString())
-            request.examSessionId?.let { addProperty("examSessionId", it.toString()) }
-            // F4 — every pending answer rides with its per-type payload (exactly ONE
-            // shape per answer, the server's contract) + its stable AttemptKey: an
-            // idempotent redelivery acks without a duplicate attempt log, and a new
-            // attemptId (an intentional retake) is a new attempt identity.
-            add("answers", gson.toJsonTree(request.answers.map { answer ->
-                JsonObject().apply {
-                    addProperty("questionId", answer.questionId.toString())
-                    addProperty("durationSeconds", answer.durationSeconds)
-                    addProperty("answeredAt", answer.answeredAt.toString())
-                    // The server, not the client, calculates correctness. This field is kept false.
-                    addProperty("isCorrect", false)
-                    addProperty("attemptKey", answer.effectiveAttemptKey)
-                    answer.selectedOptionId?.let { addProperty("selectedOptionId", it.toString()) }
-                    answer.selectedOptionIds?.let { ids ->
-                        add("selectedOptionIds", gson.toJsonTree(ids.map(UUID::toString)))
-                    }
-                    answer.matchingPairs?.let { pairs ->
-                        add("matchingPairs", gson.toJsonTree(pairs.map { pair ->
-                            JsonObject().apply {
-                                addProperty("promptId", pair.promptId.toString())
-                                addProperty("targetId", pair.targetId.toString())
-                            }
-                        }))
-                    }
-                    answer.essayText?.let { addProperty("essayText", it) }
-                }
-            }))
-        }
+        // W1a — the body rides through the pure builder so the wire shape has
+        // exactly one implementation (and its C1 regression test pins it).
+        val body = buildOfflineSyncRequestBody(gson, request)
         val response = request(
             "POST",
             "offline/sync",

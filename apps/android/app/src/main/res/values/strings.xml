@@ -58,6 +58,11 @@
     <string name="offline_exam_retryable">تعذر إكمال المزامنة؛ بقيت الإجابات المحلية محفوظة.</string>
     <string name="offline_exam_essay_hint">اكتب إجابتك هنا…</string>
     <string name="offline_exam_matching_choose">اختر…</string>
+    <!-- W1a: Ordering (ترتيب) — numbered arrangement with up/down moves; the
+         student's exact sequence is the captured answer. -->
+    <string name="offline_exam_ordering_slot_fmt">%1$d. %2$s. %3$s</string>
+    <string name="offline_exam_ordering_move_up">أعلى</string>
+    <string name="offline_exam_ordering_move_down">أسفل</string>
     <string name="offline_exam_image_unavailable">تعذر عرض صورة السؤال.</string>
     <string name="offline_exam_omitted_images_fmt">لم تُرفق %1$d صورة لضيق المساحة.</string>
 <string name="offline_exam_omitted_images_package_fmt">محتوى غير مكتمل: لم تُرفق %1$d صورة/صور ضمن الحزمة (تعذّر جلبها أو تجاوزت الحد الحجمي) — الأسئلة متاحة، والصور الناقصة مُشار إليها تحت كل سؤال.</string>

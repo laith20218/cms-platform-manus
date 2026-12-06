@@ -185,7 +185,10 @@ class OfflineExamSessionRunner(
                 matchingPairs = answer.matchingPairs?.takeIf { it.isNotEmpty() }?.map { pair ->
                     ExamPendingPairPayload(pair.promptId.toString(), pair.targetId.toString())
                 },
-                essayText = answer.essayText
+                essayText = answer.essayText,
+                // W1a — the Ordering sequence restores VERBATIM (the student's
+                // order IS the answer; never sorted/distincted).
+                orderedOptionIds = answer.orderedOptionIds?.takeIf { it.isNotEmpty() }?.map(UUID::toString)
             )
         }
     )
@@ -214,10 +217,10 @@ class OfflineExamSessionRunner(
 
     /**
      * F4 — records one STRUCTURED answer draft (single option / option-id SET /
-     * matching pairs / essay text) via the runtime, same bounded-wait contract as
-     * [captureAnswer]. LATEST-WINS downstream: the store merges on the pending
-     * attempt identity, so a re-capture under the same attemptKey REPLACES the
-     * earlier draft.
+     * matching pairs / essay text / W1a ordered sequence) via the runtime, same
+     * bounded-wait contract as [captureAnswer]. LATEST-WINS downstream: the store
+     * merges on the pending attempt identity, so a re-capture under the same
+     * attemptKey REPLACES the earlier draft.
      */
     fun captureStructured(questionId: UUID, capture: ExamAnswerCapture, durationSeconds: Int): Boolean {
         if (durationSeconds !in 0..MAX_DURATION_SECONDS) return false

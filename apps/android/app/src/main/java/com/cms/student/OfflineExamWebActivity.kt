@@ -94,7 +94,10 @@ class OfflineExamWebActivity : AppCompatActivity() {
             // ±301 s tolerance) denies with the honest denied_clock code.
             clock = { app.trustedClock().now() },
             // F4 — the structured per-type capture (single option / option SET /
-            // matching pairs / essay text) over the same runtime facade.
+            // matching pairs / essay text / W1a ordered sequence) over the same
+            // runtime facade. The ordered sequence passes through VERBATIM — the
+            // student's order IS the answer (the coordinator validates, never
+            // normalizes it).
             structuredCapture = { pkg, question, capture, duration ->
                 binding?.runtime?.let {
                     runCatching {
@@ -103,7 +106,8 @@ class OfflineExamWebActivity : AppCompatActivity() {
                             singleOptionId = capture.singleOptionId,
                             selectedOptionIds = capture.selectedOptionIds,
                             matchingPairs = capture.matchingPairs,
-                            essayText = capture.essayText
+                            essayText = capture.essayText,
+                            orderedOptionIds = capture.orderedOptionIds
                         )
                     }.getOrDefault(false)
                 } ?: false

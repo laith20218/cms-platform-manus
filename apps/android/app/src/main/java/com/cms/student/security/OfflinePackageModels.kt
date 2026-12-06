@@ -155,7 +155,17 @@ data class OfflineAnswerPair(val promptId: UUID, val targetId: UUID)
  * [selectedOptionId] stays the single-choice compat field (NULL for set/pairs/essay
  * answers); the structured per-type payloads ride [selectedOptionIds] (set semantics
  * — order never matters), [matchingPairs] and [essayText] (capped, see
- * [OfflineAnswerLimits]). [attemptKey] is the client-generated stable identity of
+ * [OfflineAnswerLimits]).
+ *
+ * W1a (2026-12) — Ordering answers ride [orderedOptionIds] with SEQUENCE
+ * semantics: the ids are in THE STUDENT'S ORDER and the ORDER IS THE ANSWER
+ * (the same items in a different order are a DIFFERENT answer, graded
+ * differently). The sequence is preserved VERBATIM end to end — never sorted,
+ * never distincted — and duplicates are INVALID (rejected at capture, an
+ * arrangement is a permutation of the question's options). This is deliberately
+ * a SEPARATE field from [selectedOptionIds]: that one carries set semantics
+ * (MultipleSelect, order irrelevant), this one carries the exact sequence.
+ * [attemptKey] is the client-generated stable identity of
  * ONE attempt of ONE question ("$attemptId:$questionId" — [effectiveAttemptKey]
  * derives it when the caller left it null): a re-capture under the same key REPLACES
  * the earlier draft (LATEST-WINS, never a duplicate), and a re-delivery of the same
@@ -174,7 +184,15 @@ data class OfflineAnswer(
     val attemptKey: String? = null,
     val selectedOptionIds: List<UUID>? = null,
     val matchingPairs: List<OfflineAnswerPair>? = null,
-    val essayText: String? = null
+    val essayText: String? = null,
+    /**
+     * W1a — the ordered option-id SEQUENCE of an Ordering answer, in THE
+     * STUDENT'S ORDER (see the class KDoc: order IS the answer). Nullable +
+     * defaulted only for constructor ergonomics — Gson builds this class through
+     * Unsafe (no no-arg constructor), so a field absent from the stored JSON
+     * stays NULL even with the Kotlin default; consume with `?:`/`orEmpty()`.
+     */
+    val orderedOptionIds: List<UUID>? = null
 ) {
     /** The stable redelivery/dedup identity of THIS attempt of this question. */
     val effectiveAttemptKey: String get() = attemptKey ?: "$localAttemptId:$questionId"
@@ -183,7 +201,8 @@ data class OfflineAnswer(
     fun hasPayload(): Boolean = selectedOptionId != null ||
         !selectedOptionIds.isNullOrEmpty() ||
         !matchingPairs.isNullOrEmpty() ||
-        !essayText.isNullOrBlank()
+        !essayText.isNullOrBlank() ||
+        !orderedOptionIds.isNullOrEmpty()
 }
 
 /** F4 — shared client-side capture bounds (the server enforces the same caps).

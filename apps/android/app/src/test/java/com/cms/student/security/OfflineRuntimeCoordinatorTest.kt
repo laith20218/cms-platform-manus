@@ -292,6 +292,65 @@ class OfflineRuntimeCoordinatorTest {
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
+    // ------------------------------------------------------------------
+    // W1a — the ordered (Ordering) capture shape
+    // ------------------------------------------------------------------
+
+    @Test fun `ordered capture persists the exact sequence and it round-trips from pendingAnswers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+
+        // Deliberately NOT the payload order — the student's order IS the answer.
+        val studentOrder = listOf(optionIdB, optionId)
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, orderedOptionIds = studentOrder))
+
+        val pending = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, pending.size)
+        // The EXACT sequence survives the coordinator→store path: not sorted, not
+        // distincted (this is the restore path a recreated player consumes).
+        assertEquals(studentOrder, pending.single().orderedOptionIds)
+        assertNull("exactly one shape: the sibling payload fields stay null", pending.single().selectedOptionIds)
+        assertNull(pending.single().matchingPairs)
+        assertNull(pending.single().essayText)
+
+        // LATEST-WINS: re-arranging replaces the draft with the NEW sequence.
+        val rearranged = listOf(optionId, optionIdB)
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 20, orderedOptionIds = rearranged))
+        val replaced = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, replaced.size)
+        assertEquals(rearranged, replaced.single().orderedOptionIds)
+    }
+
+    @Test fun `ordered capture with duplicate ids is rejected and nothing is persisted`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // An arrangement is a PERMUTATION of the question's options — a duplicate
+        // id is a corrupt arrangement and fails CLOSED (never normalized away).
+        assertFalse(
+            fixture.coordinator.captureStructuredAnswer(
+                session, packageId, questionId, 10, orderedOptionIds = listOf(optionId, optionIdB, optionId)
+            )
+        )
+        assertTrue(
+            "a rejected capture must not persist anything",
+            fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty()
+        )
+    }
+
+    @Test fun `an empty ordered capture is treated as an absent shape and fails closed`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // An empty sequence is not an answer: the draft would carry NO payload
+        // shape, which the exactly-one contract rejects.
+        assertFalse(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, orderedOptionIds = emptyList()))
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
+    }
+
     private inner class Fixture(
         active: Boolean,
         enabled: Boolean = true,
