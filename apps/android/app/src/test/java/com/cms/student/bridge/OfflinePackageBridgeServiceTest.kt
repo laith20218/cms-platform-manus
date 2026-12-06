@@ -786,6 +786,24 @@ class OfflinePackageBridgeServiceTest {
     }
 
     @Test
+    fun `openOfflineExam never launches a server-confirmed REVOKED record - H4`() {
+        // W2 review finding H4: the runner denies a revoked package anyway, but the
+        // bridge must not START the misleading "opening" funnel for content whose
+        // data can never be used again. The record (and its pending answers) stays
+        // for the explicit destructive-removal decision.
+        val launches = mutableListOf<String>()
+        // A stored record whose last server verdict was REVOKED (the coordinator
+        // writes this via updateConfirmedStatus on a confirmed non-active refresh).
+        val service = service(
+            store = FakeStore(listOf(storedPackage(status = RevocationStatus.REVOKED))),
+            nativeSession = OfflineSession(userId, "native-token", installation),
+            examLauncher = { launches += it }
+        )
+        assertEquals(OfflinePackageBridgeService.REVOKED, service.openOfflineExam(packageId.toString()))
+        assertEquals(0, launches.size)
+    }
+
+    @Test
     fun `the onWebStudentBound seam reports every successful web session binding`() {
         val token = webJwt(userId.toString())
         // The run-download path reports the web student after a successful download.

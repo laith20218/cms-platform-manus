@@ -268,6 +268,14 @@ class OfflinePackageBridgeService(
         val user = storeBoundStudentId() ?: return DENIED_NATIVE_SESSION
         val stored = runCatching { packageStore.load(id, user, installationId()) }.getOrNull() ?: return ABSENT
         if (!stored.envelope.manifest.expiresAt.isAfter(clock())) return DENIED_STALE
+        // W2 (review finding H4): a server-confirmed REVOKED record is never
+        // launched — the runner would deny it anyway (openOnline refreshes, and
+        // continueOffline requires an ACTIVE confirmation), but "opening" a
+        // package whose content can never be used again is a misleading funnel.
+        // The record itself (and its pending answers) stays until the student
+        // explicitly confirms the destructive removal (removeOfflinePackage /
+        // removeOfflinePackageConfirmed).
+        if (stored.lastConfirmedStatus == RevocationStatus.REVOKED) return REVOKED
         // W3 (UX 2A): the hardened exam webview (OfflineExamWebActivity) owns the
         // player — the launcher seam is constructor-injected so JVM tests can
         // freeze it. CmsApplication posts the start to the main thread.

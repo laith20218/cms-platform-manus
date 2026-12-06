@@ -241,6 +241,19 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
     }
   };
 
+  // W2 (review finding H4): the packages surface mirrors the course-episode
+  // pattern — 'opening' means the native player launched (its own denial screens
+  // cover the rest); anything else the bridge answered (a server-confirmed
+  // revoked record answers 'revoked' and never launches) is surfaced honestly
+  // instead of dying as a silent click.
+  const handleOpenPackage = (packageId: string) => {
+    const code = nativeOpenOfflineExam(packageId);
+    if (code && code !== 'opening') {
+      const message = nativePackageDenyMessage(code);
+      if (message) toast.error(message);
+    }
+  };
+
   // Arrow keys move between the three tabs (click + aria-selected carry the
   // primary contract; this keeps the tablist fully keyboard-operable).
   const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -365,7 +378,7 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
                 loading={loading}
                 surfaceActive={packagesActive}
                 shellPresent={shellPresent}
-                onOpen={nativeOpenOfflineExam}
+                onOpen={handleOpenPackage}
                 onRemove={handleRemovePackage}
               />
             </div>
