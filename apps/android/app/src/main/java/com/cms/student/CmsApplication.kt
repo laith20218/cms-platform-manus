@@ -688,7 +688,11 @@ class AuthenticatedOfflineRuntime internal constructor(
     fun captureAnswer(packageId: UUID, questionId: UUID, selectedOptionId: UUID, durationSeconds: Int) =
         coordinator.captureAnswer(session, packageId, questionId, selectedOptionId, durationSeconds)
 
-    /** F4 — the structured per-type capture (single option / option SET / matching pairs / essay). */
+    /**
+     * F4 — the structured per-type capture (single option / option SET / matching
+     * pairs / essay). W1a — [orderedOptionIds] is the Ordering shape: the option
+     * ids in THE STUDENT'S ORDER (sequence semantics, preserved verbatim).
+     */
     fun captureStructuredAnswer(
         packageId: UUID,
         questionId: UUID,
@@ -696,13 +700,15 @@ class AuthenticatedOfflineRuntime internal constructor(
         singleOptionId: UUID? = null,
         selectedOptionIds: List<UUID>? = null,
         matchingPairs: List<com.cms.student.security.OfflineAnswerPair>? = null,
-        essayText: String? = null
+        essayText: String? = null,
+        orderedOptionIds: List<UUID>? = null
     ) = coordinator.captureStructuredAnswer(
         session, packageId, questionId, durationSeconds,
         singleOptionId = singleOptionId,
         selectedOptionIds = selectedOptionIds,
         matchingPairs = matchingPairs,
-        essayText = essayText
+        essayText = essayText,
+        orderedOptionIds = orderedOptionIds
     )
     fun pendingAnswers(packageId: UUID) = coordinator.pendingAnswers(session, packageId)
     fun sync(packageId: UUID, examSessionId: UUID? = null) = coordinator.sync(session, packageId, examSessionId)

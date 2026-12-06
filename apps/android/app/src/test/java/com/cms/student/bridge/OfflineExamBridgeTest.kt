@@ -7,6 +7,7 @@ import com.google.gson.JsonParser
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -543,5 +544,98 @@ class OfflineExamBridgeTest {
         val empty = pending[4].asJsonObject
         assertEquals(1, empty.size())
         assertEquals(questionIdString, empty.get("questionId").asString)
+    }
+
+    // ------------------------------------------------------------------
+    // W1a — the ordered (Ordering) structured shape: parse + serialize
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `ordered capture parses a valid ordered array preserving the student's order`() {
+        val bridge = bridge({ allowedUrl })
+        // Deliberately NOT the fixture's natural option order — the sequence must
+        // survive verbatim, never sorted or distincted.
+        val orderedJson = """{"orderedOptionIds":["$otherOptionIdString","$optionIdString"]}"""
+
+        assertEquals(OfflineExamBridge.RECORDED, bridge.captureOfflineStructuredAnswer(questionIdString, orderedJson, 12))
+        val call = structuredCaptureCalls.single()
+        assertEquals(questionId, call.question)
+        assertEquals(12, call.duration)
+        val capture = call.capture
+        assertEquals(listOf(UUID.fromString(otherOptionIdString), optionId), capture.orderedOptionIds)
+        assertNull("exactly one shape: the other payload fields stay null", capture.singleOptionId)
+        assertNull(capture.selectedOptionIds)
+        assertNull(capture.matchingPairs)
+        assertNull(capture.essayText)
+        assertTrue(captureCalls.isEmpty()) // the legacy single capture stays untouched
+    }
+
+    @Test
+    fun `parseStructuredAnswer rejects duplicate empty oversized and non-uuid ordered arrays`() {
+        val duplicateJson = """{"orderedOptionIds":["$optionIdString","$otherOptionIdString","$optionIdString"]}"""
+        val emptyJson = """{"orderedOptionIds":[]}"""
+        val nonUuidJson = """{"orderedOptionIds":["$optionIdString","not-a-uuid"]}"""
+        val tooManyIds = (1..OfflineExamBridge.MAX_STRUCTURED_ITEMS + 1)
+            .map { index -> UUID.nameUUIDFromBytes("w1a-ordering-$index".toByteArray()).toString() }
+        val oversizedJson = """{"orderedOptionIds":[${tooManyIds.joinToString(",") { "\"$it\"" }}]}"""
+
+        assertNull("duplicates are invalid — an arrangement is a permutation", bridge({ allowedUrl }).parseStructuredAnswer(duplicateJson))
+        assertNull("an empty arrangement is not an answer", bridge({ allowedUrl }).parseStructuredAnswer(emptyJson))
+        assertNull("every element must be a canonical UUID", bridge({ allowedUrl }).parseStructuredAnswer(nonUuidJson))
+        assertNull("more than MAX_STRUCTURED_ITEMS entries is invalid", bridge({ allowedUrl }).parseStructuredAnswer(oversizedJson))
+        assertTrue(structuredCaptureCalls.isEmpty())
+    }
+
+    @Test
+    fun `parseStructuredAnswer accepts the ordered shape at exactly the 64-item cap`() {
+        val ids = (1..OfflineExamBridge.MAX_STRUCTURED_ITEMS)
+            .map { index -> UUID.nameUUIDFromBytes("w1a-ordering-cap-$index".toByteArray()).toString() }
+        val capture = bridge({ allowedUrl }).parseStructuredAnswer("""{"orderedOptionIds":[${ids.joinToString(",") { "\"$it\"" }}]}""")
+        assertEquals("the 1..MAX bound is inclusive at the cap", ids.map(UUID::fromString), capture?.orderedOptionIds)
+    }
+
+    @Test
+    fun `parseStructuredAnswer rejects the ordered shape combined with any other shape`() {
+        val twoShapes = listOf(
+            """{"orderedOptionIds":["$optionIdString"],"selectedOptionId":"$optionIdString"}""",
+            """{"orderedOptionIds":["$optionIdString"],"selectedOptionIds":["$optionIdString"]}""",
+            """{"orderedOptionIds":["$optionIdString"],"matchingPairs":[{"promptId":"$optionIdString","targetId":"$otherOptionIdString"}]}""",
+            """{"orderedOptionIds":["$optionIdString"],"essayText":"نص"}"""
+        )
+        twoShapes.forEach { payload ->
+            assertNull("exactly ONE shape per capture: '$payload'", bridge({ allowedUrl }).parseStructuredAnswer(payload))
+        }
+        assertTrue(structuredCaptureCalls.isEmpty())
+    }
+
+    @Test
+    fun `a pending ordering answer serializes orderedOptionIds in the student's order and omits it when absent`() {
+        val payload = ExamPayload(
+            packageId = packageId,
+            subjectIds = listOf(subjectId),
+            expiresAt = "2027-01-01T00:00:00Z",
+            questions = emptyList(),
+            pendingAnswers = listOf(
+                ExamPendingAnswerPayload(questionId = questionIdString, orderedOptionIds = listOf(otherOptionIdString, optionIdString)),
+                ExamPendingAnswerPayload(questionIdString, selectedOptionId = optionIdString)
+            )
+        )
+        val root = JsonParser.parseString(serializeExamPayload(payload)).asJsonObject
+        val pending = root.get("pendingAnswers").asJsonArray
+
+        // The restored sequence rides the payload VERBATIM — in the student's order.
+        val ordered = pending[0].asJsonObject
+        assertEquals(questionIdString, ordered.get("questionId").asString)
+        assertEquals(listOf(otherOptionIdString, optionIdString), ordered.getAsJsonArray("orderedOptionIds").map { it.asString })
+        assertFalse("exactly one shape: the sibling payload fields are omitted", ordered.has("selectedOptionId"))
+        assertFalse(ordered.has("selectedOptionIds"))
+        assertFalse(ordered.has("matchingPairs"))
+        assertFalse(ordered.has("essayText"))
+
+        // An answer without an ordering payload OMITS the key (never an empty array
+        // or JSON null) — the wrapper treats absence as "no arrangement".
+        val plain = pending[1].asJsonObject
+        assertFalse(plain.has("orderedOptionIds"))
+        assertEquals(optionIdString, plain.get("selectedOptionId").asString)
     }
 }

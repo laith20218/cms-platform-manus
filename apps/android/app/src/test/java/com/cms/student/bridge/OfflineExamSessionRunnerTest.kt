@@ -37,6 +37,7 @@ class OfflineExamSessionRunnerTest {
     private val packageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
     private val questionId = UUID.fromString("aaaaaaaa-1111-4222-8333-444444444444")
     private val optionId = UUID.fromString("bbbbbbbb-1111-4222-8333-444444444444")
+    private val optionIdB = UUID.fromString("bbbbbbbb-2222-4222-8333-444444444444")
     private val installation = "installation-a"
     private val now = Instant.parse("2026-12-01T12:00:00Z")
     private val session = OfflineSession(userId, "native-token", installation)
@@ -393,6 +394,27 @@ class OfflineExamSessionRunnerTest {
     }
 
     @Test
+    fun `a pending ordering answer restores its exact ordered sequence in the payload`() {
+        // W1a — the student's arrangement must round-trip through the web-contract
+        // payload VERBATIM: the restored sequence is what the page re-renders.
+        val studentOrder = listOf(optionIdB, optionId)
+        val pending = pendingAnswer().copy(selectedOptionId = null, orderedOptionIds = studentOrder)
+        val store = FakeStore(listOf(storedPackage()))
+        val fakes = RuntimeFakes(questions(), listOf(pending))
+        val runner = runner(store, session, fakes)
+        runner.start()
+        val ready = runner.stateSnapshot() as ExamPayloadState.Ready
+        val root = JsonParser.parseString(ready.json).asJsonObject
+        val pendingJson = root.get("pendingAnswers").asJsonArray.single().asJsonObject
+        assertEquals(questionId.toString(), pendingJson.get("questionId").asString)
+        assertEquals(studentOrder.map(UUID::toString), pendingJson.getAsJsonArray("orderedOptionIds").map { it.asString })
+        assertFalse("exactly one shape: the sibling payload keys are omitted", pendingJson.has("selectedOptionId"))
+        assertFalse(pendingJson.has("selectedOptionIds"))
+        assertFalse(pendingJson.has("matchingPairs"))
+        assertFalse(pendingJson.has("essayText"))
+    }
+
+    @Test
     fun `both open paths null deny with denied_package`() {
         val store = FakeStore(listOf(storedPackage()))
         val fakes = RuntimeFakes(questions(), emptyList())
@@ -535,6 +557,19 @@ class OfflineExamSessionRunnerTest {
         assertTrue(fakes.structuredCalls.isEmpty())
         fakes.structuredCaptureThrows = true
         assertFalse(runner.captureStructured(questionId, capture, 5))
+    }
+
+    @Test
+    fun `structured capture passes an ordered arrangement to the facade verbatim`() {
+        val store = FakeStore(listOf(storedPackage()))
+        val fakes = RuntimeFakes(questions(), emptyList())
+        val runner = runner(store, session, fakes)
+        // W1a — the ordered SEQUENCE is the capture: the exact order the student
+        // left (never sorted/distincted) reaches the runtime facade unchanged.
+        val capture = ExamAnswerCapture(orderedOptionIds = listOf(optionIdB, optionId))
+        assertTrue(runner.captureStructured(questionId, capture, 15))
+        assertEquals(listOf(StructuredCall(packageId, questionId, capture, 15)), fakes.structuredCalls)
+        assertTrue(fakes.captureCalls.isEmpty()) // the legacy single capture is never consulted
     }
 
     @Test

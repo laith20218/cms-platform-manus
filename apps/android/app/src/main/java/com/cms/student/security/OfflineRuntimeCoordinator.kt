@@ -143,6 +143,14 @@ class OfflineRuntimeCoordinator(
      * On app death mid-sync nothing is lost: the draft is persisted (encrypted)
      * BEFORE any sync request, and only an explicit per-answer acknowledgment
      * removes it.
+     *
+     * W1a — the ORDERED shape: [orderedOptionIds] carries the student's exact
+     * SEQUENCE of an Ordering answer. ORDER IS THE ANSWER, so the list is
+     * preserved VERBATIM — it must NEVER be normalized (no `.distinct()`, no
+     * sort) on this path; the SET parameter keeps its own distinct() because a
+     * set genuinely has no order. Validation instead of normalization: null or
+     * empty is treated as an absent shape, a duplicate id is a corrupt arrangement
+     * and fails CLOSED (false, nothing persisted).
      */
     fun captureStructuredAnswer(
         session: OfflineSession,
@@ -154,9 +162,15 @@ class OfflineRuntimeCoordinator(
         singleOptionId: UUID? = null,
         selectedOptionIds: List<UUID>? = null,
         matchingPairs: List<OfflineAnswerPair>? = null,
-        essayText: String? = null
+        essayText: String? = null,
+        orderedOptionIds: List<UUID>? = null
     ): Boolean {
         if (durationSeconds < 0) return false
+        // W1a — validate (never normalize) the ordered sequence: a duplicate id is
+        // an invalid arrangement (an arrangement is a permutation of the question's
+        // options) and is rejected fail-closed; the sequence otherwise passes
+        // through VERBATIM — the student's order is the answer.
+        if (!orderedOptionIds.isNullOrEmpty() && orderedOptionIds.distinct().size != orderedOptionIds.size) return false
         // F12 remediation (M1/L3): capture consumes TRUSTED time. An uncertain
         // clock (never anchored, or the wall clock contradicting the persisted
         // anchor beyond ±301 s) DENIES capture — fail closed, never a wall-clock
@@ -175,7 +189,8 @@ class OfflineRuntimeCoordinator(
             installationId = session.installationId,
             selectedOptionIds = selectedOptionIds?.takeIf { it.isNotEmpty() }?.distinct(),
             matchingPairs = matchingPairs?.takeIf { it.isNotEmpty() },
-            essayText = cappedEssay
+            essayText = cappedEssay,
+            orderedOptionIds = orderedOptionIds?.takeIf { it.isNotEmpty() }
         )
         if (!draft.hasPayload()) return false
         return packageStore.recordAnswer(draft, session.studentId, session.installationId)
