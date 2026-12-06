@@ -66,6 +66,15 @@ export interface NativeOfflinePackageRow {
   questionCount?: number;
   pendingAnswerCount?: number;
   downloadedAt?: string;
+  /**
+   * W3 (incomplete images) — the package-level aggregate of images the server
+   * omitted from the package (unfetchable/oversized/blank). Optional: the native
+   * row OMITS the field when the aggregate is unknown (legacy record / not yet
+   * parsed) — undefined must never be read as 0 ("complete"). Junk-tolerant:
+   * garbage values parse to undefined and the panel shows no chip (fail closed
+   * to the PRE-W3 row shape, never a fake count).
+   */
+  omittedImageCount?: number;
 }
 
 /** Request payload for downloadOfflinePackage — serialized by the wrapper itself. */
@@ -156,6 +165,9 @@ export function nativeListOfflinePackages(): NativeOfflinePackageRow[] | null {
         questionCount: validCount(row.questionCount),
         pendingAnswerCount: validCount(row.pendingAnswerCount),
         downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
+        // W3: bounded optional count — undefined when the native row omits it or
+        // sends junk (never coerced to 0; the panel only warns on a real > 0).
+        omittedImageCount: validCount(row.omittedImageCount),
       });
     }
     return rows;

@@ -72,6 +72,9 @@ class OfflineExamSessionRunnerTest {
 
         override fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
 
+        /** W3 (incomplete images): the runner never parses plaintext; no-op default for the new store seam. */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) = Unit
+
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean = false
 
         override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> = emptyList()
@@ -616,6 +619,8 @@ class OfflineExamSessionRunnerTest {
         override fun load(packageId: UUID, userId: UUID, installationId: String): StoredOfflinePackage? = error("boom")
         override fun listAll(userId: UUID, installationId: String): List<StoredOfflinePackage> = emptyList()
         override fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
+        /** W3 (incomplete images): the throwing store stays a no-op here (load is the only path under test). */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) = Unit
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean = false
         override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> = emptyList()
         override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) = Unit

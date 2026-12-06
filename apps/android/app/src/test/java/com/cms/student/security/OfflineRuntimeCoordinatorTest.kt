@@ -420,6 +420,74 @@ class OfflineRuntimeCoordinatorTest {
         assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
+    /**
+     * W3 (incomplete images) — three Mcq questions carrying omittedImageCount
+     * 2 + 0 + 1: the package-level aggregate must be 3 after EVERY parse
+     * (download verification, openOnline, continueOffline — same sum, same
+     * persistence, idempotent latest-wins).
+     */
+    private fun omittedImagesQuestionJson() = """[
+        {"id":"$questionId","text":"سؤال بصورتين ناقصتين","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":2},
+        {"id":"$matchingQuestionId","text":"سؤال سليم","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":0},
+        {"id":"$essayQuestionId","text":"سؤال بصورة ناقصة","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":1}
+    ]"""
+
+    @Test fun `download persists the package-level omitted-image aggregate alongside the question index`() {
+        // W3 (Owner decision 3C): the verification decrypt inside download() PARSES
+        // the plaintext (same validation as open) and persists the aggregate
+        // immediately — a listing rendered right after download is already honest.
+        val fixture = Fixture(active = true, contentVersion = 2, plaintext = ::omittedImagesQuestionJson)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+
+        assertEquals(listOf(packageId to 3), fixture.store.imageOmissionSummaries)
+        val stored = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull(stored)
+        assertEquals(3, stored!!.omittedImageCount)
+        assertEquals(3, stored.questionIds.size)
+    }
+
+    @Test fun `an unparseable plaintext fails the download closed instead of shipping an unopenable package`() {
+        // W3: the download verification decrypt now parses — a package whose
+        // plaintext cannot parse must fail the download (invalidate + null),
+        // never surface as a "downloaded but unopenable" row.
+        val fixture = Fixture(active = true, plaintext = { "not-json-at-all" })
+        assertNull(fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertTrue(fixture.store.imageOmissionSummaries.isEmpty())
+    }
+
+    @Test fun `reopening via continueOffline re-parses and re-persists the same aggregate`() {
+        // W3 persistence: offline reopening re-derives the SAME sum from the SAME
+        // envelope and re-writes it (idempotent latest-wins) — the incompleteness
+        // status survives app death and airplane-mode reopens.
+        val fixture = Fixture(active = true, contentVersion = 2, plaintext = ::omittedImagesQuestionJson)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        fixture.store.imageOmissionSummaries.clear()
+
+        val reopened = fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1))
+        assertNotNull(reopened)
+        assertEquals(3, reopened!!.sumOf { it.omittedImageCount })
+        // The re-open re-persisted the aggregate (and only it — the sum is stable).
+        assertEquals(listOf(packageId to 3), fixture.store.imageOmissionSummaries)
+        assertEquals(3, fixture.store.load(packageId, userId, session.installationId)!!.omittedImageCount)
+    }
+
+    @Test fun `a legacy record without the aggregate field reads as null, never zero`() {
+        // W3 Gson/Unsafe semantics: a record persisted before this field existed
+        // has NO aggregate — null means "not computed yet" and must never be
+        // consumed as 0 ("complete"). The bridge listing omits the row field then.
+        val fixture = Fixture(active = true)
+        fixture.store.saveEnvelope(envelope(contentVersion = 1), session.studentId, session.installationId)
+        fixture.store.updateConfirmedStatus(packageId, RevocationStatus.ACTIVE, now, session.studentId, session.installationId)
+        assertNull(fixture.store.load(packageId, userId, session.installationId)!!.omittedImageCount)
+    }
+
     private inner class Fixture(
         active: Boolean,
         enabled: Boolean = true,
@@ -474,6 +542,8 @@ class OfflineRuntimeCoordinatorTest {
     /** JVM fake of the encrypted store — binding-checked, question index kept inside the domain record (W2). */
     private class InMemoryStore : IOfflinePackageStore {
         private val records = mutableMapOf<UUID, StoredOfflinePackage>()
+        /** W3 — every recordImageOmissionSummary call (packageId → aggregate), for idempotence assertions. */
+        val imageOmissionSummaries = mutableListOf<Pair<UUID, Int>>()
         override fun saveEnvelope(envelope: OfflinePackageEnvelope, userId: UUID, installationId: String) {
             records[envelope.manifest.packageId] = StoredOfflinePackage(1, envelope, RevocationStatus.UNKNOWN, null, emptyList())
         }
@@ -489,6 +559,14 @@ class OfflineRuntimeCoordinatorTest {
                 it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
             } ?: return
             records[packageId] = current.copy(questionIds = questionIds.toSet().toList())
+        }
+        /** W3 — mirrors the encrypted store's replaceQuestionIndex guards; the aggregate rides the domain record (round-trip). */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+            val current = records[packageId]?.takeIf {
+                it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
+            } ?: return
+            imageOmissionSummaries += packageId to omittedImageCount
+            records[packageId] = current.copy(omittedImageCount = omittedImageCount)
         }
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
             val current = records[answer.packageId] ?: return false

@@ -65,6 +65,12 @@ class OfflinePackageBridgeServiceTest {
             records[packageId] = current.copy(questionIds = questionIds.toList())
         }
 
+        /** W3 — mirrors the encrypted store's guards; the packages surface itself never calls it. */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+            val current = records[packageId]?.takeIf { binding(it, userId, installationId) } ?: return
+            records[packageId] = current.copy(omittedImageCount = omittedImageCount)
+        }
+
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean = false
 
         /** W2 revocation-confirm: real pending answers so the confirm gate is testable. */
@@ -138,14 +144,17 @@ class OfflinePackageBridgeServiceTest {
         status: RevocationStatus = RevocationStatus.ACTIVE,
         expiresAt: Instant = now.plusSeconds(3600),
         questionIds: List<UUID> = emptyList(),
-        answers: List<OfflineAnswer> = emptyList()
+        answers: List<OfflineAnswer> = emptyList(),
+        /** W3 — the persisted omitted-image aggregate; null (default) = legacy/not-yet-parsed record. */
+        omittedImageCount: Int? = null
     ): StoredOfflinePackage = StoredOfflinePackage(
         version = 1,
         envelope = envelope(pkgId = pkgId, expiresAt = expiresAt),
         lastConfirmedStatus = status,
         lastConfirmedAt = now,
         answers = answers,
-        questionIds = questionIds
+        questionIds = questionIds,
+        omittedImageCount = omittedImageCount
     )
 
     /** A realistic unsynced answer for [storedPackage] fixtures. */
@@ -572,6 +581,36 @@ class OfflinePackageBridgeServiceTest {
         val row = JsonParser.parseString(service.listOfflinePackages()).asJsonArray.single().asJsonObject
         assertFalse(row.has("questionCount"))
         assertEquals(0, row.get("pendingAnswerCount").asInt)
+    }
+
+    // W3 (incomplete images) — the listing row carries the stored aggregate so a
+    // package with omitted images is never listed exactly like a complete one.
+
+    @Test
+    fun `a stored omitted-image aggregate rides the listing row`() {
+        val store = FakeStore(listOf(storedPackage(omittedImageCount = 3)))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        val row = JsonParser.parseString(service.listOfflinePackages()).asJsonArray.single().asJsonObject
+        assertEquals(3, row.get("omittedImageCount").asInt)
+    }
+
+    @Test
+    fun `a fully successful aggregate of zero rides the row explicitly (honest zero, never a guess)`() {
+        val store = FakeStore(listOf(storedPackage(omittedImageCount = 0)))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        val row = JsonParser.parseString(service.listOfflinePackages()).asJsonArray.single().asJsonObject
+        assertEquals(0, row.get("omittedImageCount").asInt)
+    }
+
+    @Test
+    fun `the row omits omittedImageCount when the aggregate is unknown (legacy record)`() {
+        // A record written before the field existed (or an envelope saved but
+        // never parsed) has NO aggregate — the row must OMIT the field rather
+        // than guess 0: the web panel then shows no chip instead of "complete".
+        val store = FakeStore(listOf(storedPackage(omittedImageCount = null)))
+        val service = service(store = store, nativeSession = OfflineSession(userId, "native-token", installation))
+        val row = JsonParser.parseString(service.listOfflinePackages()).asJsonArray.single().asJsonObject
+        assertFalse(row.has("omittedImageCount"))
     }
 
     @Test
