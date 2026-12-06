@@ -271,13 +271,27 @@ public class QuestionQueryHandlers :
     );
 
     /// <summary>Wave 16.2 (C3-1): student-view mapper for the random draw — same shape as
-    /// the admin preview endpoint (no correctness flags, no explanation).</summary>
+    /// the admin preview endpoint (no correctness flags, no explanation). Decision A
+    /// (2026-12): an Ordering question's options ship in the DETERMINISTIC DISPLAY
+    /// SHUFFLE with display-index letters — the bank order/letters are the answer key
+    /// and must never ride a student payload.</summary>
     private static QuestionPreviewDto MapToPreview(Question q) => new(
         q.Id, q.Text, q.Type.ToString(), q.Difficulty.ToString(), q.Tags,
-        q.Options.OrderBy(o => o.SortOrder)
-            .Select(o => new PreviewOptionDto(o.Id, o.OptionLetter, o.Text, o.ImageUrl)).ToList(),
+        MapPreviewOptions(q),
         q.Images.OrderBy(i => i.SortOrder)
             .Select(i => new PreviewImageDto(i.ImageUrl, i.AltText, i.SortOrder)).ToList());
+
+    private static List<PreviewOptionDto> MapPreviewOptions(Question q)
+    {
+        if (q.Type == QuestionType.Ordering)
+        {
+            var shuffled = CMS.Application.Common.OrderingSemantics.ShuffledForDisplay(q.Id.ToString(), q.Options, option => option.Id);
+            return shuffled.Select((option, index) => new PreviewOptionDto(
+                option.Id, CMS.Application.Common.OrderingSemantics.DisplayLetter(index), option.Text, option.ImageUrl)).ToList();
+        }
+        return q.Options.OrderBy(o => o.SortOrder)
+            .Select(o => new PreviewOptionDto(o.Id, o.OptionLetter, o.Text, o.ImageUrl)).ToList();
+    }
 
     /// <summary>
     /// W14.5 (Phase A) — resolves every question-image and option-image reference
@@ -543,6 +557,19 @@ public class QuestionCommandHandlers :
             var selectedIds = ParseSelectedOptionIds(submittedAnswer);
             isCorrect = selectedIds.Count > 0 && selectedIds.ToHashSet().SetEquals(expectedIds);
         }
+        else if (question.Type == QuestionType.Ordering)
+        {
+            // Decision A (2026-12) — the Ordering SEQUENCE answer: a JSON array of
+            // option ids in the student's arrangement. An invalid permutation rejects
+            // (never graded on a guessed shape); a valid arrangement grades by exact
+            // element-wise order against the authoring sequence — the same items in a
+            // different order grade differently.
+            var expectedSequence = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id).ToList();
+            var orderedIds = CMS.Application.Common.OrderingSemantics.ParseOrderedIds(submittedAnswer);
+            if (!CMS.Application.Common.OrderingSemantics.IsValidPermutation(orderedIds, expectedSequence))
+                throw new DomainException("الإجابة لا تنتمي إلى خيارات سؤال الترتيب");
+            isCorrect = CMS.Application.Common.OrderingSemantics.MatchesExpectedSequence(orderedIds, expectedSequence);
+        }
         else
         {
             isCorrect = submittedAnswer == correctOption?.Id.ToString();
@@ -576,12 +603,26 @@ public class QuestionCommandHandlers :
         await _unitOfWork.SaveChangesAsync(ct);
 
         // Build response
-        var correctOptionIdDisplay = question.Type == QuestionType.MultipleSelect
-            ? string.Join(",", correctOptions.Select(o => o.Id))
-            : correctOption?.Id.ToString() ?? "";
-        var correctOptionLetterDisplay = question.Type == QuestionType.MultipleSelect
-            ? string.Join(",", correctOptions.Select(o => o.OptionLetter))
-            : correctOption?.OptionLetter ?? "";
+        string correctOptionIdDisplay;
+        string correctOptionLetterDisplay;
+        if (question.Type == QuestionType.Ordering)
+        {
+            // Decision A (2026-12) — the reveal is the authoring SEQUENCE (post-answer,
+            // the key may ship): ids and letters in SortOrder order.
+            var orderedReveal = question.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).ToList();
+            correctOptionIdDisplay = string.Join(",", orderedReveal.Select(o => o.Id));
+            correctOptionLetterDisplay = string.Join(" ← ", orderedReveal.Select(o => o.OptionLetter));
+        }
+        else if (question.Type == QuestionType.MultipleSelect)
+        {
+            correctOptionIdDisplay = string.Join(",", correctOptions.Select(o => o.Id));
+            correctOptionLetterDisplay = string.Join(",", correctOptions.Select(o => o.OptionLetter));
+        }
+        else
+        {
+            correctOptionIdDisplay = correctOption?.Id.ToString() ?? "";
+            correctOptionLetterDisplay = correctOption?.OptionLetter ?? "";
+        }
         return new AnswerResultDto(
             IsCorrect: isCorrect,
             CorrectOptionId: correctOptionIdDisplay,

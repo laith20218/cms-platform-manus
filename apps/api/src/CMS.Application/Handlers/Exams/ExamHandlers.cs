@@ -197,7 +197,15 @@ public sealed class ExamQueryHandlers :
     }
 
     internal static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
-    internal sealed record SnapshotOption(Guid Id, string Letter, string Text, string? TextHtml, string? ImageUrl, int SortOrder, bool IsCorrect);
+    /// <summary>
+    /// One snapshotted option. [SortOrder] is the DISPLAY index (the order the
+    /// student saw — snapshot options may be shuffled). [BankSortOrder] (Decision A,
+    /// 2026-12) preserves the AUTHORING order so Ordering questions can grade the
+    /// expected sequence even when the display order was shuffled; it is additive —
+    /// legacy snapshots deserialize it as 0, and no legacy snapshot is an Ordering
+    /// question (composition gated them out before Decision A).
+    /// </summary>
+    internal sealed record SnapshotOption(Guid Id, string Letter, string Text, string? TextHtml, string? ImageUrl, int SortOrder, bool IsCorrect, int BankSortOrder = 0);
     internal sealed record SnapshotImage(Guid Id, string ImageUrl, string? AltText, string? Caption, int SortOrder);
 }
 
@@ -946,8 +954,16 @@ public sealed class ExamSessionHandlers :
         var options = question.Options.OrderBy(option => option.SortOrder).ToList();
         if (shuffleOptions)
             options = options.OrderBy(_ => Guid.NewGuid()).ToList();
+        // Decision A (2026-12) — an Ordering question's DISPLAY order is a
+        // DETERMINISTIC shuffle (seeded by session + question) regardless of the
+        // admin's ShuffleOptions flag: the bank order IS the answer key, so it must
+        // never become the display order (the same leak the offline package builder
+        // prevents). The authoring order survives in [BankSortOrder] for grading.
+        if (question.Type == QuestionType.Ordering)
+            options = CMS.Application.Common.OrderingSemantics
+                .ShuffledForDisplay($"{sessionId}:{question.Id}", options, option => option.Id);
         var optionSnapshots = options.Select((option, index) => new ExamQueryHandlers.SnapshotOption(
-            option.Id, ((char)('A' + index)).ToString(), option.Text, option.TextHtml, option.ImageUrl, index, option.IsCorrect)).ToList();
+            option.Id, ((char)('A' + index)).ToString(), option.Text, option.TextHtml, option.ImageUrl, index, option.IsCorrect, option.SortOrder)).ToList();
         var imageSnapshots = question.Images.OrderBy(image => image.SortOrder).Select(image => new ExamQueryHandlers.SnapshotImage(
             image.Id, image.ImageUrl, image.AltText, image.Caption, image.SortOrder)).ToList();
         return new ExamSessionQuestion
@@ -1019,9 +1035,20 @@ public sealed class ExamSessionHandlers :
                 }
                 continue;
             }
-            if (question.Type is not (QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect))
+            if (question.Type is not (QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect or QuestionType.Ordering))
             {
                 Add("TYPE_NOT_AUTOGRADABLE", "الأسئلة التحريرية والأنواع غير الآلية لا تدخل الاختبارات المصححة آلياً حالياً");
+                continue;
+            }
+            if (question.Type == QuestionType.Ordering)
+            {
+                // Decision A (2026-12) — Ordering is auto-gradable by SEQUENCE: the
+                // expected answer is the authoring order of ALL options, so the
+                // per-option IsCorrect flag requirement does not apply (nothing sets
+                // it for Ordering rows); the question only needs a sequence to
+                // arrange (≥ 2 options).
+                if (question.Options.Count < 2)
+                    Add("OPTIONS_INVALID", "سؤال الترتيب يحتاج خيارين على الأقل لترتيبها");
                 continue;
             }
             if (!question.Options.Any(option => option.IsCorrect) || question.Options.Count < 2)
@@ -1074,9 +1101,22 @@ public sealed class ExamSessionHandlers :
                 throw new DomainException("الإجابة لا تنتمي إلى عناصر سؤال الوصل");
             return;
         }
-        if (snapshot.QuestionType is not (QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect))
+        if (snapshot.QuestionType is not (QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect or QuestionType.Ordering))
             throw new BusinessRuleViolationException("لا يدعم هذا الاختبار نوع السؤال المحدد للتصحيح الآلي");
-        var optionIds = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson).Select(option => option.Id).ToHashSet();
+        var optionIds = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson).Select(option => option.Id).ToList();
+        if (snapshot.QuestionType == QuestionType.Ordering)
+        {
+            // Decision A (2026-12) — the answer is the ORDERED sequence: a JSON array
+            // of option ids in the student's arrangement. It must be a PERMUTATION of
+            // ALL option ids (missing/duplicate/unknown/extra reject — never graded
+            // on a guessed shape); a valid arrangement in the wrong order is graded
+            // incorrect by [IsAnswerCorrect], not rejected here.
+            var ordered = CMS.Application.Common.OrderingSemantics.ParseOrderedIds(answer);
+            if (ordered.Count == 0
+                || !CMS.Application.Common.OrderingSemantics.IsValidPermutation(ordered, optionIds))
+                throw new DomainException("الإجابة لا تنتمي إلى خيارات سؤال الترتيب");
+            return;
+        }
         var selected = ParseSelectedOptionIds(answer);
         if (selected.Count == 0 || selected.Any(id => !optionIds.Contains(id)))
             throw new DomainException("الإجابة لا تنتمي إلى خيارات سؤال الاختبار");
@@ -1095,10 +1135,24 @@ public sealed class ExamSessionHandlers :
                 snapshot.MatchingJson ?? throw new DomainException("سؤال الوصل بلا حمولة مطابقة"));
             return payload.Grade(MatchingMapper.ParseSubmittedPairs(answer)).IsCorrect;
         }
+        if (snapshot.QuestionType == QuestionType.Ordering)
+        {
+            // Decision A (2026-12) — the expected sequence is the AUTHORING order
+            // ([BankSortOrder]) of ALL options; the submitted answer is graded
+            // element-wise against it (the same items in a different order grade
+            // differently). An invalid permutation can only reach here through a
+            // legacy/junk stored answer — it grades false, never throws (this method
+            // also re-grades at finalization).
+            var orderingOptions = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson);
+            var expected = orderingOptions.OrderBy(option => option.BankSortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+            var submitted = CMS.Application.Common.OrderingSemantics.ParseOrderedIds(answer);
+            return CMS.Application.Common.OrderingSemantics.IsValidPermutation(submitted, orderingOptions.Select(option => option.Id).ToList())
+                && CMS.Application.Common.OrderingSemantics.MatchesExpectedSequence(submitted, expected);
+        }
         var options = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson);
-        var expected = options.Where(option => option.IsCorrect).Select(option => option.Id).OrderBy(id => id).ToArray();
+        var expectedIds = options.Where(option => option.IsCorrect).Select(option => option.Id).OrderBy(id => id).ToArray();
         var selected = ParseSelectedOptionIds(answer).OrderBy(id => id).ToArray();
-        return expected.SequenceEqual(selected);
+        return expectedIds.SequenceEqual(selected);
     }
 
     private static IReadOnlyCollection<Guid> ParseSelectedOptionIds(string answer)
@@ -1135,6 +1189,11 @@ public sealed class ExamSessionHandlers :
             return string.Join(" | ", payload.Pairs
                 .Select(pair => $"{promptText.GetValueOrDefault(pair.PromptId, "?")} ← {targetText.GetValueOrDefault(pair.TargetId, "?")}"));
         }
+        if (snapshot.QuestionType == QuestionType.Ordering)
+            return string.Join(" ← ", ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
+                .OrderBy(option => option.BankSortOrder)
+                .ThenBy(option => option.Id)
+                .Select(option => option.Text));
         var correct = ExamQueryHandlers.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson)
             .Where(option => option.IsCorrect)
             .OrderBy(option => option.SortOrder)
@@ -1236,7 +1295,7 @@ public sealed class AdminExamQueryHandlers :
     {
         var query = _db.Questions.AsNoTracking().Include(question => question.Lecture)
             .Where(question => question.SubjectId == req.SubjectId && question.Status == ContentStatus.Published && question.DeletedAt == null &&
-                (question.Type == QuestionType.Mcq || question.Type == QuestionType.TrueFalse || question.Type == QuestionType.MultipleSelect));
+                (question.Type == QuestionType.Mcq || question.Type == QuestionType.TrueFalse || question.Type == QuestionType.MultipleSelect || question.Type == QuestionType.Ordering));
         if (req.LectureId.HasValue) query = query.Where(question => question.LectureId == req.LectureId);
         if (!string.IsNullOrWhiteSpace(req.Search))
         {

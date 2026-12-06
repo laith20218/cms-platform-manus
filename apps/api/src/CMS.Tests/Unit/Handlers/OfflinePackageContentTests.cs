@@ -490,4 +490,47 @@ public sealed class OfflinePackageContentTests
                 "image/png"));
         }
     }
+
+    [Fact]
+    public async Task OrderingQuestion_OptionsShipInDisplayShuffle_WithDisplayLetters_NeverTheBankOrder()
+    {
+        // Decision A (2026-12, review finding C2) — the bank order and the bank
+        // letters ARE the answer key of an Ordering question, and the decrypted
+        // payload is readable inside the exam WebView: the payload must ship the
+        // DETERMINISTIC DISPLAY SHUFFLE with display-index letters instead.
+        var admin = Guid.NewGuid();
+        var ordering = Question.Create("رتّب مراحل تطور الخلية", QuestionType.Ordering, Guid.NewGuid(), null, Difficulty.Medium, new List<string>(), admin);
+        for (var i = 0; i < 6; i++)
+            ordering.AddOption($"خطوة {i + 1}", false);
+        ordering.UpdateExplanation("شرح الترتيب.");
+
+        var root = await DownloadAndParseAsync(ordering);
+        root.GetArrayLength().Should().Be(1);
+        var question = root[0];
+        question.GetProperty("type").GetString().Should().Be("Ordering");
+
+        var bankOrder = ordering.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).Select(o => o.Id.ToString()).ToList();
+        var shipped = question.GetProperty("options").EnumerateArray().ToList();
+        shipped.Count.Should().Be(6);
+
+        // (a) every option ships — the shuffle is a permutation, nothing is dropped.
+        var shippedIds = shipped.Select(option => option.GetProperty("id").GetString()).ToList();
+        shippedIds.OrderBy(id => id, StringComparer.Ordinal).Should().Equal(bankOrder.OrderBy(id => id, StringComparer.Ordinal));
+
+        // (b) the payload order IS the shared deterministic display shuffle (pure
+        //     function of the question id — stable across re-downloads/re-parses).
+        var expectedOrder = CMS.Application.Common.OrderingSemantics
+            .ShuffledForDisplay(ordering.Id.ToString(), ordering.Options.OrderBy(o => o.SortOrder).ThenBy(o => o.Id).ToList(), option => option.Id)
+            .Select(option => option.Id.ToString());
+        shippedIds.Should().Equal(expectedOrder);
+
+        // (c) the payload NEVER equals the authoring order (the answer key) for this
+        //     6-option fixture — the shuffle is not the identity for a known seed.
+        shippedIds.Should().NotEqual(bankOrder);
+
+        // (d) the letters are display-indexed (A..F in payload order) — the bank
+        //     letters ('A'+SortOrder) are the key and never ride the payload.
+        for (var i = 0; i < shipped.Count; i++)
+            shipped[i].GetProperty("letter").GetString().Should().Be(((char)('A' + i)).ToString());
+    }
 }

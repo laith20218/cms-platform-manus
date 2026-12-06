@@ -208,6 +208,15 @@ public class Question : AuditableEntity
                 ?? throw new BusinessRuleViolationException("لا يمكن نشر سؤال وصل بلا حمولة مطابقة");
             payload.Validate();
         }
+        else if (Type == QuestionType.Ordering)
+        {
+            // Decision A (2026-12) — the Ordering answer is the AUTHORING SEQUENCE of
+            // all options (SortOrder): derivable from the options themselves, so no
+            // per-option IsCorrect flag and no CorrectAnswer text are required. The
+            // question only needs a sequence worth arranging (>= 2 options).
+            if (Options.Count < 2)
+                throw new BusinessRuleViolationException("سؤال الترتيب يحتاج خيارين على الأقل لترتيبها");
+        }
         else
         {
             if (!Options.Any(o => o.IsCorrect))
