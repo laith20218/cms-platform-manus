@@ -5,6 +5,8 @@ import { toast } from 'sonner';
 import { AlertTriangle, BookOpen, CheckCircle2, Clock, CloudOff, Flag, ImageOff, Loader2, XCircle } from 'lucide-react';
 import { QuestionRow, type QuestionRowData } from '@/components/QuestionRow';
 import { isMatchingType } from '@/features/questions/services/matching';
+// W1b — the Ordering type probe (the ordered capture itself rides the bridge wrapper).
+import { isOrderingType } from '@/features/questions/services/ordering';
 // D-24 parity — the submit confirm rides the shared Radix CenteredDialog
 // (focus-trapped + ESC), exactly like the online ExamPage.
 import { CenteredDialog } from '@/components/ui/Overlays';
@@ -37,9 +39,10 @@ import { formatDate } from '@/utils';
  *                 denied_package / absent / default).
  *  - 'ready'    → the exam: pendingAnswers restore the per-type draft maps,
  *                 every capture rides the F4 structured contract (single /
- *                 set / pairs / essay — latest-wins, never a duplicate), submit
- *                 enqueues the package sync, polls its status, then surfaces
- *                 the PER-ANSWER acknowledgments (accepted / rejected + reason).
+ *                 set / pairs / essay / W1b ordered sequence — latest-wins,
+ *                 never a duplicate), submit enqueues the package sync, polls
+ *                 its status, then surfaces the PER-ANSWER acknowledgments
+ *                 (accepted / rejected + reason).
  *  - 'browser'  → no bridge: this page works only inside the Android exam
  *                 webview after downloading a question package.
  *
@@ -91,16 +94,22 @@ function pairsFromMap(map: Record<string, string>): Array<{ promptId: string; ta
 }
 
 /**
- * F3 — the offline server contract grades MultipleSelect, Ordering, Clinical,
- * ImageBased and Interactive by OPTION-SET equality (`OfflineHandlers.GradeAnswer`
- * accepts `selectedOptionIds` ONLY for these five types; a single-option shape is
+ * F3 — the offline server contract grades MultipleSelect, Clinical, ImageBased
+ * and Interactive by OPTION-SET equality (`OfflineHandlers.GradeAnswer`
+ * accepts `selectedOptionIds` ONLY for these four types; a single-option shape is
  * rejected with "هذا النوع من الأسئلة يقبل مجموعة خيارات فقط"). The web player
- * must therefore capture TOGGLED SETS for all five — exactly like the Android
- * native fallback — or every answer for the four non-MultipleSelect types is
+ * must therefore capture TOGGLED SETS for all four — exactly like the Android
+ * native fallback — or every answer for the three non-MultipleSelect types is
  * silently unanswerable (captured single, then rejected at sync). Mcq/TrueFalse
  * stay single-choice (their server branch requires exactly one option).
+ *
+ * W1b (owner decision A) — Ordering LEFT this set: the student's SEQUENCE is
+ * the answer, so an Ordering row captures the ordered shape
+ * ({"orderedOptionIds":[…]}) instead of a set, and the row renders the numbered
+ * arrangement board instead of checkboxes (same items in a different order are
+ * graded DIFFERENTLY — set equality would erase exactly that).
  */
-const SET_ANSWER_TYPES = new Set(['multipleselect', 'ordering', 'clinical', 'imagebased', 'interactive']);
+const SET_ANSWER_TYPES = new Set(['multipleselect', 'clinical', 'imagebased', 'interactive']);
 function isSetAnswerType(type: string): boolean {
   return SET_ANSWER_TYPES.has(type.trim().toLowerCase());
 }
@@ -119,13 +128,17 @@ export default function OfflineExamPage() {
    *  - Essay: the free-text draft (F4: persisted through the structured
    *    capture once it settles — one write per settled draft);
    *  - وصل (Matching): the promptId → targetId pairing maps (F4: every map
-   *    change captures the full pairing as the structured pairs payload).
+   *    change captures the full pairing as the structured pairs payload);
+   *  - Ordering (W1b): the student's arrangement per question — every move
+   *    captures the FULL sequence as the structured order payload (the exact
+   *    order is the answer; latest-wins, mirroring the set capture).
    * F4 — every draft captures through the per-type structured contract;
    * only an older bridge build degrades to the legacy single-option capture.
    */
   const [essayDrafts, setEssayDrafts] = useState<Record<string, string>>({});
   const [matchingPairs, setMatchingPairs] = useState<Record<string, Record<string, string>>>({});
   const [matchingMultiPairs, setMatchingMultiPairs] = useState<Record<string, Record<string, string[]>>>({});
+  const [orderings, setOrderings] = useState<Record<string, string[]>>({});
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [syncPhase, setSyncPhase] = useState<SyncPhase>('idle');
   const [resultMessage, setResultMessage] = useState<string | null>(null);
@@ -186,11 +199,13 @@ export default function OfflineExamPage() {
       settled = true;
       const { payload: ready } = result;
       // F4 — restore the encrypted store's pending answers into their per-type
-      // draft maps (single selection, option set, وصل pairing, essay text).
+      // draft maps (single selection, option set, وصل pairing, essay text,
+      // W1b ordered sequence).
       const restoredSelection: Record<string, string[]> = {};
       const restoredEssays: Record<string, string> = {};
       const restoredPairs: Record<string, Record<string, string>> = {};
       const restoredMultiPairs: Record<string, Record<string, string[]>> = {};
+      const restoredOrderings: Record<string, string[]> = {};
       const multiMapQuestions = new Set(
         ready.questions
           .filter((question) => question.matching?.allowMultiMap === true)
@@ -220,11 +235,17 @@ export default function OfflineExamPage() {
         if (answer.essayText) {
           restoredEssays[answer.questionId] = answer.essayText;
         }
+        // W1b — an Ordering draft restores as the student's exact sequence; the
+        // arrangement renders verbatim (never the deterministic shuffle).
+        if (answer.orderedOptionIds?.length) {
+          restoredOrderings[answer.questionId] = answer.orderedOptionIds;
+        }
       }
       setSelection(restoredSelection);
       setEssayDrafts(restoredEssays);
       setMatchingPairs(restoredPairs);
       setMatchingMultiPairs(restoredMultiPairs);
+      setOrderings(restoredOrderings);
       const now = Date.now();
       questionStartedAt.current = Object.fromEntries(ready.questions.map((question) => [question.id, now]));
       setPayload(ready);
@@ -238,9 +259,9 @@ export default function OfflineExamPage() {
     };
   }, [phase]);
 
-  // F3 — per-type answered counting: an option set, a non-empty essay draft or
-  // any وصل pairing each count as answered (the وصل semantics mirror the online
-  // ExamPage: any saved pair = answered).
+  // F3 — per-type answered counting: an option set, a non-empty essay draft,
+  // any وصل pairing or a captured W1b arrangement each count as answered (the
+  // وصل semantics mirror the online ExamPage: any saved pair = answered).
   const answeredCount = useMemo(() => {
     if (!payload) return 0;
     let count = 0;
@@ -252,12 +273,16 @@ export default function OfflineExamPage() {
         if (hasPairs) count++;
       } else if (question.type.toLowerCase() === 'essay') {
         if ((essayDrafts[question.id] ?? '').trim().length > 0) count++;
+      } else if (isOrderingType(question.type)) {
+        // W1b — a captured arrangement (≥1 move) counts; the seeded shuffle
+        // display alone is NOT an answer.
+        if ((orderings[question.id] ?? []).length > 0) count++;
       } else if ((selection[question.id] ?? []).length > 0) {
         count++;
       }
     }
     return count;
-  }, [payload, selection, essayDrafts, matchingPairs, matchingMultiPairs]);
+  }, [payload, selection, essayDrafts, matchingPairs, matchingMultiPairs, orderings]);
   const total = payload?.questions.length ?? 0;
 
   /** Think-time since this question's last captured answer (floored + bridge-capped). */
@@ -407,17 +432,43 @@ export default function OfflineExamPage() {
     [matchingMultiPairs, captureStructuredWithLegacyFallback],
   );
 
+  // ---- W1b Ordering: optimistic arrangement + capture of the FULL sequence. ----
+  // Every up/down move captures the student's EXACT sequence as the structured
+  // order payload (latest-wins, mirroring the set capture); a deny reverts the
+  // move + toasts like handleSelect. On an OLDER bridge build the structured
+  // method answers null — the arrangement honestly stays a page-state draft
+  // (the essay degradation: the legacy single-option capture cannot carry a
+  // sequence, so nothing is faked onto it).
+  const handleOrderChange = useCallback(
+    (question: OfflineExamQuestionPayload, optionIds: string[]) => {
+      const previous = orderings[question.id] ?? [];
+      setOrderings((prev) => ({ ...prev, [question.id]: optionIds }));
+      const code = captureOfflineStructuredAnswer(question.id, { kind: 'order', optionIds }, takeDurationSeconds(question.id));
+      if (code === 'denied' || code === 'invalid_args') {
+        toast.error(CAPTURE_DENY_MESSAGE);
+        setOrderings((prev) => ({ ...prev, [question.id]: previous }));
+      }
+    },
+    [orderings, takeDurationSeconds],
+  );
+
   /**
    * Per-row answered gate for the SHARED row. Single-choice types keep today's
    * behavior (the row locks after the first captured answer). Set-graded types
-   * (F3), Essay and وصل rows stay interactive while their structured drafts grow —
-   * the row's `answered` flag disables its controls, which would make
-   * multi-answer capture impossible after the first toggle/keystroke/pair.
-   * (The header's answered count is computed per-type above, not from this.)
+   * (F3), Essay, وصل and Ordering (W1b) rows stay interactive while their
+   * structured drafts grow — the row's `answered` flag disables its controls,
+   * which would make multi-answer capture impossible after the first
+   * toggle/keystroke/pair/move. (The header's answered count is computed
+   * per-type above, not from this.)
    */
   const isRowAnswered = useCallback(
     (question: OfflineExamQuestionPayload) => {
-      if (isSetAnswerType(question.type) || isMatchingType(question.type) || question.type.toLowerCase() === 'essay') {
+      if (
+        isSetAnswerType(question.type)
+        || isMatchingType(question.type)
+        || isOrderingType(question.type)
+        || question.type.toLowerCase() === 'essay'
+      ) {
         return false;
       }
       return (selection[question.id] ?? []).length > 0;
@@ -656,9 +707,11 @@ export default function OfflineExamPage() {
               isAnswered={isRowAnswered(question)}
               selected={selection[question.id] ?? []}
               onSelect={(optionId) => handleSelect(question, optionId)}
-              /* F3 — the offline server contract grades all five set types by
-                 set equality; the row must render checkbox semantics for them
-                 (online pages keep their own MultipleSelect-only default). */
+              /* F3 — the offline server contract grades the remaining set types
+                 (MultipleSelect/Clinical/ImageBased/Interactive) by set equality;
+                 the row must render checkbox semantics for them (online pages
+                 keep their own MultipleSelect-only default). W1b — Ordering
+                 rides the ordering board below instead, NOT checkbox semantics. */
               multi={isSetAnswerType(question.type)}
               essayDraft={essayDrafts[question.id] ?? ''}
               onEssayChange={(value) => handleEssayChange(question.id, value)}
@@ -666,6 +719,13 @@ export default function OfflineExamPage() {
               onMatchingPairsChange={(pairs) => handleMatchingPairsChange(question, pairs)}
               matchingMultiPairs={matchingMultiPairs[question.id] ?? {}}
               onMatchingMultiPairsChange={(multi) => handleMatchingMultiPairsChange(question, multi)}
+              /* W1b — the Ordering arrangement: controlled sequence + the
+                 deterministic shuffle seed scoped to THIS package (stable across
+                 remounts/restarts, never the payload/authoring order). */
+              orderable={isOrderingType(question.type)}
+              orderedOptionIds={orderings[question.id] ?? []}
+              onOrderChange={(optionIds) => handleOrderChange(question, optionIds)}
+              orderShuffleSeed={`${question.id}:${payload.packageId}`}
             />
             {/* F4 — the per-answer acknowledgment: only an Accepted entry was
                 persisted server-side; a rejection keeps the localized reason and

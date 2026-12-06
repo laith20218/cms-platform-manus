@@ -568,11 +568,21 @@ public sealed class AdminQuestionsController : ControllerBase
 
         // Choice types: CorrectAnswer stores the correct OPTION id string.
         // Essay: it stores the model-answer text. Matching: unused (payload).
+        // Decision A (2026-12) — Ordering: the answer is the authoring SEQUENCE
+        // (all options in SortOrder order); no per-option IsCorrect flag exists,
+        // so the admin preview reveals the expected arrangement as its letters.
         string? correctOptionId = null;
         string? correctOptionLetter = null;
         string? correctAnswerText = null;
-        if (question.Type is QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect
-            or QuestionType.Ordering or QuestionType.Clinical or QuestionType.ImageBased or QuestionType.Interactive)
+        if (question.Type is QuestionType.Ordering)
+        {
+            var orderedReveal = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).ToList();
+            correctAnswerText = orderedReveal.Count > 0
+                ? string.Join(" ← ", orderedReveal.Select(option => option.OptionLetter))
+                : null;
+        }
+        else if (question.Type is QuestionType.Mcq or QuestionType.TrueFalse or QuestionType.MultipleSelect
+            or QuestionType.Clinical or QuestionType.ImageBased or QuestionType.Interactive)
         {
             var correctOption = question.Options.FirstOrDefault(option => option.IsCorrect);
             if (correctOption is not null)

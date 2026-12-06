@@ -146,4 +146,136 @@ public class ExamLifecycleHandlerTests
         await db.SaveChangesAsync();
         return exam;
     }
+
+    // ------------------------------------------------------------------
+    // Decision A (2026-12) — Ordering questions in the exam engine
+    // ------------------------------------------------------------------
+
+    private static async Task<(Exam Exam, Question Question)> CreatePublishedOrderingExamAsync(ApplicationDbContext db)
+    {
+        // A published Ordering question: NO per-option IsCorrect flag — the answer
+        // is the authoring sequence (SortOrder) of all options.
+        var seeded = db.Questions.First();
+        var admin = db.Admins.First();
+        var question = Question.Create("رتّب مراحل الانقسام الخلوي", QuestionType.Ordering, seeded.SubjectId, null, Difficulty.Medium, new List<string>(), admin.Id);
+        for (var i = 0; i < 5; i++)
+            question.AddOption($"مرحلة {i + 1}", false);
+        question.UpdateExplanation("شرح الترتيب.");
+        question.Publish();
+        db.Questions.Add(question);
+
+        var exam = Exam.Create(seeded.SubjectId, "اختبار الترتيب", $"exam-ordering-{Guid.NewGuid():N}", 2026, admin.Id, ExamType.Quiz);
+        exam.Configure("اختبار الترتيب", null, null, ExamType.Quiz, 2026, null, 30, 60, 0, null, null, null, false, false, true, true, true, true);
+        exam.SetQuestionCount(1);
+        exam.Publish();
+        db.Exams.Add(exam);
+        db.ExamQuestions.Add(ExamQuestion.Create(exam.Id, question.Id, 0));
+        await db.SaveChangesAsync();
+        return (exam, question);
+    }
+
+    private static string SequenceJson(IEnumerable<Guid> ids) =>
+        $"[\"{string.Join("\",\"", ids)}\"]";
+
+    [Fact]
+    public async Task Ordering_SnapshotPreservesBankOrder_WhileDisplayOrderIsShuffled()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        using var uow = new UnitOfWork(db);
+        var student = TestDbHelper.GetTestStudent(db);
+        var (exam, question) = await CreatePublishedOrderingExamAsync(db);
+        var handler = CreateHandler(db, uow);
+
+        var session = await handler.Handle(new StartExamSessionCommand(exam.Id, student.Id, null), CancellationToken.None);
+
+        // The student-facing DTO lists every option with display-indexed letters.
+        var sessionQuestion = session.Questions.Should().ContainSingle().Subject;
+        sessionQuestion.Options.Should().HaveCount(5);
+        sessionQuestion.Options.Select(option => option.Letter).Should().Equal("A", "B", "C", "D", "E");
+
+        // The snapshot's BankSortOrder preserves the AUTHORING order (the grading
+        // key) regardless of the display shuffle — [SortOrder] stays the display index.
+        var snapshot = await db.ExamSessionQuestions.AsNoTracking().SingleAsync(item => item.ExamSessionId == session.SessionId);
+        var snapshotted = System.Text.Json.JsonSerializer.Deserialize<List<ExamQueryHandlers.SnapshotOption>>(snapshot.OptionsJson, ExamQueryHandlers.SerializerOptions)!;
+        snapshotted.Select(option => option.BankSortOrder).OrderBy(value => value).Should().Equal(0, 1, 2, 3, 4);
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+        snapshotted.OrderBy(option => option.BankSortOrder).ThenBy(option => option.Id).Select(option => option.Id).Should().Equal(bankOrder);
+        snapshotted.Select(option => option.SortOrder).Should().Equal(0, 1, 2, 3, 4); // display indexes stay contiguous
+    }
+
+    [Fact]
+    public async Task Ordering_ExactSequenceGradesCorrect_ReorderedSequenceGradesIncorrect()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        using var uow = new UnitOfWork(db);
+        var student = TestDbHelper.GetTestStudent(db);
+        var (exam, question) = await CreatePublishedOrderingExamAsync(db);
+        var handler = CreateHandler(db, uow);
+
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+        var rotated = bankOrder.Skip(1).Append(bankOrder[0]).ToList();
+
+        // The correct arrangement:
+        var first = await handler.Handle(new StartExamSessionCommand(exam.Id, student.Id, null), CancellationToken.None);
+        var firstQuestion = first.Questions.Should().ContainSingle().Subject;
+        await handler.Handle(new SaveExamAnswerCommand(first.SessionId, student.Id, firstQuestion.Id, SequenceJson(bankOrder), 0, false), CancellationToken.None);
+        var correctResult = await handler.Handle(new SubmitExamCommand(first.SessionId, student.Id), CancellationToken.None);
+        correctResult.Score.Should().Be(100);
+        correctResult.CorrectAnswers.Should().Be(1);
+
+        // The SAME items in a DIFFERENT order — Decision A's invariant:
+        var second = await handler.Handle(new StartExamSessionCommand(exam.Id, student.Id, null), CancellationToken.None);
+        var secondQuestion = second.Questions.Should().ContainSingle().Subject;
+        await handler.Handle(new SaveExamAnswerCommand(second.SessionId, student.Id, secondQuestion.Id, SequenceJson(rotated), 0, false), CancellationToken.None);
+        var wrongResult = await handler.Handle(new SubmitExamCommand(second.SessionId, student.Id), CancellationToken.None);
+        wrongResult.Score.Should().Be(0);
+        wrongResult.CorrectAnswers.Should().Be(0);
+        wrongResult.AnsweredQuestions.Should().Be(1); // answered, just wrong — never dropped
+    }
+
+    [Fact]
+    public async Task Ordering_InvalidPermutations_RejectAtSaveTime_WithClearReasons()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        using var uow = new UnitOfWork(db);
+        var student = TestDbHelper.GetTestStudent(db);
+        var (exam, question) = await CreatePublishedOrderingExamAsync(db);
+        var handler = CreateHandler(db, uow);
+
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+        var session = await handler.Handle(new StartExamSessionCommand(exam.Id, student.Id, null), CancellationToken.None);
+        var sessionQuestion = session.Questions.Should().ContainSingle().Subject;
+
+        // duplicated + missing
+        await handler.Invoking(async h => await h.Handle(new SaveExamAnswerCommand(session.SessionId, student.Id, sessionQuestion.Id,
+            SequenceJson(bankOrder.SkipLast(1).Append(bankOrder[0])), 0, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        // missing (partial arrangement)
+        await handler.Invoking(async h => await h.Handle(new SaveExamAnswerCommand(session.SessionId, student.Id, sessionQuestion.Id,
+            SequenceJson(bankOrder.Take(3)), 0, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        // unknown element
+        await handler.Invoking(async h => await h.Handle(new SaveExamAnswerCommand(session.SessionId, student.Id, sessionQuestion.Id,
+            SequenceJson(bankOrder.SkipLast(1).Append(Guid.NewGuid())), 0, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        // single-option shape (the bank player's legacy single-answer form) rejects too
+        await handler.Invoking(async h => await h.Handle(new SaveExamAnswerCommand(session.SessionId, student.Id, sessionQuestion.Id,
+            bankOrder[0].ToString(), 0, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+    }
+
+    [Fact]
+    public async Task Ordering_CompositionValidation_PassesWithoutIsCorrectFlags()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        using var uow = new UnitOfWork(db);
+        var admin = db.Admins.First();
+        var (exam, _) = await CreatePublishedOrderingExamAsync(db);
+        var handler = CreateHandler(db, uow);
+
+        var validation = await handler.Handle(new GetExamCompositionValidationQuery(exam.Id, admin.Id), CancellationToken.None);
+        validation.IsValid.Should().BeTrue();
+        validation.Issues.Should().BeEmpty(); // no TYPE_NOT_AUTOGRADABLE, no OPTIONS_INVALID — a 5-option sequence composes
+    }
+
 }

@@ -116,6 +116,17 @@ public sealed class ExamStatsHandlers :
             .Select(group => group.Key)
             .FirstOrDefault();
         if (topRaw is null) return null;
+        // Decision A (2026-12) — an Ordering answer is the JSON array of the
+        // student's arrangement: render the wrong SEQUENCE as its bank letters
+        // ("A ← C ← B") instead of leaking raw JSON into the admin surface; an
+        // unparseable legacy value falls back to null (no display), never junk.
+        if (question.Type == QuestionType.Ordering)
+        {
+            var ordered = CMS.Application.Common.OrderingSemantics.ParseOrderedIds(topRaw);
+            var byId = question.Options.ToDictionary(option => option.Id, option => option.OptionLetter);
+            if (ordered.Count == 0 || ordered.Any(id => !byId.ContainsKey(id))) return null;
+            return string.Join(" ← ", ordered.Select(id => byId[id]));
+        }
         var option = question.Options.FirstOrDefault(option =>
             option.Id.ToString().Equals(topRaw, StringComparison.OrdinalIgnoreCase));
         return option is null ? topRaw : $"{option.OptionLetter}) {option.Text}";

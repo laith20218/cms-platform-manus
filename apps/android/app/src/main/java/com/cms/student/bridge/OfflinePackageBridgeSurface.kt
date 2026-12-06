@@ -16,11 +16,23 @@ interface OfflinePackageBridgeSurface {
     /** Starts (or answers) a package download from the serialized web request JSON. */
     fun downloadOfflinePackage(requestJson: String?): String
 
-    /** `absent | queued | downloading | ready | denied_auth | error:<code>`. */
+    /** `absent | queued | downloading | ready | revoked | denied_auth | error:<code>`. */
     fun offlinePackageStatus(packageId: String?): String
 
-    /** Deletes one persisted package (store invalidation bound to user + installation). */
+    /**
+     * Deletes one persisted package (store invalidation bound to user + installation).
+     * W2 (revocation-confirm): answers `confirm_required` — and deletes NOTHING —
+     * while the record holds unsynced answers; the destructive confirmation then
+     * rides [removeOfflinePackageConfirmed].
+     */
     fun removeOfflinePackage(packageId: String?): String
+
+    /**
+     * W2 (revocation-confirm): the EXPLICIT post-warning deletion — removes the
+     * persisted package (envelope + question index + synced AND unsynced answers)
+     * unconditionally. Only the web UI's destructive confirm button may call it.
+     */
+    fun removeOfflinePackageConfirmed(packageId: String?): String
 
     /** Opens the offline exam player for a downloaded package. */
     fun openOfflineExam(packageId: String?): String

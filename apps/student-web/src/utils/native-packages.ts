@@ -6,29 +6,41 @@
  *
  *   listOfflinePackages(): string               -> JSON array of safe rows
  *   downloadOfflinePackage(requestJson): string -> async start -> status code
- *   offlinePackageStatus(packageId): string     -> absent|queued|downloading|ready|denied_auth|error:*
- *   removeOfflinePackage(packageId): string
+ *   offlinePackageStatus(packageId): string     -> absent|queued|downloading|ready|revoked|denied_auth|error:*
+ *   removeOfflinePackage(packageId): string     -> removed|confirm_required|absent|deny codes
+ *   removeOfflinePackageConfirmed?(packageId): string -> W2 revocation-confirm: the explicit
+ *                                                  post-warning deletion (OPTIONAL — pre-W2 shells
+ *                                                  never grew it; the wrapper falls back honestly)
  *   openOfflineExam(packageId): string
  *
  * Everything is feature-detected exactly like native-cache.ts: in a plain
- * browser (or on an older shell whose bridge lacks the five methods) every
+ * browser (or on an older shell whose bridge lacks the five core methods) every
  * helper returns null/false and the UI keeps its honest fail-closed state —
- * nothing fakes an empty package list. The native side re-checks the HTTPS
+ * nothing fakes an empty package list. The optional confirmed remove is
+ * detected PER CALL, so a shell with the five core methods but without the W2
+ * addition still activates this surface. The native side re-checks the HTTPS
  * origin allowlist per call; deny/absent codes surface as-is.
  */
 
 import { hasNativeShell } from './native-bridge';
 
-/** Typed shape of the packages surface — mirrors the future Kotlin @JavascriptInterface methods. */
+/** Typed shape of the packages surface — mirrors the Kotlin @JavascriptInterface methods. */
 interface CmsNativePackageBridge {
   listOfflinePackages(): string;
   downloadOfflinePackage(requestJson: string): string;
   offlinePackageStatus(packageId: string): string;
   removeOfflinePackage(packageId: string): string;
+  /**
+   * W2 (revocation-confirm) — OPTIONAL: only the post-W2 shell carries it. The
+   * wrapper feature-detects it per call and falls back to the plain remove on
+   * older bridges (see nativeRemoveOfflinePackageConfirmed).
+   */
+  removeOfflinePackageConfirmed?(packageId: string): string;
   openOfflineExam(packageId: string): string;
 }
 
 const NATIVE_BRIDGE_NAME = 'CmsNative';
+/** The five CORE methods — their absence deactivates the whole surface. */
 const PACKAGE_METHODS: Array<keyof CmsNativePackageBridge> = [
   'listOfflinePackages',
   'downloadOfflinePackage',
@@ -54,6 +66,15 @@ export interface NativeOfflinePackageRow {
   questionCount?: number;
   pendingAnswerCount?: number;
   downloadedAt?: string;
+  /**
+   * W3 (incomplete images) — the package-level aggregate of images the server
+   * omitted from the package (unfetchable/oversized/blank). Optional: the native
+   * row OMITS the field when the aggregate is unknown (legacy record / not yet
+   * parsed) — undefined must never be read as 0 ("complete"). Junk-tolerant:
+   * garbage values parse to undefined and the panel shows no chip (fail closed
+   * to the PRE-W3 row shape, never a fake count).
+   */
+  omittedImageCount?: number;
 }
 
 /** Request payload for downloadOfflinePackage — serialized by the wrapper itself. */
@@ -144,6 +165,9 @@ export function nativeListOfflinePackages(): NativeOfflinePackageRow[] | null {
         questionCount: validCount(row.questionCount),
         pendingAnswerCount: validCount(row.pendingAnswerCount),
         downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
+        // W3: bounded optional count — undefined when the native row omits it or
+        // sends junk (never coerced to 0; the panel only warns on a real > 0).
+        omittedImageCount: validCount(row.omittedImageCount),
       });
     }
     return rows;
@@ -194,7 +218,13 @@ export function nativeOfflinePackageStatus(packageId: string): string | null {
   }
 }
 
-/** Deletes one downloaded package; returns the native code or null outside the shell. */
+/**
+ * Deletes one downloaded package; returns the native code or null outside the shell.
+ * W2 (revocation-confirm): a record holding unsynced answers answers
+ * 'confirm_required' — the code is surfaced to the caller VERBATIM (never
+ * swallowed into a generic error) so the UI can present the destructive
+ * warning and only then call [nativeRemoveOfflinePackageConfirmed].
+ */
 export function nativeRemoveOfflinePackage(packageId: string): string | null {
   const bridge = readPackageBridge();
   if (!bridge) return null;
@@ -202,6 +232,30 @@ export function nativeRemoveOfflinePackage(packageId: string): string | null {
   if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
   try {
     const code = bridge.removeOfflinePackage(id);
+    return typeof code === 'string' && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * W2 (revocation-confirm) — the EXPLICIT post-warning deletion: the student saw
+ * the destructive dialog («حذف الحزمة والإجابات؟») and pressed the destructive
+ * button. Calls the confirmed bridge method when the shell carries it; an older
+ * bridge (pre-W2, plain unconditional remove) gets the plain call instead — the
+ * student DID just confirm, and on the old semantics that remove is the only
+ * deletion path there is. On a NEW bridge without the method (should not happen)
+ * the fallback plain remove answers 'confirm_required' and nothing is deleted.
+ */
+export function nativeRemoveOfflinePackageConfirmed(packageId: string): string | null {
+  const bridge = readPackageBridge();
+  if (!bridge) return null;
+  const id = packageId.trim();
+  if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
+  try {
+    const code = typeof bridge.removeOfflinePackageConfirmed === 'function'
+      ? bridge.removeOfflinePackageConfirmed(id)
+      : bridge.removeOfflinePackage(id);
     return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {
     return null;
@@ -235,6 +289,14 @@ export function nativePackageDenyMessage(code: string): string | null {
       return 'انتهت صلاحية الحزمة المحفوظة.';
     case 'denied_disabled':
       return 'ميزة الحزم دون اتصال غير مفعّلة في هذا الإصدار من التطبيق.';
+    case 'confirm_required':
+      // W2 revocation-confirm: the plain remove refused — the record holds
+      // unsynced answers and needs the destructive confirmation first.
+      return 'هذه الحزمة تحتوي إجابات بانتظار المزامنة — أكّد حذفها مع الإجابات من نافذة التأكيد.';
+    case 'revoked':
+      // W2 revocation-confirm: offlinePackageStatus for a server-confirmed
+      // revoked record — the row's «ملغاة» chip carries the same verdict.
+      return 'هذه الحزمة ملغاة ولا يمكن استخدامها دون اتصال.';
     case 'error:exam_ui_pending':
       return 'بدء الامتحان دون اتصال يتوفر في تحديثٍ قادم للتطبيق.';
     case 'quota':

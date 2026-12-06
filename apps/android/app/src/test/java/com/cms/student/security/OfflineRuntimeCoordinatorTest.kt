@@ -84,16 +84,25 @@ class OfflineRuntimeCoordinatorTest {
         assertNotNull(fixture.store.load(packageId, userId, session.installationId))
     }
 
-    @Test fun `a server-confirmed revocation answers forbidden and invalidates the envelope`() {
+    @Test fun `a server-confirmed revocation answers forbidden but preserves the pending answers`() {
+        // W2 (revocation-confirm, Owner decision B): the FORBIDDEN sync verdict is
+        // unchanged, but the record — envelope AND every unsynced answer — now
+        // SURVIVES the refusal; only the student's explicit confirmation
+        // (removeOfflinePackageConfirmed) may delete them.
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
         assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        val before = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, before.size)
         fixture.active = false // the SERVER confirms the revocation
 
         assertEquals(OfflineSyncDisposition.FORBIDDEN, fixture.coordinator.sync(session, packageId).disposition)
         assertTrue(fixture.syncRequests.isEmpty())
-        assertNull("a server-confirmed revocation invalidates the local envelope", fixture.store.load(packageId, userId, session.installationId))
+        val storedAfter = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull("a revoked record with pending answers must survive the sync refusal", storedAfter)
+        assertEquals(RevocationStatus.REVOKED, storedAfter!!.lastConfirmedStatus)
+        assertEquals("every pending answer stays intact, exactly as captured", before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
     }
 
     @Test fun `a retry after connectivity restoration syncs the preserved answers`() {
@@ -122,6 +131,66 @@ class OfflineRuntimeCoordinatorTest {
         assertFalse(fixture.coordinator.refreshStatus(session, packageId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
         assertFalse(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 3, now))
+    }
+
+    // ------------------------------------------------------------------
+    // W2 (revocation-confirm, Owner decision B) — pending answers survive a
+    // server-confirmed revocation until the student explicitly confirms.
+    // ------------------------------------------------------------------
+
+    @Test fun `a server-confirmed revocation with pending answers preserves the record and repeated refreshes never delete`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+        val before = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, before.size)
+        fixture.active = false
+
+        assertFalse("the revocation verdict still denies the refresh", fixture.coordinator.refreshStatus(session, packageId))
+        val stored = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull("the record (envelope + answers) must survive for the student's decision", stored)
+        assertEquals(RevocationStatus.REVOKED, stored!!.lastConfirmedStatus)
+        assertEquals(before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
+
+        // Repeated refreshes (open attempts, retries, panel sweeps) never delete.
+        repeat(3) {
+            assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+            assertNotNull(fixture.store.load(packageId, userId, session.installationId))
+            assertEquals(before, fixture.store.pendingAnswers(packageId, userId, session.installationId))
+        }
+    }
+
+    @Test fun `a server-confirmed revocation with zero pending answers invalidates immediately`() {
+        // No pending answers → no destructive warning → the empty record is junk
+        // and goes exactly as before (no preservation of an empty record).
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
+        fixture.active = false
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNull("an answer-free revoked record is invalidated immediately", fixture.store.load(packageId, userId, session.installationId))
+    }
+
+    @Test fun `revocationDecision reports the stored verdict and pending count and null for absent packages`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 7, now))
+
+        // ACTIVE record: revoked=false, one pending answer.
+        val activeDecision = fixture.coordinator.revocationDecision(session, packageId)
+        assertEquals(RevocationDecision(packageId, pendingAnswerCount = 1, revoked = false), activeDecision)
+
+        // After the server-confirmed revocation: revoked=true, answers preserved.
+        fixture.active = false
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertEquals(RevocationDecision(packageId, pendingAnswerCount = 1, revoked = true), fixture.coordinator.revocationDecision(session, packageId))
+
+        // No record at all → null (nothing to confirm, nothing to delete).
+        assertNull(fixture.coordinator.revocationDecision(session, UUID.randomUUID()))
     }
 
     @Test fun `disabled configuration never calls package client`() {
@@ -228,13 +297,19 @@ class OfflineRuntimeCoordinatorTest {
             active = true,
             plaintext = { """[{"id":"$questionId","text":"صل العناصر","type":"Matching","difficulty":"Easy","tags":[],"options":[]}]""" }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
-        assertNull("Matching without prompts/targets must fail closed", fixture.coordinator.openOnline(session, packageId, subjectId))
+        // W3 (merged): the download verification PARSES the plaintext through the
+        // same validation as every open — malformed content fails the download
+        // closed (invalidate + null) instead of surfacing as a "downloaded but
+        // unopenable" row. The open path keeps its own rejection as defense in depth.
+        assertNull("Matching without prompts/targets must fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
     @Test fun `a Matching payload with a single target is rejected`() {
         val fixture = Fixture(active = true, plaintext = { oneTargetMatchingJson() })
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("a one-target وصل board is malformed content — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
@@ -251,8 +326,9 @@ class OfflineRuntimeCoordinatorTest {
             active = true,
             plaintext = { """[{"id":"$questionId","text":"سؤال","type":"Mcq","difficulty":"Easy","tags":[],"options":[{"id":"$optionId","letter":"A","text":"وحيد"}]}]""" }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
-        assertNull("One option is never a valid choice set", fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertNull("One option is never a valid choice set — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
     @Test fun `a blank-option Mcq question is rejected`() {
@@ -263,7 +339,8 @@ class OfflineRuntimeCoordinatorTest {
                     """"options":[{"id":"$optionId","letter":"A","text":""},{"id":"$optionIdB","letter":"B","text":"خيار"}]}]"""
             }
         )
-        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNull("a blank option is malformed content — fail closed at download", fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
         assertNull(fixture.coordinator.openOnline(session, packageId, subjectId))
     }
 
@@ -290,6 +367,133 @@ class OfflineRuntimeCoordinatorTest {
         val fixture = Fixture(active = true, contentVersion = 2)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+    }
+
+    // ------------------------------------------------------------------
+    // W1a — the ordered (Ordering) capture shape
+    // ------------------------------------------------------------------
+
+    @Test fun `ordered capture persists the exact sequence and it round-trips from pendingAnswers`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId)) // populates the question index
+
+        // Deliberately NOT the payload order — the student's order IS the answer.
+        val studentOrder = listOf(optionIdB, optionId)
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, orderedOptionIds = studentOrder))
+
+        val pending = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, pending.size)
+        // The EXACT sequence survives the coordinator→store path: not sorted, not
+        // distincted (this is the restore path a recreated player consumes).
+        assertEquals(studentOrder, pending.single().orderedOptionIds)
+        assertNull("exactly one shape: the sibling payload fields stay null", pending.single().selectedOptionIds)
+        assertNull(pending.single().matchingPairs)
+        assertNull(pending.single().essayText)
+
+        // LATEST-WINS: re-arranging replaces the draft with the NEW sequence.
+        val rearranged = listOf(optionId, optionIdB)
+        assertTrue(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 20, orderedOptionIds = rearranged))
+        val replaced = fixture.store.pendingAnswers(packageId, userId, session.installationId)
+        assertEquals(1, replaced.size)
+        assertEquals(rearranged, replaced.single().orderedOptionIds)
+    }
+
+    @Test fun `ordered capture with duplicate ids is rejected and nothing is persisted`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // An arrangement is a PERMUTATION of the question's options — a duplicate
+        // id is a corrupt arrangement and fails CLOSED (never normalized away).
+        assertFalse(
+            fixture.coordinator.captureStructuredAnswer(
+                session, packageId, questionId, 10, orderedOptionIds = listOf(optionId, optionIdB, optionId)
+            )
+        )
+        assertTrue(
+            "a rejected capture must not persist anything",
+            fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty()
+        )
+    }
+
+    @Test fun `an empty ordered capture is treated as an absent shape and fails closed`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+
+        // An empty sequence is not an answer: the draft would carry NO payload
+        // shape, which the exactly-one contract rejects.
+        assertFalse(fixture.coordinator.captureStructuredAnswer(session, packageId, questionId, 10, orderedOptionIds = emptyList()))
+        assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
+    }
+
+    /**
+     * W3 (incomplete images) — three Mcq questions carrying omittedImageCount
+     * 2 + 0 + 1: the package-level aggregate must be 3 after EVERY parse
+     * (download verification, openOnline, continueOffline — same sum, same
+     * persistence, idempotent latest-wins).
+     */
+    private fun omittedImagesQuestionJson() = """[
+        {"id":"$questionId","text":"سؤال بصورتين ناقصتين","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":2},
+        {"id":"$matchingQuestionId","text":"سؤال سليم","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":0},
+        {"id":"$essayQuestionId","text":"سؤال بصورة ناقصة","type":"Mcq","difficulty":"Easy","tags":[],
+         "options":[{"id":"$optionId","letter":"A","text":"خيار"},{"id":"$optionIdB","letter":"B","text":"خيار آخر"}],
+         "images":[],"omittedImageCount":1}
+    ]"""
+
+    @Test fun `download persists the package-level omitted-image aggregate alongside the question index`() {
+        // W3 (Owner decision 3C): the verification decrypt inside download() PARSES
+        // the plaintext (same validation as open) and persists the aggregate
+        // immediately — a listing rendered right after download is already honest.
+        val fixture = Fixture(active = true, contentVersion = 2, plaintext = ::omittedImagesQuestionJson)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+
+        assertEquals(listOf(packageId to 3), fixture.store.imageOmissionSummaries)
+        val stored = fixture.store.load(packageId, userId, session.installationId)
+        assertNotNull(stored)
+        assertEquals(3, stored!!.omittedImageCount)
+        assertEquals(3, stored.questionIds.size)
+    }
+
+    @Test fun `an unparseable plaintext fails the download closed instead of shipping an unopenable package`() {
+        // W3: the download verification decrypt now parses — a package whose
+        // plaintext cannot parse must fail the download (invalidate + null),
+        // never surface as a "downloaded but unopenable" row.
+        val fixture = Fixture(active = true, plaintext = { "not-json-at-all" })
+        assertNull(fixture.coordinator.download(session, subjectId))
+        assertNull(fixture.store.load(packageId, userId, session.installationId))
+        assertTrue(fixture.store.imageOmissionSummaries.isEmpty())
+    }
+
+    @Test fun `reopening via continueOffline re-parses and re-persists the same aggregate`() {
+        // W3 persistence: offline reopening re-derives the SAME sum from the SAME
+        // envelope and re-writes it (idempotent latest-wins) — the incompleteness
+        // status survives app death and airplane-mode reopens.
+        val fixture = Fixture(active = true, contentVersion = 2, plaintext = ::omittedImagesQuestionJson)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        fixture.store.imageOmissionSummaries.clear()
+
+        val reopened = fixture.coordinator.continueOffline(session, packageId, subjectId, now.plusSeconds(1))
+        assertNotNull(reopened)
+        assertEquals(3, reopened!!.sumOf { it.omittedImageCount })
+        // The re-open re-persisted the aggregate (and only it — the sum is stable).
+        assertEquals(listOf(packageId to 3), fixture.store.imageOmissionSummaries)
+        assertEquals(3, fixture.store.load(packageId, userId, session.installationId)!!.omittedImageCount)
+    }
+
+    @Test fun `a legacy record without the aggregate field reads as null, never zero`() {
+        // W3 Gson/Unsafe semantics: a record persisted before this field existed
+        // has NO aggregate — null means "not computed yet" and must never be
+        // consumed as 0 ("complete"). The bridge listing omits the row field then.
+        val fixture = Fixture(active = true)
+        fixture.store.saveEnvelope(envelope(contentVersion = 1), session.studentId, session.installationId)
+        fixture.store.updateConfirmedStatus(packageId, RevocationStatus.ACTIVE, now, session.studentId, session.installationId)
+        assertNull(fixture.store.load(packageId, userId, session.installationId)!!.omittedImageCount)
     }
 
     private inner class Fixture(
@@ -346,6 +550,8 @@ class OfflineRuntimeCoordinatorTest {
     /** JVM fake of the encrypted store — binding-checked, question index kept inside the domain record (W2). */
     private class InMemoryStore : IOfflinePackageStore {
         private val records = mutableMapOf<UUID, StoredOfflinePackage>()
+        /** W3 — every recordImageOmissionSummary call (packageId → aggregate), for idempotence assertions. */
+        val imageOmissionSummaries = mutableListOf<Pair<UUID, Int>>()
         override fun saveEnvelope(envelope: OfflinePackageEnvelope, userId: UUID, installationId: String) {
             records[envelope.manifest.packageId] = StoredOfflinePackage(1, envelope, RevocationStatus.UNKNOWN, null, emptyList())
         }
@@ -361,6 +567,14 @@ class OfflineRuntimeCoordinatorTest {
                 it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
             } ?: return
             records[packageId] = current.copy(questionIds = questionIds.toSet().toList())
+        }
+        /** W3 — mirrors the encrypted store's replaceQuestionIndex guards; the aggregate rides the domain record (round-trip). */
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+            val current = records[packageId]?.takeIf {
+                it.envelope.manifest.userId == userId && it.envelope.manifest.installationId == installationId
+            } ?: return
+            imageOmissionSummaries += packageId to omittedImageCount
+            records[packageId] = current.copy(omittedImageCount = omittedImageCount)
         }
         override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
             val current = records[answer.packageId] ?: return false

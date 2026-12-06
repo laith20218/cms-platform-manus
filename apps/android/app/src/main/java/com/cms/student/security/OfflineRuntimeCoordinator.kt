@@ -7,6 +7,17 @@ import java.time.Instant
 import java.util.UUID
 
 /**
+ * W2 (revocation-confirm) — the pure-read decision surface a revocation
+ * confirmation UI presents before ANY destructive action. [pendingAnswerCount]
+ * is the number of UNSYNCED local answers still held in the encrypted record
+ * (they are destroyed together with the record); [revoked] mirrors the
+ * persisted server-confirmed status. A null answer from
+ * [OfflineRuntimeCoordinator.revocationDecision] means "no stored record" —
+ * nothing to confirm, nothing to delete.
+ */
+data class RevocationDecision(val packageId: UUID, val pendingAnswerCount: Int, val revoked: Boolean)
+
+/**
  * Runtime dependency graph for the real Android Offline flow. Application code obtains this
  * coordinator from CmsApplication after an authenticated student session is available.
  */
@@ -72,9 +83,29 @@ class OfflineRuntimeCoordinator(
             }
         }
         // Ensures the verifier is part of the runtime path before returning a downloadable package.
-        if (activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now) == null) {
+        // W3 (incomplete images): the verification decrypt no longer DISCARDS the
+        // plaintext — it goes through the SAME parse + validation as every open,
+        // so the package-level omitted-image aggregate exists in the store
+        // immediately after download (the listing never has to guess), and an
+        // unparseable package fails the download closed instead of surfacing as
+        // a "downloaded but unopenable" row.
+        val verificationPlaintext = activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId ?: envelope.manifest.allowedSubjects.first(), now)
+        if (verificationPlaintext == null) {
             packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
             return null
+        }
+        try {
+            if (parseAndPersistQuestions(verificationPlaintext, envelope.manifest.packageId, session) == null) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+        } catch (_: Exception) {
+            packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+            return null
+        } finally {
+            // Same plaintext zeroing discipline as decryptAndParse — the buffer
+            // never outlives its scope, on every exit path.
+            verificationPlaintext.fill(0)
         }
         return envelope.manifest.packageId
     }
@@ -143,6 +174,14 @@ class OfflineRuntimeCoordinator(
      * On app death mid-sync nothing is lost: the draft is persisted (encrypted)
      * BEFORE any sync request, and only an explicit per-answer acknowledgment
      * removes it.
+     *
+     * W1a — the ORDERED shape: [orderedOptionIds] carries the student's exact
+     * SEQUENCE of an Ordering answer. ORDER IS THE ANSWER, so the list is
+     * preserved VERBATIM — it must NEVER be normalized (no `.distinct()`, no
+     * sort) on this path; the SET parameter keeps its own distinct() because a
+     * set genuinely has no order. Validation instead of normalization: null or
+     * empty is treated as an absent shape, a duplicate id is a corrupt arrangement
+     * and fails CLOSED (false, nothing persisted).
      */
     fun captureStructuredAnswer(
         session: OfflineSession,
@@ -154,9 +193,15 @@ class OfflineRuntimeCoordinator(
         singleOptionId: UUID? = null,
         selectedOptionIds: List<UUID>? = null,
         matchingPairs: List<OfflineAnswerPair>? = null,
-        essayText: String? = null
+        essayText: String? = null,
+        orderedOptionIds: List<UUID>? = null
     ): Boolean {
         if (durationSeconds < 0) return false
+        // W1a — validate (never normalize) the ordered sequence: a duplicate id is
+        // an invalid arrangement (an arrangement is a permutation of the question's
+        // options) and is rejected fail-closed; the sequence otherwise passes
+        // through VERBATIM — the student's order is the answer.
+        if (!orderedOptionIds.isNullOrEmpty() && orderedOptionIds.distinct().size != orderedOptionIds.size) return false
         // F12 remediation (M1/L3): capture consumes TRUSTED time. An uncertain
         // clock (never anchored, or the wall clock contradicting the persisted
         // anchor beyond ±301 s) DENIES capture — fail closed, never a wall-clock
@@ -175,7 +220,8 @@ class OfflineRuntimeCoordinator(
             installationId = session.installationId,
             selectedOptionIds = selectedOptionIds?.takeIf { it.isNotEmpty() }?.distinct(),
             matchingPairs = matchingPairs?.takeIf { it.isNotEmpty() },
-            essayText = cappedEssay
+            essayText = cappedEssay,
+            orderedOptionIds = orderedOptionIds?.takeIf { it.isNotEmpty() }
         )
         if (!draft.hasPayload()) return false
         return packageStore.recordAnswer(draft, session.studentId, session.installationId)
@@ -206,6 +252,11 @@ class OfflineRuntimeCoordinator(
      * (403) -> FORBIDDEN; rejected session (401) -> AUTH_REJECTED; no server
      * verdict (transport) -> NETWORK_FAILURE. Every non-SYNCED path PRESERVES
      * the encrypted pending answers — a failed sync never destroys or marks them.
+     *
+     * W2 (revocation-confirm): the FORBIDDEN answer for a server-confirmed
+     * non-active package is unchanged, but the pending answers now SURVIVE the
+     * refusal (see [refreshStatusInternal]) — the record stays until the student
+     * explicitly confirms its destructive removal.
      */
     fun sync(session: OfflineSession, packageId: UUID, examSessionId: UUID? = null): OfflineSyncOutcome {
         // F12: trusted time only — an UNCERTAIN clock is an honest no-verdict:
@@ -256,13 +307,39 @@ class OfflineRuntimeCoordinator(
     }
 
     /**
-     * Returns false and invalidates the local envelope on a server-confirmed
-     * revocation. F2 (recon fix): the persisted revocation state is only
-     * overwritten by SERVER-CONFIRMED verdicts — an unreachable refresh never
-     * trashes a previously-confirmed ACTIVE package (airplane mode must not
-     * destroy offline continuation). F12: trusted time only — an UNCERTAIN clock
-     * (null) fails closed without touching persisted state, and the raw wall
-     * clock is never consulted.
+     * W2 (revocation-confirm) — the pure store read behind a revocation/deletion
+     * confirmation UI: loads the stored record and counts its UNSYNCED answers.
+     * No network, no state mutation, nothing logged (answer content never leaves
+     * the store). Returns null when no record exists for this student/installation.
+     */
+    fun revocationDecision(session: OfflineSession, packageId: UUID): RevocationDecision? {
+        val stored = runCatching { packageStore.load(packageId, session.studentId, session.installationId) }.getOrNull()
+            ?: return null
+        val pending = runCatching {
+            packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+        }.getOrDefault(emptyList())
+        return RevocationDecision(
+            packageId = packageId,
+            pendingAnswerCount = pending.size,
+            revoked = stored.lastConfirmedStatus == RevocationStatus.REVOKED
+        )
+    }
+
+    /**
+     * Returns false on a server-confirmed revocation. F2 (recon fix): the persisted
+     * revocation state is only overwritten by SERVER-CONFIRMED verdicts — an
+     * unreachable refresh never trashes a previously-confirmed ACTIVE package
+     * (airplane mode must not destroy offline continuation). F12: trusted time
+     * only — an UNCERTAIN clock (null) fails closed without touching persisted
+     * state, and the raw wall clock is never consulted.
+     *
+     * W2 (revocation-confirm, Owner decision B): a server-confirmed revocation
+     * now PRESERVES the stored record — envelope AND every unsynced answer —
+     * when pending answers exist; only a record with NO pending answers is
+     * invalidated immediately (see [refreshStatusInternal]). The student must
+     * explicitly confirm before unsynced answers are ever deleted; dismissal,
+     * timeout, app closure, backgrounding, network interruption, or process
+     * death never confirms anything.
      */
     fun refreshStatus(session: OfflineSession, packageId: UUID, now: Instant? = null): Boolean {
         val effectiveNow = now ?: trustedNow() ?: return false
@@ -270,14 +347,35 @@ class OfflineRuntimeCoordinator(
         return outcome is OfflineRevocationRefresher.Outcome.Confirmed && outcome.active
     }
 
-    /** The typed refresh engine shared by download/open/sync — see [refreshStatus]. */
+    /**
+     * The typed refresh engine shared by download/open/sync — see [refreshStatus].
+     *
+     * W2 (revocation-confirm, Owner decision B): on a server-CONFIRMED non-active
+     * verdict the persisted status still flips to REVOKED (the record must never
+     * look usable), but the DELETION is now conditional on unsynced answers:
+     *  - NO pending answers → [IOfflinePackageStore.invalidate] runs immediately
+     *    (exactly the pre-W2 behavior; an empty record is junk, and a fresh
+     *    download lands here with no answers at all);
+     *  - pending answers exist → the record (envelope + answers) SURVIVES until
+     *    the student explicitly confirms the destructive removal through the
+     *    packages bridge (`removeOfflinePackageConfirmed`). No silent deletion.
+     */
     private fun refreshStatusInternal(session: OfflineSession, packageId: UUID, now: Instant): OfflineRevocationRefresher.Outcome {
         val outcome = revocationRefresher.refresh(packageId, session.installationId, now)
         when (outcome) {
             is OfflineRevocationRefresher.Outcome.Confirmed -> {
                 val state = if (outcome.active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED
                 packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
-                if (!outcome.active) packageStore.invalidate(packageId, session.studentId, session.installationId)
+                if (!outcome.active) {
+                    // W2: only an answer-free record goes now — a record holding
+                    // unsynced answers stays until the student confirms deletion.
+                    val pending = runCatching {
+                        packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+                    }.getOrDefault(emptyList())
+                    if (pending.isEmpty()) {
+                        packageStore.invalidate(packageId, session.studentId, session.installationId)
+                    }
+                }
             }
             is OfflineRevocationRefresher.Outcome.Stale -> {
                 // F12 (integrated): the server answered but the verdict failed the
@@ -300,18 +398,41 @@ class OfflineRuntimeCoordinator(
         if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
         val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, trustedNow() ?: return null) ?: return null
         try {
-            val questions: List<OfflineQuestion> = gson.fromJson(
-                plaintext.toString(StandardCharsets.UTF_8),
-                object : TypeToken<List<OfflineQuestion>>() {}.type
-            ) ?: return null
-            if (!validQuestions(questions)) return null
-            packageStore.replaceQuestionIndex(packageId, questions.map(OfflineQuestion::id), session.studentId, session.installationId)
-            return questions
+            return parseAndPersistQuestions(plaintext, packageId, session)
         } catch (_: Exception) {
             return null
         } finally {
             plaintext.fill(0)
         }
+    }
+
+    /**
+     * W3 (incomplete images) — the ONE parse step shared by [decryptAndParse]
+     * (openOnline / continueOffline) and the download verification decrypt:
+     * parses the plaintext into the frozen camelCase question list, applies the
+     * SAME validation everywhere, and persists BOTH derived package summaries —
+     * the question index (W2) and the package-level omitted-image aggregate
+     * (`questions.sumOf { it.omittedImageCount }`, W3). The aggregate write is
+     * idempotent latest-wins: every re-open re-parses the same envelope and
+     * re-persists the same sum, so the incompleteness status survives app death
+     * and offline reopens. Returns the parsed questions, or null on any
+     * parse/validation failure. The CALLER owns the plaintext buffer and its
+     * zeroing — this function never holds a reference to it.
+     */
+    private fun parseAndPersistQuestions(plaintext: ByteArray, packageId: UUID, session: OfflineSession): List<OfflineQuestion>? {
+        val questions: List<OfflineQuestion> = gson.fromJson(
+            plaintext.toString(StandardCharsets.UTF_8),
+            object : TypeToken<List<OfflineQuestion>>() {}.type
+        ) ?: return null
+        if (!validQuestions(questions)) return null
+        packageStore.replaceQuestionIndex(packageId, questions.map(OfflineQuestion::id), session.studentId, session.installationId)
+        packageStore.recordImageOmissionSummary(
+            packageId,
+            questions.sumOf { it.omittedImageCount },
+            session.studentId,
+            session.installationId
+        )
+        return questions
     }
 
     private fun enabledVerifierOrNull(): IOfflinePackageDecryptor? =

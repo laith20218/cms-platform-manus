@@ -24,6 +24,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.text.HtmlCompat
+import com.cms.student.bridge.OrderingArrangement
 import com.cms.student.security.OfflineAnswerPair
 import com.cms.student.security.OfflineMatchingItem
 import com.cms.student.security.OfflineQuestion
@@ -48,7 +49,7 @@ import java.util.concurrent.Executors
  * question as a RadioGroup, which made content-complete packages (Matching,
  * Essay, MultipleSelect, …) unusable here. Now:
  *  - Mcq/TrueFalse (and legacy v1 type names) → radio group, as before;
- *  - MultipleSelect/Ordering/Clinical/ImageBased/Interactive → checkboxes whose
+ *  - MultipleSelect/Clinical/ImageBased/Interactive → checkboxes whose
  *    checked options are captured as a set (the online exam only auto-grades
  *    Mcq/TrueFalse/MultipleSelect/Matching; Ordering and friends are captured,
  *    not locally graded);
@@ -67,6 +68,15 @@ import java.util.concurrent.Executors
  * pairs / essay text): the server's exactly-one-shape sync contract would
  * reject the legacy "target id as a single option" capture, so the fallback
  * records the honest payload shape for each type.
+ *
+ * W1a (2026-12) — Ordering (ترتيب) renders a NUMBERED ARRANGEMENT, not a
+ * checkbox set: each option row carries its slot number (1..N) + letter +
+ * text + up/down move buttons; the initial display of an UNANSWERED question
+ * is the deterministic shuffle ([OrderingArrangement.initialDisplayOrder] —
+ * the payload order is never the answer), a restored pending answer's
+ * orderedOptionIds beats the shuffle, and EVERY move re-captures the FULL
+ * ordered sequence as the `orderedOptionIds` structured payload (latest-wins,
+ * like the set capture). The student's exact SEQUENCE is the answer.
  */
 class OfflineExamActivity : AppCompatActivity() {
     private val executor = Executors.newSingleThreadExecutor()
@@ -89,6 +99,15 @@ class OfflineExamActivity : AppCompatActivity() {
     private val matchingSelectionByQuestion = mutableMapOf<UUID, MutableMap<UUID, UUID>>()
     /** Essay free-text capture per question id (persisted through the F4 structured answer). */
     private val essayTextByQuestion = mutableMapOf<UUID, String>()
+    /**
+     * W1a — the current Ordering arrangement per question id, in THE STUDENT'S
+     * ORDER (slot i = the option rendered at position i). Initialized from a
+     * restored pending answer's orderedOptionIds, else the deterministic
+     * initial-display shuffle; every up/down move rewrites it and re-captures
+     * the FULL sequence. Moves never remove, so the list is always a
+     * permutation of the question's options.
+     */
+    private val orderingArrangementByQuestion = mutableMapOf<UUID, MutableList<UUID>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +129,12 @@ class OfflineExamActivity : AppCompatActivity() {
         }
         if (matchingSelectionByQuestion.isNotEmpty()) {
             outState.putSerializable(STATE_MATCHING_SELECTIONS, LinkedHashMap(matchingSelectionByQuestion))
+        }
+        // W1a — the in-flight arrangement survives rotation in-memory (the encrypted
+        // store holds the last PERSISTED arrangement; this covers a move whose
+        // capture was rejected while the package was still rendering).
+        if (orderingArrangementByQuestion.isNotEmpty()) {
+            outState.putSerializable(STATE_ORDERING_ARRANGEMENTS, LinkedHashMap(orderingArrangementByQuestion))
         }
         super.onSaveInstanceState(outState)
     }
@@ -141,6 +166,12 @@ class OfflineExamActivity : AppCompatActivity() {
         val matching = savedInstanceState?.getSerializable(STATE_MATCHING_SELECTIONS) as? Map<UUID, Map<UUID, UUID>>
         matching?.forEach { (questionId, pairs) ->
             matchingSelectionByQuestion[questionId] = LinkedHashMap(pairs)
+        }
+        // W1a — the rotation-surviving arrangements (a List per question, in order).
+        @Suppress("UNCHECKED_CAST")
+        val arrangements = savedInstanceState?.getSerializable(STATE_ORDERING_ARRANGEMENTS) as? Map<UUID, List<UUID>>
+        arrangements?.forEach { (questionId, ids) ->
+            if (ids.isNotEmpty()) orderingArrangementByQuestion[questionId] = ArrayList(ids)
         }
     }
 
@@ -190,8 +221,13 @@ class OfflineExamActivity : AppCompatActivity() {
                     currentQuestionIndex = currentQuestionIndex.coerceIn(0, questions.lastIndex)
                     // The encrypted store is the honest restore source: the recorded
                     // structured answers rebuild the radio pick, the checkbox set, the
-                    // وصل pairing and the essay draft (a single-option record can only
-                    // be a pre-F4 capture — still restored).
+                    // وصل pairing, the essay draft and the W1a Ordering arrangement (a
+                    // single-option record can only be a pre-F4 capture — still
+                    // restored). A legacy pre-W1a Ordering capture (a checkbox SET)
+                    // carries no order information, so it never feeds the arrangement —
+                    // the deterministic initial display applies until the student
+                    // moves an option (that move REPLACES the legacy set draft under
+                    // the same latest-wins attempt identity).
                     savedAnswers.forEach { answer ->
                         answer.selectedOptionId?.let { selectedOptionByQuestion[answer.questionId] = it }
                         answer.selectedOptionIds?.takeIf { it.isNotEmpty() }?.let {
@@ -202,6 +238,18 @@ class OfflineExamActivity : AppCompatActivity() {
                                 .putAll(pairs.associate { it.promptId to it.targetId })
                         }
                         answer.essayText?.takeIf { it.isNotBlank() }?.let { essayTextByQuestion[answer.questionId] = it }
+                        answer.orderedOptionIds?.takeIf { it.isNotEmpty() }?.let { restored ->
+                            val questionOptionIds = questions
+                                .firstOrNull { it.id == answer.questionId }
+                                ?.options?.map { it.id }
+                                .orEmpty()
+                            // The restored sequence WINS when it is a valid arrangement of
+                            // the question's CURRENT options; a stale/partial sequence falls
+                            // back to the deterministic initial display.
+                            orderingArrangementByQuestion[answer.questionId] =
+                                OrderingArrangement.restoredOrInitial(answer.questionId, questionOptionIds, restored)
+                                    .toMutableList()
+                        }
                     }
                     if (examSubmitted) renderSubmissionResult(runtime) else renderCurrentQuestion(runtime)
                 }
@@ -229,8 +277,11 @@ class OfflineExamActivity : AppCompatActivity() {
         })
         renderQuestionImages(question)
         when (question.type) {
+            // W1a — Ordering is a SEQUENCE capture: the numbered arrangement below,
+            // never the checkbox set (the same items in a different order are a
+            // different answer — a set would erase the student's order).
+            OfflineQuestionTypes.ORDERING -> renderOrderingArrangement(runtime, question)
             OfflineQuestionTypes.MULTIPLE_SELECT,
-            OfflineQuestionTypes.ORDERING,
             OfflineQuestionTypes.CLINICAL,
             OfflineQuestionTypes.IMAGE_BASED,
             OfflineQuestionTypes.INTERACTIVE -> renderCheckboxOptions(runtime, question)
@@ -300,7 +351,7 @@ class OfflineExamActivity : AppCompatActivity() {
         content.addView(choices)
     }
 
-    /** MultipleSelect/Ordering/Clinical/ImageBased/Interactive — capture the checked options as a set. */
+    /** MultipleSelect/Clinical/ImageBased/Interactive — capture the checked options as a set. */
     private fun renderCheckboxOptions(runtime: AuthenticatedOfflineRuntime, question: OfflineQuestion) {
         val selections = selectedOptionsByQuestion.getOrPut(question.id) { mutableSetOf() }
         question.options.forEach { option ->
@@ -316,6 +367,82 @@ class OfflineExamActivity : AppCompatActivity() {
                     captureSelectedSet(runtime, question.id, selections)
                 }
             })
+        }
+    }
+
+    /**
+     * W1a — Ordering (ترتيب): a NUMBERED ARRANGEMENT. Each row renders its slot
+     * number (1..N) + letter + text with up/down move buttons; the rendered list
+     * is the student's current SEQUENCE (restored pending answer first, else the
+     * deterministic initial display — never the payload order, which is not the
+     * answer). Every move re-captures the FULL ordered sequence.
+     */
+    private fun renderOrderingArrangement(runtime: AuthenticatedOfflineRuntime, question: OfflineQuestion) {
+        val optionIds = question.options.map { it.id }
+        if (optionIds.isEmpty()) return
+        // A restored arrangement (encrypted store or rotation state) wins; an
+        // unanswered question starts from the deterministic shuffle.
+        val arrangement = orderingArrangementByQuestion.getOrPut(question.id) {
+            OrderingArrangement.initialDisplayOrder(question.id, optionIds).toMutableList()
+        }
+        val optionsById = question.options.associateBy { it.id }
+        arrangement.forEachIndexed { index, optionId ->
+            val option = optionsById[optionId] ?: return@forEachIndexed
+            content.addView(
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        TextView(this@OfflineExamActivity).apply {
+                            text = getString(R.string.offline_exam_ordering_slot_fmt, index + 1, option.letter, option.text)
+                            setPadding(0, 12, 12, 12)
+                        }
+                    )
+                    addView(
+                        Button(this@OfflineExamActivity).apply {
+                            text = getString(R.string.offline_exam_ordering_move_up)
+                            isEnabled = index > 0
+                            setOnClickListener { moveOrderingOption(runtime, question, index, -1) }
+                        }
+                    )
+                    addView(
+                        Button(this@OfflineExamActivity).apply {
+                            text = getString(R.string.offline_exam_ordering_move_down)
+                            isEnabled = index < arrangement.lastIndex
+                            setOnClickListener { moveOrderingOption(runtime, question, index, +1) }
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * W1a — applies one up/down move, then re-captures the FULL sequence (a move
+     * never removes an option, so the arrangement is always complete).
+     */
+    private fun moveOrderingOption(runtime: AuthenticatedOfflineRuntime, question: OfflineQuestion, position: Int, delta: Int) {
+        val current = orderingArrangementByQuestion[question.id] ?: return
+        val updated = OrderingArrangement.moveOption(current.toList(), position, delta)
+        orderingArrangementByQuestion[question.id] = updated.toMutableList()
+        captureOrderedArrangement(runtime, question.id, updated)
+        renderCurrentQuestion(runtime)
+    }
+
+    /**
+     * W1a — captures the FULL arrangement as the ordered structured answer
+     * (latest-wins, exactly like the checkbox set capture: every arrangement
+     * change re-records the whole sequence in THE STUDENT'S ORDER).
+     */
+    private fun captureOrderedArrangement(runtime: AuthenticatedOfflineRuntime, questionId: UUID, orderedIds: List<UUID>) {
+        val clickedAt = Instant.now()
+        executor.execute {
+            val captured = runtime.captureStructuredAnswer(
+                packageId, questionId,
+                Duration.between(clickedAt, Instant.now()).seconds.toInt().coerceAtLeast(0),
+                orderedOptionIds = orderedIds
+            )
+            if (!captured) runOnUiThread { status.text = getString(R.string.offline_exam_capture_failed) }
         }
     }
 
@@ -549,6 +676,7 @@ class OfflineExamActivity : AppCompatActivity() {
         private const val STATE_EXAM_SUBMITTED = "com.cms.student.state.OFFLINE_EXAM_SUBMITTED"
         private const val STATE_ESSAY_TEXTS = "com.cms.student.state.OFFLINE_ESSAY_TEXTS"
         private const val STATE_MATCHING_SELECTIONS = "com.cms.student.state.OFFLINE_MATCHING_SELECTIONS"
+        private const val STATE_ORDERING_ARRANGEMENTS = "com.cms.student.state.OFFLINE_ORDERING_ARRANGEMENTS"
 
         fun intent(context: Context, packageId: UUID, subjectId: UUID): Intent =
             Intent(context, OfflineExamActivity::class.java)

@@ -155,7 +155,17 @@ data class OfflineAnswerPair(val promptId: UUID, val targetId: UUID)
  * [selectedOptionId] stays the single-choice compat field (NULL for set/pairs/essay
  * answers); the structured per-type payloads ride [selectedOptionIds] (set semantics
  * — order never matters), [matchingPairs] and [essayText] (capped, see
- * [OfflineAnswerLimits]). [attemptKey] is the client-generated stable identity of
+ * [OfflineAnswerLimits]).
+ *
+ * W1a (2026-12) — Ordering answers ride [orderedOptionIds] with SEQUENCE
+ * semantics: the ids are in THE STUDENT'S ORDER and the ORDER IS THE ANSWER
+ * (the same items in a different order are a DIFFERENT answer, graded
+ * differently). The sequence is preserved VERBATIM end to end — never sorted,
+ * never distincted — and duplicates are INVALID (rejected at capture, an
+ * arrangement is a permutation of the question's options). This is deliberately
+ * a SEPARATE field from [selectedOptionIds]: that one carries set semantics
+ * (MultipleSelect, order irrelevant), this one carries the exact sequence.
+ * [attemptKey] is the client-generated stable identity of
  * ONE attempt of ONE question ("$attemptId:$questionId" — [effectiveAttemptKey]
  * derives it when the caller left it null): a re-capture under the same key REPLACES
  * the earlier draft (LATEST-WINS, never a duplicate), and a re-delivery of the same
@@ -174,7 +184,15 @@ data class OfflineAnswer(
     val attemptKey: String? = null,
     val selectedOptionIds: List<UUID>? = null,
     val matchingPairs: List<OfflineAnswerPair>? = null,
-    val essayText: String? = null
+    val essayText: String? = null,
+    /**
+     * W1a — the ordered option-id SEQUENCE of an Ordering answer, in THE
+     * STUDENT'S ORDER (see the class KDoc: order IS the answer). Nullable +
+     * defaulted only for constructor ergonomics — Gson builds this class through
+     * Unsafe (no no-arg constructor), so a field absent from the stored JSON
+     * stays NULL even with the Kotlin default; consume with `?:`/`orEmpty()`.
+     */
+    val orderedOptionIds: List<UUID>? = null
 ) {
     /** The stable redelivery/dedup identity of THIS attempt of this question. */
     val effectiveAttemptKey: String get() = attemptKey ?: "$localAttemptId:$questionId"
@@ -183,7 +201,8 @@ data class OfflineAnswer(
     fun hasPayload(): Boolean = selectedOptionId != null ||
         !selectedOptionIds.isNullOrEmpty() ||
         !matchingPairs.isNullOrEmpty() ||
-        !essayText.isNullOrBlank()
+        !essayText.isNullOrBlank() ||
+        !orderedOptionIds.isNullOrEmpty()
 }
 
 /** F4 — shared client-side capture bounds (the server enforces the same caps).
@@ -242,7 +261,22 @@ data class StoredOfflinePackage(
     val lastConfirmedAt: Instant?,
     val answers: List<OfflineAnswer>,
     /** Question ids written by the first decrypt/open; empty until then (W2 listing rows omit the count). */
-    val questionIds: List<UUID> = emptyList()
+    val questionIds: List<UUID> = emptyList(),
+    /**
+     * W3 (incomplete images, Owner decision 3C) — the package-level aggregate of
+     * omitted images (`questions.sumOf { it.omittedImageCount }`), written by the
+     * coordinator EVERY time the package plaintext is parsed (download
+     * verification, openOnline, continueOffline — latest-wins, idempotent).
+     * NULL means "not computed yet" (a legacy record that predates this field, or
+     * an envelope saved but never parsed): the bridge listing row then OMITS the
+     * field instead of guessing 0 — a package may never look complete when the
+     * aggregate is unknown. Gson/Unsafe semantics: the field is nullable WITH a
+     * Kotlin default only for constructor ergonomics; Gson builds this class
+     * through Unsafe (no no-arg constructor), so a field absent from the stored
+     * JSON stays NULL even though a default is declared — consume with `?:`
+     * everywhere, never assume the default ran after a Gson parse.
+     */
+    val omittedImageCount: Int? = null
 )
 
 interface IOfflinePackageStore {
@@ -256,6 +290,15 @@ interface IOfflinePackageStore {
      */
     fun listAll(userId: UUID, installationId: String): List<StoredOfflinePackage>
     fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String)
+    /**
+     * W3 (incomplete images) — persists the package-level aggregate of omitted
+     * images alongside the question index, with the SAME guards as
+     * [replaceQuestionIndex]: read the record, verify the user + installation
+     * binding, write it back. Idempotent latest-wins (every plaintext parse
+     * re-writes the same sum); a missing or unbound record is silently skipped —
+     * a summary must never resurrect an envelope.
+     */
+    fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String)
     /**
      * F4 — records one answer draft. LATEST-WINS: an unsynced answer with the SAME
      * effective attempt key (same (attemptKey, questionId)) is REPLACED, never

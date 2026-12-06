@@ -33,13 +33,20 @@ import java.util.UUID
  *   "pendingAnswers": [ { "questionId": "…", "selectedOptionId": "…" | absent,
  *                         "selectedOptionIds": ["…"] | absent,
  *                         "matchingPairs": [{"promptId":"…","targetId":"…"}] | absent,
- *                         "essayText": "…" | absent } ] }
+ *                         "essayText": "…" | absent,
+ *                         "orderedOptionIds": ["…","…"] | absent } ] }
  * ```
  *
  * F4 (2026-12) — the pending-answer restoration map is content-complete per type:
  * a pending answer carries EXACTLY ONE payload shape (single option / option-id
  * set / وصل pairs / essay text), serialized only when present (a legacy capture
  * keeps the bare questionId + selectedOptionId shape).
+ *
+ * W1a (2026-12) — the FIFTH shape: an Ordering (ترتيب) pending answer carries
+ * `orderedOptionIds` — the option ids in THE STUDENT'S ORDER (order IS the
+ * answer; the same items in a different order are a different answer). The
+ * sequence is serialized verbatim — never sorted, never distincted — so a
+ * restored arrangement renders exactly as the student left it.
  *
  * Rows carry ONLY decrypted question display fields plus the local pending-answer
  * restoration map — never envelope material, paths, key bytes, tokens, or correct
@@ -105,13 +112,19 @@ data class ExamQuestionImagePayload(
  * EXACTLY ONE of [selectedOptionId] / [selectedOptionIds] / [matchingPairs] /
  * [essayText] is present (a legacy pre-F4 capture keeps only the single-option
  * shape; null fields are omitted at serialization, never JSON null).
+ *
+ * W1a — [orderedOptionIds] is the FIFTH shape: the Ordering answer's option ids
+ * in THE STUDENT'S ORDER (sequence semantics — order IS the answer; distinct
+ * from the set-semantics [selectedOptionIds]).
  */
 data class ExamPendingAnswerPayload(
     val questionId: String,
     val selectedOptionId: String? = null,
     val selectedOptionIds: List<String>? = null,
     val matchingPairs: List<ExamPendingPairPayload>? = null,
-    val essayText: String? = null
+    val essayText: String? = null,
+    /** W1a — the ordered option-id sequence of a pending Ordering answer (the student's order, verbatim). */
+    val orderedOptionIds: List<String>? = null
 )
 
 /** One restored prompt→target pair of a pending وصل answer. */
@@ -120,12 +133,20 @@ data class ExamPendingPairPayload(val promptId: String, val targetId: String)
 /**
  * F4 — one STRUCTURED answer capture from the exam page. EXACTLY ONE shape is
  * present; the runner/store/server validate the same contract downstream.
+ *
+ * W1a — [orderedOptionIds] is the fifth shape: the Ordering answer's option
+ * ids in THE STUDENT'S ORDER. The sequence carries SEQUENCE semantics (order
+ * IS the answer — the same ids in a different order are a DIFFERENT capture)
+ * and is preserved verbatim, unlike the set-semantics [selectedOptionIds]
+ * whose order never matters. Duplicates are invalid (an arrangement is a
+ * permutation of the question's options) and are rejected at parse.
  */
 data class ExamAnswerCapture(
     val singleOptionId: UUID? = null,
     val selectedOptionIds: List<UUID>? = null,
     val matchingPairs: List<com.cms.student.security.OfflineAnswerPair>? = null,
-    val essayText: String? = null
+    val essayText: String? = null,
+    val orderedOptionIds: List<UUID>? = null
 )
 
 /**
@@ -232,6 +253,12 @@ internal fun serializeExamPayload(payload: ExamPayload): String {
                         answer.selectedOptionId?.let { addProperty("selectedOptionId", it) }
                         answer.selectedOptionIds?.takeIf { it.isNotEmpty() }?.let { ids ->
                             add("selectedOptionIds", JsonArray().apply { ids.forEach { add(it) } })
+                        }
+                        // W1a — the ordered sequence of an Ordering answer, in THE
+                        // STUDENT'S ORDER (verbatim), omitted when absent exactly like
+                        // the set field above.
+                        answer.orderedOptionIds?.takeIf { it.isNotEmpty() }?.let { ids ->
+                            add("orderedOptionIds", JsonArray().apply { ids.forEach { add(it) } })
                         }
                         answer.matchingPairs?.takeIf { it.isNotEmpty() }?.let { pairs ->
                             add("matchingPairs", JsonArray().apply {
@@ -370,13 +397,17 @@ class OfflineExamBridge(
      * {"selectedOptionIds":["<uuid>",…]}
      * {"matchingPairs":[{"promptId":"<uuid>","targetId":"<uuid>"},…]}
      * {"essayText":"…"}
+     * {"orderedOptionIds":["<uuid>",…]}   // W1a — Ordering: THE STUDENT'S ORDER
      * ```
      *
      * Every id is UUID-validated (the same canonical pattern as every other id
      * argument); the essay is capped at the shared
      * [com.cms.student.security.OfflineAnswerLimits] essay bound; the set / pairs
      * lists are capped at [MAX_STRUCTURED_ITEMS]; the whole payload at
-     * [MAX_ANSWER_JSON_CHARS]. Malformed JSON, an oversized payload, a
+     * [MAX_ANSWER_JSON_CHARS]. The ordered list keeps SEQUENCE semantics: it is
+     * parsed VERBATIM (no distinct()/sort — order IS the answer) and only its
+     * structural validity is enforced (1..MAX items, every element a canonical
+     * UUID, no duplicates). Malformed JSON, an oversized payload, a
      * multi-shape object or an empty one answers [INVALID_ARGS] and never reaches
      * the runner.
      */
@@ -417,7 +448,9 @@ class OfflineExamBridge(
         val hasSet = root.has("selectedOptionIds")
         val hasPairs = root.has("matchingPairs")
         val hasEssay = root.has("essayText")
-        val shapeCount = (if (hasSingle) 1 else 0) + (if (hasSet) 1 else 0) + (if (hasPairs) 1 else 0) + (if (hasEssay) 1 else 0)
+        val hasOrdered = root.has("orderedOptionIds")
+        val shapeCount = (if (hasSingle) 1 else 0) + (if (hasSet) 1 else 0) +
+            (if (hasPairs) 1 else 0) + (if (hasEssay) 1 else 0) + (if (hasOrdered) 1 else 0)
         if (shapeCount != 1) return null
 
         if (hasSingle) {
@@ -432,6 +465,18 @@ class OfflineExamBridge(
             }
             if (ids.distinct().size != ids.size) return null
             return ExamAnswerCapture(selectedOptionIds = ids)
+        }
+        if (hasOrdered) {
+            val array = root.get("orderedOptionIds").asJsonArray
+            if (array.size() == 0 || array.size() > MAX_STRUCTURED_ITEMS) return null
+            val ids = array.map { element ->
+                uuidArgument(element.takeIf { it.isJsonPrimitive }?.asString) ?: return null
+            }
+            // W1a — an arrangement is a PERMUTATION of the question's options:
+            // duplicate ids are INVALID. The sequence itself is preserved
+            // VERBATIM (NO distinct()/sort) — the order is the student's answer.
+            if (ids.distinct().size != ids.size) return null
+            return ExamAnswerCapture(orderedOptionIds = ids)
         }
         if (hasPairs) {
             val array = root.get("matchingPairs").asJsonArray

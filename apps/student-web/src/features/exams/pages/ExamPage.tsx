@@ -5,6 +5,8 @@ import { toast } from 'sonner';
 import { AlertTriangle, Clock, Flag, Loader2, Target, TrendingUp, XCircle } from 'lucide-react';
 import { examApi, type ExamQuestion, type ExamResult, type ExamSession } from '../services/exam-api';
 import { QuestionRow } from '@/components/QuestionRow';
+// W1b — the Ordering type probe (the ordered answer rides the shared answers map).
+import { isOrderingType } from '@/features/questions/services/ordering';
 // D-24 (Wave 18.3): both confirm dialogs ride the shared Radix CenteredDialog —
 // focus-trapped + ESC — replacing the untrapped framer overlay and window.confirm.
 import { CenteredDialog } from '@/components/ui/Overlays';
@@ -161,6 +163,18 @@ export default function ExamPage() {
     void saveSelection(question, next, index);
   }, [answers, saveSelection]);
 
+  // W1b (owner decision A) — an Ordering arrangement autosaves through the SAME
+  // saveAnswer path the multi-select options ride: the wire field carries the
+  // JSON array string of option ids IN THE STUDENT'S ORDER (the server grades
+  // element-wise against the expected sequence — same items in a different
+  // order are a DIFFERENT answer). A resumed session restores it through the
+  // shared parseSavedAnswer (a JSON array string parsed order-preserving), so
+  // the arrangement lives in the same `answers` map as option selections.
+  const handleOrderChange = useCallback((question: ExamQuestion, orderedIds: string[], index: number) => {
+    setAnswers(previous => ({ ...previous, [question.id]: orderedIds }));
+    void saveSelection(question, orderedIds, index);
+  }, [saveSelection]);
+
   // W20.6 — وصل pairing autosaves with the same per-question contract: any change
   // persists immediately (a fully-emptied map CLEARS the server answer).
   const saveMatchingAnswer = useCallback(async (question: ExamQuestion, pairs: Record<string, string>, index: number) => {
@@ -290,7 +304,12 @@ export default function ExamPage() {
               ? (question.matching?.allowMultiMap
                   ? Object.values(matchingMultiAnswers[question.id] ?? {}).some(ids => ids.length > 0)
                   : Object.keys(matchingAnswers[question.id] ?? {}).length > 0)
-              : (answers[question.id] ?? []).length > 0
+              // W1b — an Ordering row stays interactive across moves (the row's
+              // `answered` flag would disable the board after the first move);
+              // the arrangement still counts in answeredCount via `answers`.
+              : isOrderingType(question.type)
+                ? false
+                : (answers[question.id] ?? []).length > 0
           }
           selected={answers[question.id] ?? []}
           pending={savingQuestionId === question.id}
@@ -299,6 +318,13 @@ export default function ExamPage() {
           onMatchingPairsChange={(pairs) => handleMatchingPairsChange(question, pairs, index)}
           matchingMultiPairs={matchingMultiAnswers[question.id] ?? {}}
           onMatchingMultiPairsChange={(multi) => handleMatchingMultiPairsChange(question, multi, index)}
+          /* W1b — the Ordering arrangement: controlled sequence (answers map) +
+             the deterministic shuffle seed scoped to THIS exam session (stable
+             across remounts/restarts, never the payload/authoring order). */
+          orderable={isOrderingType(question.type)}
+          orderedOptionIds={answers[question.id] ?? []}
+          onOrderChange={(orderedIds) => handleOrderChange(question, orderedIds, index)}
+          orderShuffleSeed={`${question.id}:${session.sessionId}`}
         />
       ))}
     </div>

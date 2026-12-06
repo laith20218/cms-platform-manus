@@ -675,4 +675,63 @@ public class QuestionHandlerTests
             .ReturnsAsync(true);
         return entitlements.Object;
     }
+
+    // ------------------------------------------------------------------
+    // Decision A (2026-12) — Ordering questions in the question player
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task AnswerQuestionCommand_OrderingExactSequence_GradesCorrect_ReorderedGradesWrong()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        var student = db.Students.First();
+        var seeded = db.Questions.First();
+        var question = Question.Create("رتّب الأحداث", QuestionType.Ordering, seeded.SubjectId, null, Difficulty.Easy, new List<string>(), db.Admins.First().Id);
+        for (var i = 0; i < 4; i++)
+            question.AddOption($"حدث {i + 1}", false);
+        question.UpdateExplanation("شرح الترتيب.");
+        question.Publish();
+        db.Questions.Add(question);
+        await db.SaveChangesAsync();
+        using var uow = new UnitOfWork(db);
+        var handler = new QuestionCommandHandlers(db, uow, AllowAllEntitlements(), NoOp.ActivityWriter());
+
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+        var rotated = bankOrder.Skip(1).Append(bankOrder[0]).ToList();
+        var sequence = (IEnumerable<Guid> ids) => $"[\"{string.Join("\",\"", ids)}\"]";
+
+        var right = await handler.Handle(new AnswerQuestionCommand(question.Id, student.Id, sequence(bankOrder), null, 30, false), CancellationToken.None);
+        right.IsCorrect.Should().BeTrue();
+        right.CorrectOptionLetter.Should().Be("A ← B ← C ← D"); // the reveal is the authoring sequence
+
+        var wrong = await handler.Handle(new AnswerQuestionCommand(question.Id, student.Id, sequence(rotated), null, 30, false), CancellationToken.None);
+        wrong.IsCorrect.Should().BeFalse(); // same items, different order — Decision A
+    }
+
+    [Fact]
+    public async Task AnswerQuestionCommand_OrderingInvalidPermutation_Rejects()
+    {
+        using var db = TestDbHelper.CreateInMemoryContext();
+        var student = db.Students.First();
+        var seeded = db.Questions.First();
+        var question = Question.Create("رتّب الأحداث", QuestionType.Ordering, seeded.SubjectId, null, Difficulty.Easy, new List<string>(), db.Admins.First().Id);
+        for (var i = 0; i < 3; i++)
+            question.AddOption($"حدث {i + 1}", false);
+        question.UpdateExplanation("شرح الترتيب.");
+        question.Publish();
+        db.Questions.Add(question);
+        await db.SaveChangesAsync();
+        using var uow = new UnitOfWork(db);
+        var handler = new QuestionCommandHandlers(db, uow, AllowAllEntitlements(), NoOp.ActivityWriter());
+
+        var bankOrder = question.Options.OrderBy(option => option.SortOrder).ThenBy(option => option.Id).Select(option => option.Id).ToList();
+
+        await handler.Invoking(async h => await h.Handle(new AnswerQuestionCommand(
+            question.Id, student.Id, $"[\"{bankOrder[0]}\",\"{bankOrder[0]}\",\"{bankOrder[1]}\"]", null, 30, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+        await handler.Invoking(async h => await h.Handle(new AnswerQuestionCommand(
+            question.Id, student.Id, bankOrder[0].ToString(), null, 30, false), CancellationToken.None))
+            .Should().ThrowAsync<DomainException>();
+    }
+
 }

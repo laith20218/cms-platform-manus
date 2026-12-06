@@ -12,6 +12,8 @@ import { SecurityWrapper } from '@/features/security/SecurityWrapper';
 import { useMySubjects } from '@/features/my-studies/hooks/useMySubjects';
 import { examApi } from '@/features/exams/services/exam-api';
 import { QuestionRow } from '@/components/QuestionRow';
+// W1b — the Ordering type probe (the ordered answer rides selectedAnswer).
+import { isOrderingType } from '@/features/questions/services/ordering';
 import { ReportQuestionDialog } from '@/components/ReportQuestionDialog';
 import {
   practiceApi,
@@ -128,6 +130,11 @@ function PracticePageInner() {
   // counterpart of `selections`; restored from a resumed session's recorded answers.
   const [matchingPairs, setMatchingPairs] = useState<Record<string, Record<string, string>>>({});
 
+  // W1b — per-question Ordering arrangements (option ids in THE STUDENT'S
+  // ORDER), the ordering counterpart of `selections`; restored from a resumed
+  // session's recorded answers (the JSON array string parsed order-preserving).
+  const [orderings, setOrderings] = useState<Record<string, string[]>>({});
+
   // Night Task 7.1 — multi-map pairing state (promptId → target set per question).
   const [matchingMultiPairs, setMatchingMultiPairs] = useState<Record<string, Record<string, string[]>>>({});
   const [pending, setPending] = useState<string | null>(null);
@@ -186,14 +193,26 @@ function PracticePageInner() {
         : await practiceApi.startExamModel(examModelId!);
       const restoredMap: Record<string, RestoredState> = {};
       const restoredMatching: Record<string, Record<string, string>> = {};
+      const restoredOrderings: Record<string, string[]> = {};
       const matchingIds = new Set(
         (data.questions ?? []).filter((question) => isMatchingType(question.type)).map((question) => question.id),
+      );
+      const orderingIds = new Set(
+        (data.questions ?? []).filter((question) => isOrderingType(question.type)).map((question) => question.id),
       );
       for (const answer of data.answers ?? []) {
         // W20.6 — a وصل answer restores as its pairing map (never through the
         // string[] parser, which would mangle the {promptId,targetId} JSON).
         if (matchingIds.has(answer.questionId)) {
           restoredMatching[answer.questionId] = parseMatchingAnswer(answer.selectedAnswer);
+          restoredMap[answer.questionId] = { selected: [], isCorrect: answer.isCorrect ?? null };
+          continue;
+        }
+        // W1b — an Ordering answer restores as the student's exact sequence
+        // (parseSelectedAnswer parses the JSON array ORDER-PRESERVING); the
+        // answered banner rides restoredMap like the وصل restore above.
+        if (orderingIds.has(answer.questionId)) {
+          restoredOrderings[answer.questionId] = parseSelectedAnswer(answer.selectedAnswer);
           restoredMap[answer.questionId] = { selected: [], isCorrect: answer.isCorrect ?? null };
           continue;
         }
@@ -213,6 +232,7 @@ function PracticePageInner() {
       setRestored(restoredMap);
       setSelections(Object.fromEntries(Object.entries(restoredMap).map(([id, state]) => [id, state.selected])));
       setMatchingPairs(restoredMatching);
+      setOrderings(restoredOrderings);
       setFeedback({});
       setPhase('running');
     } catch (error) {
@@ -258,10 +278,14 @@ function PracticePageInner() {
     if (!start) return;
     const isEssay = question.type.toLowerCase() === 'essay';
     const isMatching = isMatchingType(question.type);
+    // W1b — an Ordering submit needs a CAPTURED arrangement (≥1 move): the
+    // seeded shuffle display alone is not an answer.
+    const isOrdering = isOrderingType(question.type);
     const selected = selections[question.id] ?? [];
     const essayText = (essayDrafts[question.id] ?? '').trim();
     const pairs = matchingPairs[question.id] ?? {};
     const multiPairs = matchingMultiPairs[question.id] ?? {};
+    const arrangement = orderings[question.id] ?? [];
     const isMulti = question.matching?.allowMultiMap === true;
     // W20.6 — the وصل submit gate: EVERY prompt paired before تصحيح.
     // Night Task 7.1 — multi mode: every prompt carries ≥1 selected target.
@@ -270,21 +294,26 @@ function PracticePageInner() {
       && (isMulti
         ? question.matching!.prompts.every((prompt) => (multiPairs[prompt.id] ?? []).length > 0)
         : question.matching!.prompts.every((prompt) => Boolean(pairs[prompt.id])));
-    if (isMatching ? !matchingComplete : isEssay ? !essayText : selected.length === 0) {
+    if (isMatching ? !matchingComplete : isEssay ? !essayText : isOrdering ? arrangement.length === 0 : selected.length === 0) {
       toast.message(isMatching
         ? 'اربط كل العناصر أولاً.'
-        : isEssay ? 'اكتب إجابتك أولاً.' : 'اختر إجابة أولاً.');
+        : isEssay ? 'اكتب إجابتك أولاً.' : isOrdering ? 'رتّب الخيارات أولاً.' : 'اختر إجابة أولاً.');
       return;
     }
     setPending(question.id);
     try {
+      // W1b — the Ordering answer rides selectedAnswer as the SAME JSON array
+      // string the multi-select path uses, but IN THE STUDENT'S ORDER (the
+      // server grades element-wise — the sequence is the answer).
       const payload = isMatching
         ? (isMulti ? serializeMatchingAnswerMulti(multiPairs) : serializeMatchingAnswer(pairs))
         : isEssay
           ? essayText
-          : question.type === 'MultipleSelect'
-            ? JSON.stringify(selected)
-            : selected[0];
+          : isOrdering
+            ? JSON.stringify(arrangement)
+            : question.type === 'MultipleSelect'
+              ? JSON.stringify(selected)
+              : selected[0];
       const result = await practiceApi.submitAnswer(start.sessionId, question.id, payload, filter);
       setFeedback((previous) => ({ ...previous, [question.id]: result }));
       setRestored((previous) => {
@@ -298,7 +327,7 @@ function PracticePageInner() {
     } finally {
       setPending(null);
     }
-  }, [essayDrafts, filter, matchingMultiPairs, matchingPairs, refreshProgress, selections, start]);
+  }, [essayDrafts, filter, matchingMultiPairs, matchingPairs, orderings, refreshProgress, selections, start]);
 
   const resetQuestion = useCallback(async (question: PracticeQuestion) => {
     if (!start) return;
@@ -318,6 +347,13 @@ function PracticePageInner() {
       setSelections((previous) => ({ ...previous, [question.id]: [] }));
       setEssayDrafts((previous) => ({ ...previous, [question.id]: '' }));
       setMatchingPairs((previous) => {
+        if (!(question.id in previous)) return previous;
+        const next = { ...previous };
+        delete next[question.id];
+        return next;
+      });
+      // W1b — the ordering arrangement resets with the question.
+      setOrderings((previous) => {
         if (!(question.id in previous)) return previous;
         const next = { ...previous };
         delete next[question.id];
@@ -354,6 +390,7 @@ function PracticePageInner() {
       setSelections({});
       setEssayDrafts({});
       setMatchingPairs({});
+      setOrderings({});
       void refreshProgress();
       toast.message('أُعيد ضبط الجلسة بالكامل.');
     } catch (error) {
@@ -490,6 +527,13 @@ function PracticePageInner() {
             onMatchingPairsChange={(pairs) => setMatchingPairs((previous) => ({ ...previous, [question.id]: pairs }))}
             matchingMultiPairs={matchingMultiPairs[question.id] ?? {}}
             onMatchingMultiPairsChange={(multi) => setMatchingMultiPairs((previous) => ({ ...previous, [question.id]: multi }))}
+            /* W1b — the Ordering arrangement: controlled sequence + the
+               deterministic shuffle seed scoped to THIS practice session
+               (stable across remounts/restarts, never the payload order). */
+            orderable={isOrderingType(question.type)}
+            orderedOptionIds={orderings[question.id] ?? []}
+            onOrderChange={(orderedIds) => setOrderings((previous) => ({ ...previous, [question.id]: orderedIds }))}
+            orderShuffleSeed={`${question.id}:${start.sessionId}`}
             showBookmark
             isFavorite={favoriteOverrides[question.id] ?? false}
             onToggleFavorite={() => toggleQuestionFavorite(question.id, favoriteOverrides[question.id] ?? false)}

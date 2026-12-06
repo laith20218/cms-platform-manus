@@ -82,6 +82,20 @@ class EncryptedOfflinePackageStore(
         write(packageFile(packageId), packageId, record.copy(questionIds = questionIds.map(UUID::toString).distinct().sorted()))
     }
 
+    /**
+     * W3 (incomplete images) — mirrors [replaceQuestionIndex]'s shape/guards:
+     * read, verify the user + installation binding, write back. The aggregate is
+     * nullable on the record (absent field in a legacy record parses to NULL =
+     * "not computed yet" — FORMAT_VERSION stays 1, Gson/Unsafe leaves the absent
+     * field null), so a summary write only ever REPLACES a value on a bound
+     * record, never resurrects a deleted one.
+     */
+    override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) {
+        val record = read(packageFile(packageId), packageId) ?: return
+        if (record.userId != userId.toString() || record.installationId != installationId) return
+        write(packageFile(packageId), packageId, record.copy(omittedImageCount = omittedImageCount.coerceAtLeast(0)))
+    }
+
     override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean {
         val record = read(packageFile(answer.packageId), answer.packageId) ?: return false
         val packageRecord = record.toDomainOrNull() ?: return false
@@ -229,7 +243,14 @@ class EncryptedOfflinePackageStore(
         val lastConfirmedStatus: String,
         val lastConfirmedAt: String?,
         val questionIds: List<String>,
-        val answers: List<StoredAnswer>
+        val answers: List<StoredAnswer>,
+        /**
+         * W3 (incomplete images) — the package-level omission aggregate. Nullable
+         * WITHOUT a format bump: Gson (Unsafe, no no-arg constructor) leaves the
+         * field NULL in records written before this field existed — NULL means
+         * "not computed yet", never 0 (a legacy row must not look complete).
+         */
+        val omittedImageCount: Int? = null
     ) {
         fun toDomainOrNull(): StoredOfflinePackage? = runCatching {
             val domainManifest = OfflinePackageManifest(
@@ -251,7 +272,8 @@ class EncryptedOfflinePackageStore(
                 lastConfirmedStatus = RevocationStatus.valueOf(lastConfirmedStatus),
                 lastConfirmedAt = lastConfirmedAt?.let(Instant::parse),
                 answers = answers.map { it.toDomain() },
-                questionIds = questionIds.mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }
+                questionIds = questionIds.mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() },
+                omittedImageCount = omittedImageCount
             )
         }.getOrNull()
 
@@ -277,6 +299,9 @@ class EncryptedOfflinePackageStore(
                 lastConfirmedStatus = status.name,
                 lastConfirmedAt = confirmedAt?.toString(),
                 questionIds = emptyList(),
+                // W3: a freshly saved envelope has not been parsed yet — the
+                // aggregate stays NULL ("not computed") until the first parse.
+                omittedImageCount = null,
                 answers = answers.map(StoredAnswer::from)
             )
         }
@@ -315,7 +340,16 @@ class EncryptedOfflinePackageStore(
         val attemptKey: String? = null,
         val selectedOptionIds: List<String>? = null,
         val matchingPairs: List<StoredPair>? = null,
-        val essayText: String? = null
+        val essayText: String? = null,
+        /**
+         * W1a — the ordered option-id SEQUENCE of an Ordering answer, in THE
+         * STUDENT'S ORDER (order IS the answer). Mapped BOTH WAYS exactly like
+         * [selectedOptionIds] — including the null-silent per-element UUID parse
+         * (a corrupted id drops out; the arrangement restore then falls back to
+         * the deterministic initial display, so a shortened sequence never
+         * renders as a valid arrangement).
+         */
+        val orderedOptionIds: List<String>? = null
     ) {
         fun toDomain() = OfflineAnswer(
             localAttemptId = UUID.fromString(localAttemptId),
@@ -329,7 +363,8 @@ class EncryptedOfflinePackageStore(
             attemptKey = attemptKey,
             selectedOptionIds = selectedOptionIds?.mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() },
             matchingPairs = matchingPairs?.mapNotNull { it.toDomainOrNull() },
-            essayText = essayText
+            essayText = essayText,
+            orderedOptionIds = orderedOptionIds?.mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() }
         )
 
         companion object {
@@ -339,7 +374,8 @@ class EncryptedOfflinePackageStore(
                 answer.installationId, answer.synced, answer.attemptKey,
                 answer.selectedOptionIds?.map(UUID::toString),
                 answer.matchingPairs?.map { StoredPair.from(it) },
-                answer.essayText
+                answer.essayText,
+                answer.orderedOptionIds?.map(UUID::toString)
             )
 
             fun listFrom(answers: List<OfflineAnswer>) = answers.map(::from)

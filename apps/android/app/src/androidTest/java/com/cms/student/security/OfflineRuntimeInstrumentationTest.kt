@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cms.student.OfflineExamActivity
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -98,8 +99,12 @@ class OfflineRuntimeInstrumentationTest {
             val context = ApplicationProvider.getApplicationContext<android.content.Context>()
             val store = EncryptedOfflinePackageStore(context)
             store.saveEnvelope(fixture.envelope, userId, installationId)
+            // W3 (incomplete images): the aggregate is NULL until the first parse…
+            assertNull("a freshly saved envelope has no aggregate yet (not computed, never 0)",
+                store.load(packageId, userId, installationId)!!.omittedImageCount)
             store.updateConfirmedStatus(packageId, RevocationStatus.ACTIVE, fixture.now, userId, installationId)
             store.replaceQuestionIndex(packageId, listOf(questionId), userId, installationId)
+            store.recordImageOmissionSummary(packageId, 3, userId, installationId)
             val answer = OfflineAnswer(UUID.randomUUID(), packageId, questionId, optionId, fixture.now, 9, installationId)
             assertTrue(store.recordAnswer(answer, userId, installationId))
             assertFalse("Wrong installation cannot append answers", store.recordAnswer(answer.copy(localAttemptId = UUID.randomUUID(), installationId = "other"), userId, installationId))
@@ -108,6 +113,11 @@ class OfflineRuntimeInstrumentationTest {
             val reloaded = EncryptedOfflinePackageStore(context).load(packageId, userId, installationId)
             assertNotNull("Encrypted envelope must survive a store re-instantiation", reloaded)
             assertTrue(reloaded!!.answers.single().localAttemptId == answer.localAttemptId)
+            // …and the aggregate survives the same encrypted round-trip (Gson/Unsafe:
+            // the field is absent in pre-W3 records and parses back as null — here
+            // it was WRITTEN, so it must read back as the persisted 3).
+            assertEquals("the omitted-image aggregate must survive the store round-trip",
+                3, reloaded!!.omittedImageCount)
 
             val encryptedFile = File(context.filesDir, "offline-envelopes/$packageId.bin")
             assertTrue(encryptedFile.exists())
