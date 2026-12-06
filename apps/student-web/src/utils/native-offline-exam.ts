@@ -17,7 +17,8 @@
  *                       images:[{ id, imageUrl, altText, caption, sortOrder }],
  *                       omittedImageCount }],
  *          pendingAnswers:[{ questionId, selectedOptionId?, selectedOptionIds?,
- *                            matchingPairs?:[{promptId,targetId}], essayText? }] }}
+ *                            matchingPairs?:[{promptId,targetId}], essayText?,
+ *                            orderedOptionIds?:[optionId,…] }] }}
  *   captureOfflineAnswer(questionId, optionId, durationSeconds): string -> recorded|denied|invalid_args
  *   submitOfflineExam(): string                -> submitting
  *   getOfflineExamSyncStatus(): string         -> idle|submitting|<sync disposition lowercase>
@@ -35,14 +36,22 @@
  * F4 (2026-12) — the two ADDITIVE bridge methods carry the per-type answer
  * contract and the reliable acknowledgments:
  *  - captureOfflineStructuredAnswer delivers EXACTLY ONE answer shape
- *    (single option / option-id SET / وصل pairs / essay text) with a stable
- *    attemptKey derived natively — a re-capture replaces the pending draft
- *    (latest-wins), never a duplicate;
+ *    (single option / option-id SET / وصل pairs / essay text / W1b ordered
+ *    sequence) with a stable attemptKey derived natively — a re-capture
+ *    replaces the pending draft (latest-wins), never a duplicate;
  *  - getOfflineExamSyncAck returns the per-answer acknowledgments of the LAST
  *    sync in submission order — only Accepted = true entries may be treated as
  *    synced; a rejected entry carries a localized reason and stays pending
  *    client-side. On an older build (no such methods) every helper returns null
  *    and the page keeps its legacy single-option capture + aggregate messages.
+ *
+ * W1b (owner decision A) — Ordering questions capture the student's EXACT
+ * SEQUENCE. The 5th structured shape is {"orderedOptionIds":[…]} — the ids in
+ * THE STUDENT'S ORDER, no duplicates, 1..64 items. The old bridge build
+ * answers null for it (the wrapper feature-detects the method), so an ordering
+ * draft on such a build degrades to page-state only — exactly like an essay
+ * draft, never a fake capture. The pendingAnswers restore carries the same
+ * sequence back as orderedOptionIds, order preserved end-to-end.
  *
  * Everything is feature-detected exactly like native-packages.ts: in a plain
  * browser (or a player WebView whose bridge lacks a method) every helper
@@ -158,6 +167,8 @@ export interface OfflineExamQuestionPayload {
  * F4 — the per-type pending answer as the native side reports it. EXACTLY ONE
  * payload shape is present (a legacy pre-F4 capture keeps only
  * selectedOptionId); the page restores its structured draft per shape.
+ * W1b — an Ordering capture restores as its ordered id sequence (the student's
+ * exact arrangement, order preserved end-to-end).
  */
 export interface OfflineExamPendingAnswer {
   questionId: string;
@@ -165,17 +176,23 @@ export interface OfflineExamPendingAnswer {
   selectedOptionIds?: string[];
   matchingPairs?: Array<{ promptId: string; targetId: string }>;
   essayText?: string;
+  /** W1b — the Ordering arrangement: option ids in THE STUDENT'S ORDER. */
+  orderedOptionIds?: string[];
 }
 
 /**
  * F4 — one structured answer capture. EXACTLY ONE shape per capture, matching
- * the question type (the server's exactly-one-shape sync contract).
+ * the question type (the server's exactly-one-shape sync contract). W1b — the
+ * 5th shape is the Ordering SEQUENCE: the same items in a different order are
+ * a DIFFERENT answer (the server grades element-wise against the expected
+ * sequence), so the order is preserved verbatim and duplicates fail closed.
  */
 export type OfflineStructuredAnswerPayload =
   | { kind: 'single'; optionId: string }
   | { kind: 'set'; optionIds: string[] }
   | { kind: 'pairs'; pairs: Array<{ promptId: string; targetId: string }> }
-  | { kind: 'essay'; text: string };
+  | { kind: 'essay'; text: string }
+  | { kind: 'order'; optionIds: string[] };
 
 /**
  * F4 — one per-answer acknowledgment of the last sync (submission order). Only
@@ -481,6 +498,15 @@ function parsePayload(raw: unknown): OfflineExamPayload | null {
       }
       const essay = optionalText(answer.essayText, MAX_ESSAY_TEXT_LENGTH);
       if (essay != null) pending.essayText = essay;
+      // W1b — an Ordering draft restores as the student's ordered sequence:
+      // bounded slice, valid ids only, THE ORDER PRESERVED (junk-tolerant like
+      // the set shape — a junk entry drops, the surviving order stays intact).
+      if (Array.isArray(answer.orderedOptionIds)) {
+        const orderedIds = answer.orderedOptionIds.slice(0, MAX_STRUCTURED_ITEMS)
+          .map(validId)
+          .filter((id): id is string => id !== null);
+        if (orderedIds.length > 0) pending.orderedOptionIds = orderedIds;
+      }
       pendingAnswers.push(pending);
     }
   }
@@ -572,6 +598,22 @@ export function captureOfflineStructuredAnswer(
     }
     if (pairs.length === 0 || pairs.length > MAX_STRUCTURED_ITEMS) return null;
     answerJson = JSON.stringify({ matchingPairs: pairs });
+  } else if (payload.kind === 'order') {
+    // W1b — the Ordering SEQUENCE: ids in THE STUDENT'S ORDER. Unlike the set
+    // shape, a DUPLICATE id is a violation (each option occupies exactly one
+    // slot), so the capture fails closed instead of silently deduping — a
+    // deduped sequence would grade against slots the student never chose.
+    const seenOptionIds = new Set<string>();
+    const orderedOptionIds: string[] = [];
+    for (const rawId of payload.optionIds) {
+      const optionId = validId(rawId);
+      if (!optionId) return null; // junk id — the sequence is invalid, never trimmed
+      if (seenOptionIds.has(optionId)) return null; // duplicate — fail closed
+      seenOptionIds.add(optionId);
+      orderedOptionIds.push(optionId);
+    }
+    if (orderedOptionIds.length === 0 || orderedOptionIds.length > MAX_STRUCTURED_ITEMS) return null;
+    answerJson = JSON.stringify({ orderedOptionIds });
   } else {
     const text = payload.text.trim();
     if (!text || text.length > MAX_ESSAY_TEXT_LENGTH) return null;

@@ -1,4 +1,5 @@
-import { BookOpen, Check, Flag, ListChecks, Loader2, RotateCcw, Star, Tag, X } from 'lucide-react';
+import { BookOpen, Check, ChevronDown, ChevronUp, Flag, ListChecks, Loader2, RotateCcw, Star, Tag, X } from 'lucide-react';
+import { useMemo } from 'react';
 import { cn } from '@/utils';
 import { MatchingQuestion } from '@/components/MatchingQuestion';
 import {
@@ -7,6 +8,10 @@ import {
   type MatchingResult,
   type MatchingStudentPayload,
 } from '@/features/questions/services/matching';
+// W1b — the deterministic display shuffle lives in the shared questions
+// service, mirroring the matching.ts discipline (the row is driven by the
+// `orderable` prop; the TYPE probe is the pages' concern).
+import { deterministicOrderShuffle } from '@/features/questions/services/ordering';
 
 /**
  * W15.0 (P4) — the ONE shared inline question row. Replaces the per-feature "one card
@@ -26,6 +31,15 @@ import {
  * targets); read-only review renders non-interactive rows; confirm-gated reveal is
  * preserved (correctness only after feedback exists); every row testid is namespaced
  * by question id so multi-row queries stay unambiguous.
+ *
+ * W1b (owner decision A) — Ordering rows render a NUMBERED arrangement board
+ * (slot numbers 1..N + per-item up/down move buttons, real <button>s with Arabic
+ * aria-labels, disabled at the ends — no drag-and-drop dependency). The row is
+ * still presentational: the PARENT owns the arrangement state and every move
+ * emits the FULL new sequence through onOrderChange. An unanswered row derives
+ * its display order from the DETERMINISTIC seed shuffle (never the payload
+ * order — that is the expected sequence/answer); a captured/restored
+ * arrangement renders verbatim.
  */
 
 export interface QuestionRowOptionData {
@@ -101,6 +115,18 @@ export interface QuestionRowProps {
   /** Review mode: the recorded وصل answer + the reveal-gated correct map. */
   reviewMatching?: { userPairs: Record<string, string>; correctPairs: MatchingPair[] | null; multiUserPairs?: Record<string, string[]> } | null;
 
+  // ===== ordering (W1b) =====
+  /** Renders the numbered up/down arrangement board instead of option buttons. */
+  orderable?: boolean;
+  /** The CONTROLLED arrangement (option ids in THE STUDENT'S ORDER); empty/undefined → the deterministic seed shuffle displays. */
+  orderedOptionIds?: string[];
+  /** Emits the FULL new arrangement after every up/down move (the parent owns capture). */
+  onOrderChange?: (optionIds: string[]) => void;
+  /** Seed of the deterministic initial shuffle — `${questionId}:${scopeId}` (the parent's scope id). */
+  orderShuffleSeed?: string;
+  /** Review mode: the expected sequence (reveal-gated), rendered as «الترتيب الصحيح». */
+  reviewOrderedCorrectIds?: string[] | null;
+
   // ===== review (read-only mode) =====
   readOnly?: boolean;
   /** Aligned by index with question.options — per-option correctness + user answer. */
@@ -141,6 +167,11 @@ export function QuestionRow({
   matchingMultiPairs,
   onMatchingMultiPairsChange,
   reviewMatching,
+  orderable,
+  orderedOptionIds,
+  onOrderChange,
+  orderShuffleSeed,
+  reviewOrderedCorrectIds,
   readOnly,
   reviewOptions,
   showCorrectAnswers,
@@ -157,6 +188,9 @@ export function QuestionRow({
   const isMultiple = multi === true || question.type === 'MultipleSelect';
   const isMatching = isMatchingType(question.type) && Boolean(question.matching);
   const hasOptions = question.options.length > 0;
+  // W1b — the Ordering board takes over the options list (an arrangement, not
+  // a selection): the numbered slots + up/down moves replace radio/checkboxes.
+  const isOrdering = orderable === true && !isMatching && !isEssay && hasOptions;
   const answered = isAnswered || readOnly === true;
   const canInteract = !readOnly && !answered && !pending;
   // W20.6 — the وصل submit gate: EVERY prompt must carry a target (the brief's
@@ -168,7 +202,42 @@ export function QuestionRow({
           : question.matching!.prompts.every((prompt) => Boolean(matchingPairs?.[prompt.id]))
       )
     : false;
-  const canConfirm = isMatching ? matchingComplete : isEssay ? Boolean(essayDraft?.trim()) : selected.length > 0;
+  const canConfirm = isMatching
+    ? matchingComplete
+    : isEssay
+      ? Boolean(essayDraft?.trim())
+      : isOrdering
+        ? (orderedOptionIds?.length ?? 0) > 0
+        : selected.length > 0;
+
+  // W1b — the rendered arrangement. A CONTROLLED arrangement (the parent's
+  // captured/restored sequence) renders verbatim once it covers every option;
+  // anything less (none yet, or junk/partial data) falls back to the
+  // DETERMINISTIC seed shuffle — never the payload order (that is the answer).
+  const orderDisplayIds = useMemo(() => {
+    const optionIds = question.options.map((option) => option.id);
+    if (!isOrdering) return [];
+    const known = new Set(optionIds);
+    const controlled: string[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedOptionIds ?? []) {
+      if (known.has(id) && !seen.has(id)) {
+        controlled.push(id);
+        seen.add(id);
+      }
+    }
+    if (controlled.length === optionIds.length) return controlled;
+    return deterministicOrderShuffle(optionIds, orderShuffleSeed ?? question.id);
+  }, [isOrdering, question.options, question.id, orderedOptionIds, orderShuffleSeed]);
+
+  /** W1b — one up/down move: splices the slot and emits the FULL new arrangement. */
+  const handleOrderMove = (from: number, to: number) => {
+    if (to < 0 || to >= orderDisplayIds.length) return;
+    const next = [...orderDisplayIds];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    onOrderChange?.(next);
+  };
 
   const optionState = (optionId: string, optionIndex: number): 'correct' | 'wrong' | 'selected' | 'idle' => {
     const isSelected = selected.includes(optionId);
@@ -318,6 +387,103 @@ export function QuestionRow({
           testIdPrefix={prefix}
           questionId={question.id}
         />
+      ) : isOrdering ? (
+        <div>
+          <div className="space-y-2.5" aria-label="الخيارات">
+            {orderDisplayIds.map((optionId, slot) => {
+              const option = question.options.find((candidate) => candidate.id === optionId)!;
+              const optionIndex = question.options.indexOf(option);
+              const state = optionState(optionId, optionIndex);
+              return (
+                <div
+                  key={optionId}
+                  data-testid={`${prefix}-order-item-${optionId}`}
+                  className={cn(
+                    'flex items-center gap-3.5 p-3.5 rounded-xl border-[1.5px] transition-all text-start',
+                    state === 'correct'
+                      ? 'border-[var(--cms-success)] bg-[var(--cms-success-50)]'
+                      : state === 'wrong'
+                        ? 'border-[var(--cms-danger)] bg-[var(--cms-danger-50)]'
+                        : state === 'selected'
+                          ? 'border-[var(--cms-teal-600)] bg-[var(--cms-teal-50)]'
+                          : 'border-[var(--cms-line-strong)] bg-[var(--cms-surface)]',
+                  )}
+                >
+                  {/* Slot number 1..N — the student's sequence position. */}
+                  <span
+                    className="w-8 h-8 rounded-[8px] flex items-center justify-center font-bold text-[13px] shrink-0 bg-[var(--cms-teal-700)] text-[var(--cms-text-inverse)]"
+                    lang="en"
+                    aria-hidden="true"
+                  >
+                    {slot + 1}
+                  </span>
+                  <span
+                    className={cn(
+                      'w-8 h-8 rounded-[8px] flex items-center justify-center font-bold text-[13px] shrink-0',
+                      state === 'correct'
+                        ? 'bg-[var(--cms-success)] text-white'
+                        : 'bg-[var(--cms-ivory-100)] text-[var(--cms-text-soft)]',
+                    )}
+                    lang="en"
+                    aria-hidden="true"
+                  >
+                    {option.letter}
+                  </span>
+                  <span className="flex-1 text-[15px] font-medium text-[var(--cms-text)]">{option.text}</span>
+                  {/* Up/down moves — real <button>s with Arabic aria-labels, disabled
+                      at the ends; NO drag-and-drop dependency (touch/a11y first). */}
+                  {!readOnly && (
+                    <span className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOrderMove(slot, slot - 1)}
+                        disabled={!canInteract || slot === 0}
+                        aria-label="انقل لأعلى"
+                        data-testid={`${prefix}-order-up-${optionId}`}
+                        className="press inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--cms-line-strong)] text-[var(--cms-text-soft)] transition-colors hover:border-[var(--cms-teal-500)] hover:text-[var(--cms-teal-800)] disabled:opacity-40 disabled:cursor-default"
+                      >
+                        <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOrderMove(slot, slot + 1)}
+                        disabled={!canInteract || slot === orderDisplayIds.length - 1}
+                        aria-label="انقل لأسفل"
+                        data-testid={`${prefix}-order-down-${optionId}`}
+                        className="press inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--cms-line-strong)] text-[var(--cms-text-soft)] transition-colors hover:border-[var(--cms-teal-500)] hover:text-[var(--cms-teal-800)] disabled:opacity-40 disabled:cursor-default"
+                      >
+                        <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {!readOnly && !answered && (
+            <p className="text-xs text-[var(--cms-text-muted)] mt-1">رتّب الخيارات بالأسهم — الترتيب الذي تختاره هو إجابتك.</p>
+          )}
+          {/* Review reveal: the EXPECTED sequence (authoring order), only when the
+              payload carries it and the reveal gate is open. */}
+          {readOnly && showCorrectAnswers && (reviewOrderedCorrectIds?.length ?? 0) > 0 && (
+            <div className="mt-3 rounded-xl border border-[var(--cms-success)] bg-[var(--cms-success-50)] p-3" data-testid={`${prefix}-order-correct-${question.id}`}>
+              <strong className="text-xs font-bold text-[var(--cms-success-700)] block mb-2">الترتيب الصحيح:</strong>
+              <ol className="space-y-1.5">
+                {(reviewOrderedCorrectIds ?? []).map((optionId, slot) => {
+                  const option = question.options.find((candidate) => candidate.id === optionId);
+                  if (!option) return null;
+                  return (
+                    <li key={optionId} className="flex items-center gap-2.5 text-sm text-[var(--cms-text-soft)]">
+                      <span className="w-6 h-6 rounded-lg bg-[var(--cms-success)] text-white text-xs font-bold flex items-center justify-center shrink-0" lang="en">{slot + 1}</span>
+                      <span className="text-xs font-bold text-[var(--cms-text-soft)]" lang="en">{option.letter}</span>
+                      <span>{option.text}</span>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
+        </div>
       ) : isEssay ? (
         readOnly ? (
           <div className="rounded-xl border border-[var(--cms-line)] p-3 text-sm text-[var(--cms-text-soft)]">
