@@ -129,6 +129,34 @@ public class AuthController : ControllerBase
     }
 
     /// <summary>
+    /// Native session exchange (Owner decision, offline follow-up) — the Android
+    /// shell swaps its current SHORT-LIVED web access token for an ACCESS-ONLY
+    /// native session with the approved 24-hour lifetime, bound to the same
+    /// student + installation (identical device-binding rules to login). The web
+    /// token is validated server-side (signature, issuer, audience, lifetime and
+    /// session liveness) and never stored; NO refresh token is returned, so
+    /// renewal is a fresh exchange and no long-lived web credential ever persists
+    /// inside Kotlin. Rate-limited under the same "auth" policy as refresh.
+    /// </summary>
+    [HttpPost("native-exchange")]
+    [EnableRateLimiting("auth")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(NativeSessionResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<NativeSessionResponse>> NativeExchange(
+        [FromBody] NativeSessionExchangeRequest request, CancellationToken ct)
+    {
+        var installationId = Request.Headers["X-Device-Fingerprint"].FirstOrDefault()
+            ?? Request.Headers["X-Installation-Id"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(installationId)) return Unauthorized();
+
+        var result = await _mediator.Send(new NativeSessionExchangeCommand(
+            request.WebAccessToken, installationId,
+            Request.Headers["X-Device-Name"].FirstOrDefault()), ct);
+        return Ok(result);
+    }
+
+    /// <summary>
     /// Logout - invalidate tokens.
     /// </summary>
     [HttpPost("logout")]

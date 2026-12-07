@@ -217,6 +217,50 @@ public interface ITokenService
 {
     string GenerateAccessToken(Guid userId, string subject, string role, Guid sessionId, string installationId, int tokenVersion);
     bool ValidateToken(string token);
+
+    /// <summary>
+    /// Native session exchange (Owner decision, offline follow-up): validates a token
+    /// with the SAME parameters as the API's bearer authentication (signature, issuer,
+    /// audience, lifetime — a validated principal, never an unverified parse) and returns
+    /// the validated identity (subject + session id + token version + installation id),
+    /// or <c>null</c> when the token is invalid/expired. Non-consuming: the caller's own
+    /// session stays intact.
+    /// </summary>
+    ValidatedTokenIdentity? ValidateIdentity(string token);
+
+    /// <summary>
+    /// Native session exchange (Owner decision, offline follow-up): mints the ACCESS-ONLY
+    /// native-session token with the dedicated native lifetime (see <see cref="NativeSessionPolicy"/>) —
+    /// same claims shape as <see cref="GenerateAccessToken"/> so the session-validation
+    /// middleware enforces it exactly like any other bearer token. No refresh token exists
+    /// for this session: renewal is a fresh exchange.
+    /// </summary>
+    string GenerateNativeSessionToken(Guid userId, string subject, string role, Guid sessionId, string installationId, int tokenVersion);
+}
+
+/// <summary>Validated identity of a bearer token: subject (sub), session id (sid), token version (tv), installation id.</summary>
+public sealed record ValidatedTokenIdentity(string Subject, Guid SessionId, int TokenVersion, string InstallationId);
+
+/// <summary>
+/// Native-session lifetime policy (Owner decision: 24-hour access-only native session,
+/// chosen to reduce server request/renewal pressure). Configuration key
+/// <c>Jwt:NativeSessionExpiryHours</c>; default 24 hours; clamped to 1–48 hours.
+/// </summary>
+public static class NativeSessionPolicy
+{
+    public const string ConfigurationKey = "Jwt:NativeSessionExpiryHours";
+    public const int DefaultHours = 24;
+
+    /// <summary>The configured, clamped native-session lifetime in whole hours.</summary>
+    public static int Hours(Microsoft.Extensions.Configuration.IConfiguration configuration)
+    {
+        var raw = configuration?[ConfigurationKey];
+        return int.TryParse(raw, out var hours) ? Math.Clamp(hours, 1, 48) : DefaultHours;
+    }
+
+    /// <summary>The configured, clamped native-session lifetime in whole seconds.</summary>
+    public static int Seconds(Microsoft.Extensions.Configuration.IConfiguration configuration)
+        => Hours(configuration) * 3600;
 }
 
 public record SessionTokenPair(string AccessToken, string RefreshToken, Guid SessionId, DateTime RefreshExpiresAt);

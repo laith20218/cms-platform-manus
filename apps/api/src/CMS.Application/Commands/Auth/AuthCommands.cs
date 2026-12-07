@@ -73,3 +73,16 @@ public record ChangePasswordCommand(
     string CurrentPassword,
     string NewPassword
 ) : IRequest<Unit>;
+
+// ===== Native Session Exchange (Owner decision, offline follow-up) =====
+/// <summary>
+/// Exchanges a short-lived WEB access token (validated server-side: signature,
+/// issuer, audience, lifetime, session liveness) for an ACCESS-ONLY native
+/// session bound to the same student + installation — same device-binding and
+/// installation rules as a normal login. No refresh token is issued.
+/// </summary>
+public record NativeSessionExchangeCommand(
+    string WebAccessToken,
+    string InstallationId,
+    string? DeviceName
+) : IRequest<NativeSessionResponse>;
