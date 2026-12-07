@@ -3085,6 +3085,10 @@ namespace CMS.Infrastructure.Persistence.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("status");
 
+                    b.Property<string>("StudentNumber")
+                        .HasColumnType("text")
+                        .HasColumnName("student_number");
+
                     b.Property<Guid?>("UniversityId")
                         .HasColumnType("uuid")
                         .HasColumnName("university_id");

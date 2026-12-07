@@ -86,6 +86,10 @@ public class AdminStudentsController : ControllerBase
             avatarUrl: student.AvatarUrl,  // avatar updated via dedicated endpoint
             gender: body.Gender ?? student.Gender);
 
+        // Offline follow-up (req. 19): the institutional student number (watermark
+        // identity). null keeps the current value; an EMPTY string clears it.
+        if (body.StudentNumber is not null) student.SetStudentNumber(body.StudentNumber);
+
         await _db.SaveChangesAsync(ct);
 
         await _audit.LogSecurityEventAsync(
@@ -103,6 +107,7 @@ public class AdminStudentsController : ControllerBase
             id = student.Id,
             fullName = student.FullName,
             phone = student.Phone,
+            studentNumber = student.StudentNumber,
             avatarUrl = student.AvatarUrl,
             gender = student.Gender,
             updatedAt = student.UpdatedAt,
@@ -253,6 +258,9 @@ public class AdminStudentsController : ControllerBase
         // Create student
         var passwordHash = _passwordHasher.HashPassword(body.Password);
         var student = Student.Create(normalized, passwordHash, body.FullName.Trim());
+        // Offline follow-up (req. 19): optional institutional student number at
+        // manual creation; null keeps it unset («غير متوفر» in watermarks).
+        if (body.StudentNumber is not null) student.SetStudentNumber(body.StudentNumber);
         student.SetAcademicInfo(body.UniversityId, body.CollegeId, body.AcademicYearId);
         student.VerifyPhone(); // Admin bypass — skip OTP
         if (!string.IsNullOrWhiteSpace(body.Gender))
@@ -631,7 +639,10 @@ public class AdminStudentsController : ControllerBase
 /// <summary>Request body for PUT /admin/students/{id}.</summary>
 public record UpdateStudentProfileRequest(
     string? FullName,
-    string? Gender  // "male" | "female" | null to keep
+    string? Gender,  // "male" | "female" | null to keep
+    // Offline follow-up (req. 19): institutional student number. null = keep;
+    // empty string = clear; value = set (trimmed, ≤32 chars).
+    string? StudentNumber = null
 );
 
 /// <summary>
@@ -655,5 +666,6 @@ public record CreateStudentRequest(
     Guid CollegeId,
     Guid AcademicYearId,
     string? Gender,  // "male" | "female" | null
-    string? Email    // optional
+    string? Email,   // optional
+    string? StudentNumber = null  // offline follow-up (req. 19): watermark identity
 );
