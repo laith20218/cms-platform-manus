@@ -123,6 +123,20 @@ public class NativeSessionExchangeTests
     }
 
     [Fact]
+    public async Task DifferentInstallationFromValidatedWebToken_IsRejected()
+    {
+        SetupValidWebToken();
+
+        var act = async () => await Handler().Handle(
+            new NativeSessionExchangeCommand("web-jwt", "different-installation", null), CancellationToken.None);
+
+        await act.Should().ThrowAsync<UnauthorizedAccessException>();
+        _sessions.Verify(s => s.CreateAsync(
+            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [Fact]
     public async Task UnknownStudent_IsRejected()
     {
         _tokens.Setup(t => t.ValidateIdentity(It.IsAny<string>()))

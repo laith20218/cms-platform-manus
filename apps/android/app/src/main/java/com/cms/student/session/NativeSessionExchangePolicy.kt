@@ -18,13 +18,14 @@ class NativeSessionExchangePolicy(
     private val windowMs: Long = DEFAULT_WINDOW_MS,
     private val clock: () -> Long = System::currentTimeMillis
 ) {
-    private var lastAttemptAtMs: Long = Long.MIN_VALUE
+    private var lastAttemptAtMs: Long? = null
 
     /** True when a new exchange attempt may run NOW (outside the backoff window). */
     @Synchronized
     fun shouldAttempt(): Boolean {
         val now = clock()
-        if (now - lastAttemptAtMs < windowMs) return false
+        val lastAttempt = lastAttemptAtMs
+        if (lastAttempt != null && now - lastAttempt < windowMs) return false
         lastAttemptAtMs = now
         return true
     }

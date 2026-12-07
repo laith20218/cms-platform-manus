@@ -81,6 +81,7 @@ public class AuthHandlerTests
         // Arrange
         using var db = TestDbHelper.CreateInMemoryContext();
         var student = db.Students.First();
+        student.SetStudentNumber("MED-2026-0147");
         var passwordHasher = new Mock<IPasswordHasher>();
         passwordHasher.Setup(p => p.VerifyPassword(It.IsAny<string>(), It.IsAny<string>())).Returns(true);
         var sessionService = new Mock<ISessionService>();
@@ -100,6 +101,7 @@ public class AuthHandlerTests
         result.AccessToken.Should().Be("access_token");
         result.RefreshToken.Should().Be("refresh_token");
         result.User.Phone.Should().Be(student.Phone);
+        result.User.StudentNumber.Should().Be("MED-2026-0147");
     }
 
     [Fact]

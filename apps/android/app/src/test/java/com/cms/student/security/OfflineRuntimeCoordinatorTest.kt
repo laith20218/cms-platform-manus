@@ -179,7 +179,7 @@ class OfflineRuntimeCoordinatorTest {
         assertFalse(fixture.coordinator.refreshStatus(session, packageId))
         assertNull("the ADMIN-revoked package is deleted immediately (no confirmation)", fixture.store.load(packageId, userId, session.installationId))
         assertTrue("its pending answers died with it", fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
-        assertEquals(listOf(AdminRevocationNotice(packageId, 1)), fixture.adminRevocations)
+        assertEquals(listOf(AdminRevocationNotice(packageId, 1, now)), fixture.adminRevocations)
     }
 
     @Test fun `an ORDINARY student-source revocation with pending answers still preserves the record`() {

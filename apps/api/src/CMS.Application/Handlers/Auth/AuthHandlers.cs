@@ -299,7 +299,7 @@ public class LoginCommandHandler : IRequestHandler<LoginCommand, AuthResponse>
         phone.StartsWith("09") ? "+963" + phone[1..] :
         phone.StartsWith("9") ? "+963" + phone : phone;
 
-    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, null, null);
+    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, s.StudentNumber, null, null);
 }
 
 /// <summary>
@@ -530,6 +530,10 @@ public class NativeSessionExchangeCommandHandler : IRequestHandler<NativeSession
         // principal (never an unverified parse) and requires the student session claims.
         var identity = _tokenService.ValidateIdentity(request.WebAccessToken)
             ?? throw new UnauthorizedAccessException("رمز وصول الويب غير صالح أو منتهي الصلاحية");
+
+        // Keep the exchange bound to the installation that owns the validated web session.
+        if (!string.Equals(identity.InstallationId, request.InstallationId, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("رمز الويب غير مرتبط بهذا التثبيت");
 
         // Server-side liveness of the web session the token belongs to: a revoked,
         // expired or terminated web session must not be exchangeable.

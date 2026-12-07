@@ -577,9 +577,10 @@ class MediaCacheServiceTest {
     private fun serviceWithSharedLedger(
         shared: SharedQuotaLedger,
         combined: java.util.concurrent.atomic.AtomicLong,
-    ): MediaCacheService =
-        MediaCacheService(
-            index = CacheIndex(InMemoryMediaCachePersistence()),
+    ): MediaCacheService {
+        val index = CacheIndex(InMemoryMediaCachePersistence())
+        return MediaCacheService(
+            index = index,
             fileStore = fileStore,
             transport = transport,
             quota = CacheQuota(maxBytes = CachePolicy.MAX_CACHE_BYTES),
@@ -593,8 +594,9 @@ class MediaCacheServiceTest {
             sessionRefresher = { refreshedSessions.removeFirstOrNull() },
             onAuthDead = { authDeadCalls.incrementAndGet() },
             sharedQuota = shared,
-            combinedUsedBytes = { combined.get() },
+            combinedUsedBytes = { combined.get() + index.all().sumOf { it.bytes } },
         )
+    }
 
 @Test
     fun `a mid-transfer quota breach through the shared ledger answers error-quota and releases the reservation`() {
