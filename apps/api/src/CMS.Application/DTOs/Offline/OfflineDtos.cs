@@ -124,4 +124,17 @@ public record UpdatedStatsDto(int QuestionsAnswered, int CorrectAnswers, double 
 public record OfflinePackageListItemDto(Guid PackageId, string SubjectName, string? ExamTitle, int QuestionsCount, DateTime DownloadedAt, DateTime ExpiresAt, bool IsExpired, int QuestionsAnswered);
 
 /// <summary>Minimal server-confirmed package state for local revocation enforcement; contains no encrypted payload or key material.</summary>
-public record OfflinePackageStatusDto(Guid PackageId, string Status, DateTime ExpiresAt, DateTime? RevokedAt, DateTime ConfirmedAt);
+/// <summary>
+/// Offline follow-up (Owner decision): the revocation contract — <see cref="Status"/>
+/// is the stored lifecycle ("active"/"revoked"; expiry derivable from <see cref="ExpiresAt"/>),
+/// and <see cref="RevocationSource"/> names WHO revoked ("student" ordinary /
+/// "admin" administrator-originated; null until revoked). Only a server-confirmed
+/// "admin" source authorizes the client-side immediate lock+delete path.
+/// </summary>
+public record OfflinePackageStatusDto(
+    Guid PackageId,
+    string Status,
+    DateTime ExpiresAt,
+    DateTime? RevokedAt,
+    DateTime ConfirmedAt,
+    string? RevocationSource = null);

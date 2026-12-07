@@ -550,7 +550,31 @@ public class OfflinePackageRecord : BaseEntity
     public DateTime? RevokedAt { get; set; }
     public string Status { get; set; } = "active";
 
+    /// <summary>
+    /// Offline follow-up (Owner decision): WHO revoked this package —
+    /// <see cref="OfflinePackageRevocation.Student"/> ("student", student self-service
+    /// deletion) or <see cref="OfflinePackageRevocation.Admin"/> ("admin", an
+    /// administrator-originated revocation through the admin panel). Null until the
+    /// package is revoked. The distinction is authoritative on the wire: clients use it
+    /// to separate the student-confirmation flow from the immediate admin-revocation
+    /// deletion path. Expiry is NOT a revocation (derive it client-side from ExpiresAt).
+    /// </summary>
+    public string? RevokedBy { get; set; }
+
     public Student Student { get; set; } = null!;
+}
+
+/// <summary>
+/// Offline follow-up (Owner decision): revocation sources for
+/// <see cref="OfflinePackageRecord.RevokedBy"/>. Only these two values ever exist.
+/// </summary>
+public static class OfflinePackageRevocation
+{
+    /// <summary>Student self-service deletion of their own package.</summary>
+    public const string Student = "student";
+
+    /// <summary>Administrator-originated revocation through the admin panel.</summary>
+    public const string Admin = "admin";
 }
 
 /// <summary>Durable audit record for offline package issuance, key release and revocation.</summary>

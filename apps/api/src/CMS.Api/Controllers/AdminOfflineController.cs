@@ -61,7 +61,8 @@ public class AdminOfflineController : ControllerBase
                 record.IssuedAt,
                 record.ExpiresAt,
                 record.RevokedAt,
-                record.CreatedAt
+                record.CreatedAt,
+                record.RevokedBy
             ))
             .ToListAsync(ct);
         return Ok(rows);
@@ -75,7 +76,7 @@ public class AdminOfflineController : ControllerBase
             .Where(r => r.Id == packageId)
             .Select(r => new AdminOfflinePackageDto(
                 r.Id, r.StudentId, r.Student.FullName, r.InstallationId, r.ContentVersion,
-                r.Status, r.IssuedAt, r.ExpiresAt, r.RevokedAt, r.CreatedAt))
+                r.Status, r.IssuedAt, r.ExpiresAt, r.RevokedAt, r.CreatedAt, r.RevokedBy))
             .FirstOrDefaultAsync(ct);
         return record is null ? NotFound() : Ok(record);
     }
@@ -96,6 +97,11 @@ public class AdminOfflineController : ControllerBase
         {
             package.Status = "revoked";
             package.RevokedAt = DateTime.UtcNow;
+            // Offline follow-up (Owner decision): an administrator-originated
+            // revocation — the explicit exception that authorizes immediate
+            // client-side lock+delete (content AND its pending answers) without
+            // waiting for student confirmation. Only THIS source does.
+            package.RevokedBy = OfflinePackageRevocation.Admin;
             await _unitOfWork.SaveChangesAsync(ct);
             await _cache.RemoveAsync($"offline:{packageId}", ct);
             await _cache.RemoveAsync($"offline:{packageId}:answers", ct);
@@ -122,4 +128,5 @@ public record AdminOfflinePackageDto(
     DateTime IssuedAt,
     DateTime ExpiresAt,
     DateTime? RevokedAt,
-    DateTime CreatedAt);
+    DateTime CreatedAt,
+    string? RevocationSource = null);

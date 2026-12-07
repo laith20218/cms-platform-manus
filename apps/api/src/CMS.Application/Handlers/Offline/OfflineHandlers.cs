@@ -412,10 +412,24 @@ public class OfflineHandlers :
         EnsureOfflineIsExplicitlyEnabled();
         var package = await _db.OfflinePackageRecords.AsNoTracking()
             .FirstOrDefaultAsync(record => record.Id == req.PackageId && record.StudentId == req.StudentId, ct);
-        if (package is null || package.Status != "active" || package.RevokedAt.HasValue)
+        if (package is null)
         {
-            await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected by package ownership or lifecycle state", ct: ct);
-            throw new ForbiddenException("الحزمة غير مملوكة لهذا الطالب أو ملغاة");
+            await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected: package not owned by this student", ct: ct);
+            // Offline follow-up (Owner decision): the two aggregate 403 causes are now
+            // MACHINE-DISTINGUISHABLE — a revoked package never hides behind an
+            // ownership message, and the revocation SOURCE travels in the message.
+            throw new ForbiddenException("الحزمة غير مملوكة لهذا الطالب", "OFFLINE_PACKAGE_NOT_OWNED");
+        }
+        if (package.Status != "active" || package.RevokedAt.HasValue)
+        {
+            var revokedByAdmin = package.RevokedBy == OfflinePackageRevocation.Admin;
+            await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning,
+                $"Offline sync rejected: package revoked (source: {package.RevokedBy ?? "unknown"})", ct: ct);
+            throw new ForbiddenException(
+                revokedByAdmin
+                    ? "أُلغيت هذه الحزمة بواسطة إدارة المنصة — حُذف المحتوى والإجابات المرتبطة بها"
+                    : "أُلغيت هذه الحزمة — لا تُقبل إجاباتها",
+                "OFFLINE_PACKAGE_REVOKED");
         }
 
         var manifest = JsonSerializer.Deserialize<OfflinePackageManifest>(package.ManifestJson)
@@ -965,7 +979,13 @@ public class OfflineHandlers :
         var record = await _db.OfflinePackageRecords.AsNoTracking().SingleOrDefaultAsync(package =>
             package.Id == req.PackageId && package.StudentId == req.StudentId && package.InstallationId == req.InstallationId, ct)
             ?? throw new NotFoundException("OfflinePackage", req.PackageId);
-        return new OfflinePackageStatusDto(record.Id, record.Status, record.ExpiresAt, record.RevokedAt, DateTime.UtcNow);
+        // Offline follow-up (Owner decision): the authoritative revocation contract —
+        // status ("active"/"revoked"; expiry is derivable from ExpiresAt) plus the
+        // revocation SOURCE ("student" ordinary revocation vs "admin" the
+        // administrator-originated exception). This is the surface the Android
+        // revocation refresher reads; an admin source is the ONLY verdict a client
+        // may treat as an immediate lock+delete without student confirmation.
+        return new OfflinePackageStatusDto(record.Id, record.Status, record.ExpiresAt, record.RevokedAt, DateTime.UtcNow, record.RevokedBy);
     }
 
     public async Task<Unit> Handle(DeleteOfflinePackageCommand req, CancellationToken ct)
@@ -975,10 +995,13 @@ public class OfflineHandlers :
         if (package is null) throw new NotFoundException("OfflinePackage", req.PackageId);
         package.Status = "revoked";
         package.RevokedAt = DateTime.UtcNow;
+        // Offline follow-up (Owner decision): a student self-service deletion is an
+        // ORDINARY revocation — clients run the student-confirmation flow for it.
+        package.RevokedBy = OfflinePackageRevocation.Student;
         await _unitOfWork.SaveChangesAsync(ct);
         await _cache.RemoveAsync($"offline:{req.PackageId}", ct);
         await _cache.RemoveAsync($"offline:{req.PackageId}:answers", ct);
-        await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflinePackageRevoked, SecuritySeverity.Warning, "Offline package revoked", ct: ct);
+        await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflinePackageRevoked, SecuritySeverity.Warning, "Offline package revoked by student", ct: ct);
         return Unit.Value;
     }
 
