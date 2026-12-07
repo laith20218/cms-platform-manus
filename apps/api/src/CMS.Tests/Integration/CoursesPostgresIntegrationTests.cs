@@ -138,6 +138,11 @@ public sealed class CoursesPostgresIntegrationTests
                 .Should().Be("COURSE_EMPTY");
 
             // 3. YouTube episode then publish
+            // Offline follow-up (req. 19): assign a student number so the watermark
+            // identity flows end-to-end (name + student number, never the phone).
+            student.SetStudentNumber("MED-2026-0147");
+            db.Students.Update(student);
+            await db.SaveChangesAsync();
             var episode = await handler.Handle(new AddYouTubeEpisodeCommand(course.Id, "حلقة يوتيوب", 1, 900, "abc123", Guid.NewGuid()), CancellationToken.None);
             var published = await handler.Handle(new PublishCourseCommand(course.Id), CancellationToken.None);
             published.Status.Should().Be("Published");
@@ -149,6 +154,11 @@ public sealed class CoursesPostgresIntegrationTests
             var access = await handler.Handle(new GetEpisodeAccessCommand(episode.Id, student.Id), CancellationToken.None);
             access.AccessUrl.Should().StartWith("https://www.youtube.com/embed/abc123");
             access.Watermark.StudentPhone.Should().NotBeNullOrEmpty();
+            // Offline follow-up (req. 19): the watermark contract carries the STUDENT
+            // NUMBER (null here → clients render «غير متوفر»); the phone stays on the
+            // wire for old-client compatibility only.
+            access.Watermark.StudentNumber.Should().Be("MED-2026-0147",
+                "the watermark identity is the institutional student number, not the phone");
 
             // 5. a student without the VideoAudio grant is rejected (403): GetSubjectCoursesQuery
             // throws ForbiddenException for grant-less students (CourseHandlers.cs:122-123);
