@@ -86,8 +86,11 @@ public record UserDto(
     string FullName,
     string Role,
     string? AvatarUrl,
-    UniversityDto? University,
-    CollegeDto? College
+    // Offline follow-up (req. 19): the institutional student number — the watermark
+    // identity clients render next to the name («غير متوفر» when null; never the phone).
+    string? StudentNumber = null,
+    UniversityDto? University = null,
+    CollegeDto? College = null
 );
 
 public record UniversityDto(Guid Id, string NameAr);

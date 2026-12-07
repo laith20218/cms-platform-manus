@@ -89,7 +89,7 @@ public class AuthController : ControllerBase
         var student = await _students.GetByIdAsync(studentId, ct);
         if (student is null) return Unauthorized();
 
-        return Ok(new UserDto(student.Id, student.Phone, student.FullName, "student", student.AvatarUrl, null, null));
+        return Ok(new UserDto(student.Id, student.Phone, student.FullName, "student", student.AvatarUrl, student.StudentNumber, null, null));
     }
 
     /// <summary>
