@@ -163,7 +163,7 @@ public class VerifyOtpCommandHandler : IRequestHandler<VerifyOtpCommand, AuthRes
         phone.StartsWith("09") ? "+963" + phone[1..] :
         phone.StartsWith("9") ? "+963" + phone : phone;
 
-    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, null, null);
+    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, s.StudentNumber, null, null);
 }
 
 /// <summary>
