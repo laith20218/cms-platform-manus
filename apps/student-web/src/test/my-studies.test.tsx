@@ -23,7 +23,7 @@ vi.mock('@/features/entitlements/services/entitlement-api', () => ({
 
 vi.mock('@/app/providers/useAuth', () => ({
   useAuth: () => ({
-    user: { fullName: 'طالب تجريبي', phone: '0999000111' },
+    user: { fullName: 'طالب تجريبي', phone: '0999000111', studentNumber: 'MED-2026-0147' },
     isAuthenticated: true,
     isLoading: false,
     login: vi.fn(),
@@ -103,7 +103,7 @@ function youtubeCourse(): CourseDetail {
 const access = (url: string) => ({
   accessUrl: url,
   expiresAt: '2026-10-24T13:00:00Z',
-  watermark: { studentName: 'طالب تجريبي', studentPhone: '0999000111', timestamp: '2026-10-24', siteName: 'CMS' },
+  watermark: { studentName: 'طالب تجريبي', studentPhone: '0999000111', studentNumber: 'MED-2026-0147', timestamp: '2026-10-24', siteName: 'CMS' },
 });
 
 /** GET router: my-subjects / per-subject courses / course detail. The
@@ -290,7 +290,10 @@ describe('CoursePlayerPage — rendering', () => {
     // The anti-recording watermark still rides on top of the player.
     const watermark = screen.getByTestId('course-watermark');
     expect(watermark.textContent).toContain('طالب تجريبي');
-    expect(watermark.textContent).toContain('0999000111');
+    // Offline follow-up (req. 19): the watermark identity is the STUDENT NUMBER —
+    // never the phone (which still travels on the DTO for old clients only).
+    expect(watermark.textContent).toContain('MED-2026-0147');
+    expect(watermark.textContent).not.toContain('0999000111');
 
     expect(screen.getByTestId('episode-list')).toBeInTheDocument();
     expect(within(screen.getByTestId('episode-list')).getByText('الحلقة الأولى')).toBeInTheDocument();

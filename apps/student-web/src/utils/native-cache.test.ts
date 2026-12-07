@@ -145,7 +145,9 @@ describe('native media cache helpers (Batch 4)', () => {
   it('maps every deny code to an Arabic message and stays silent for invalid_args', () => {
     expect(nativeCacheDenyMessage('denied_native_session')).toContain('وضع بدون إنترنت');
     expect(nativeCacheDenyMessage('denied_auth')).toContain('حسابك');
-    expect(nativeCacheDenyMessage('denied_offline')).toContain('اتصل بالإنترنت');
+    // Offline follow-up: honest not-downloaded wording (file variant).
+    expect(nativeCacheDenyMessage('denied_offline')).toContain('غير محمّل');
+    expect(nativeCacheDenyMessage('denied_offline')).toContain('الإنترنت');
     expect(nativeCacheDenyMessage('denied_stale')).toContain('صلاحية');
     expect(nativeCacheDenyMessage('quota')).toContain('ممتلئة');
     expect(nativeCacheDenyMessage('error:quota')).toContain('ممتلئة');

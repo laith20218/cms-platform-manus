@@ -331,7 +331,7 @@ export function DocumentViewer({ file, onClose }: { file: LibraryFile; onClose: 
         <DialogPrimitive.Content
           data-testid="document-viewer"
           aria-label={file.title}
-          className="dialog-center fixed inset-0 z-[calc(var(--z-modal)+1)] flex flex-col bg-[var(--c-bg)] outline-none sm:inset-4 sm:rounded-3xl sm:shadow-2xl lg:inset-x-[max(2rem,calc(50%-38rem))] lg:inset-y-8"
+          className="dialog-center cms-protected-content fixed inset-0 z-[calc(var(--z-modal)+1)] flex flex-col bg-[var(--c-bg)] outline-none sm:inset-4 sm:rounded-3xl sm:shadow-2xl lg:inset-x-[max(2rem,calc(50%-38rem))] lg:inset-y-8"
           style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
         >
           {/* ===== Top bar: identity + download + close. No technical texts. ===== */}
@@ -389,7 +389,7 @@ export function DocumentViewer({ file, onClose }: { file: LibraryFile; onClose: 
                   }}
                 >
                   <div className="absolute -rotate-45 whitespace-nowrap text-2xl font-bold text-[var(--c-primary-700)] opacity-[0.05]" style={{ top: '18%', left: '8%' }}>
-                    {access.watermark.studentName} - {access.watermark.studentPhone}
+                    {access.watermark.studentName} - {access.watermark.studentNumber || 'غير متوفر'}
                   </div>
                   <div className="absolute -rotate-45 whitespace-nowrap text-2xl font-bold text-[var(--c-primary-700)] opacity-[0.05]" style={{ top: '58%', left: '28%' }}>
                     {access.watermark.siteName} - {access.watermark.timestamp}

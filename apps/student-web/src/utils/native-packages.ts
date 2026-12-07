@@ -23,6 +23,7 @@
  */
 
 import { hasNativeShell } from './native-bridge';
+import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
 
 /** Typed shape of the packages surface — mirrors the Kotlin @JavascriptInterface methods. */
 interface CmsNativePackageBridge {
@@ -36,6 +37,15 @@ interface CmsNativePackageBridge {
    * older bridges (see nativeRemoveOfflinePackageConfirmed).
    */
   removeOfflinePackageConfirmed?(packageId: string): string;
+  /**
+   * Offline follow-up (Owner decision, req. 17) — OPTIONAL: server-confirmed
+   * ADMIN revocation notices. When the Android revocation refresher receives a
+   * 200 verdict with revocationSource="admin", it immediately deletes that
+   * package AND its pending answers and records a notice here; the web panel
+   * renders them as the clear "removed by an administrator's revocation"
+   * message. Older shells simply expose no notices.
+   */
+  listOfflineAdminRevocations?(): string;
   openOfflineExam(packageId: string): string;
 }
 
@@ -277,6 +287,58 @@ export function nativeOpenOfflineExam(packageId: string): string | null {
 }
 
 /** Arabic-first denial/error messages for every deny code the bridge can return. */
+// ===== Offline follow-up (Owner decision, req. 17) — admin-revocation notices =====
+
+/** One server-confirmed ADMIN revocation notice as the native side reports it. */
+export interface NativeAdminRevocationNotice {
+  packageId: string;
+  title?: string;
+  occurredAt?: string;
+  removedPendingAnswers: number;
+}
+
+/** True when the shell exposes the admin-revocation notices surface. */
+export function isNativeAdminRevocationNoticesActive(): boolean {
+  if (!hasNativeShell()) return false;
+  const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'];
+  if (!candidate || typeof candidate !== 'object') return false;
+  return typeof (candidate as Record<string, unknown>).listOfflineAdminRevocations === 'function';
+}
+
+/**
+ * Reads the admin-revocation notices: packages (and their pending answers) the
+ * shell ALREADY deleted after a server-confirmed ADMIN revocation. The web
+ * panel renders these as the clear removal message. Returns null outside the
+ * shell / on errors / when the payload is malformed.
+ */
+export function nativeAdminRevocationNotices(): NativeAdminRevocationNotice[] | null {
+  if (!isNativeAdminRevocationNoticesActive()) return null;
+  const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'] as CmsNativePackageBridge;
+  try {
+    const raw = candidate.listOfflineAdminRevocations!();
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const notices: NativeAdminRevocationNotice[] = [];
+    for (const entry of parsed) {
+      if (notices.length >= MAX_PACKAGE_ROWS) break;
+      if (!entry || typeof entry !== 'object') continue;
+      const row = entry as Record<string, unknown>;
+      const packageId = validId(row.packageId);
+      if (!packageId) continue;
+      notices.push({
+        packageId,
+        title: validOptionalText(row.title, MAX_PACKAGE_TITLE_LENGTH),
+        occurredAt: typeof row.occurredAt === 'string' ? row.occurredAt : undefined,
+        removedPendingAnswers: validCount(row.removedPendingAnswers) ?? 0,
+      });
+    }
+    return notices;
+  } catch {
+    return null;
+  }
+}
+
 export function nativePackageDenyMessage(code: string): string | null {
   switch (code) {
     case 'denied_native_session':
@@ -284,9 +346,10 @@ export function nativePackageDenyMessage(code: string): string | null {
     case 'denied_auth':
       return 'لم تعد هذه الحزمة متاحة لحسابك.';
     case 'denied_offline':
-      return 'لا يوجد اتصال بالإنترنت — تحميل الحزم يحتاج اتصالاً مرة واحدة.';
+      // Owner-approved wording (offline follow-up), package suffix.
+      return OFFLINE_NOT_DOWNLOADED_MESSAGES.package;
     case 'denied_stale':
-      return 'انتهت صلاحية الحزمة المحفوظة.';
+      return 'انتهت صلاحية الحزمة المحفوظة — اتصل بالإنترنت وأعد تحميلها من صفحة المادة.';
     case 'denied_disabled':
       return 'ميزة الحزم دون اتصال غير مفعّلة في هذا الإصدار من التطبيق.';
     case 'confirm_required':
@@ -301,7 +364,7 @@ export function nativePackageDenyMessage(code: string): string | null {
       return 'بدء الامتحان دون اتصال يتوفر في تحديثٍ قادم للتطبيق.';
     case 'quota':
     case 'error:quota':
-      return 'مساحة التخزين دون اتصال ممتلئة — احذف بعض الحزم أو الملفات من «وضع بدون إنترنت».';
+      return 'مساحة التخزين دون اتصال ممتلئة (10 غيغابايت مشتركة) — احذف بعض المحتوى من «وضع بدون إنترنت» ثم أعد المحاولة.';
     case 'invalid_args':
       return null; // our own request shape is at fault — silent fallback, no user-facing noise
     default:

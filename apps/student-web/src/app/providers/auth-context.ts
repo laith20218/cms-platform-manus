@@ -12,6 +12,9 @@ export interface User {
    *  after an administrator password reset. Additive: absent on older API
    *  builds (undefined = no forced change). */
   mustChangePassword?: boolean;
+  /** Offline follow-up (req. 19): the institutional student number — the watermark
+   *  identity rendered next to the name («غير متوفر» when null; never the phone). */
+  studentNumber?: string | null;
 }
 
 export interface AuthContextValue {
