@@ -51,8 +51,10 @@ class NativeSessionExchangePolicyTest {
         nowMs = 90_000
         assertTrue(policy.shouldAttempt())
         nowMs = 130_000
-        assertTrue(policy.shouldAttempt())
-        nowMs = 130_001
+        assertFalse("the previous allowed attempt was only 40 seconds ago", policy.shouldAttempt())
+        nowMs = 150_000
+        assertTrue("the full 60-second window has elapsed", policy.shouldAttempt())
+        nowMs = 150_001
         assertFalse(policy.shouldAttempt())
     }
 }
