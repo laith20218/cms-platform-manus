@@ -99,3 +99,27 @@ public record TokenResponse(
     string TokenType,
     int ExpiresIn
 );
+
+// ===== Native Session Exchange (Owner decision, offline follow-up) =====
+
+/// <summary>
+/// Native session exchange request: the Android shell's Kotlin layer swaps a
+/// SHORT-LIVED web access token (the student-web session's current JWT) for a
+/// 24-hour ACCESS-ONLY native session bound to the same student + installation.
+/// The web token is validated server-side and never stored.
+/// </summary>
+public record NativeSessionExchangeRequest(string WebAccessToken);
+
+/// <summary>
+/// The issued native session: an access-only token with the dedicated native
+/// lifetime (24 hours by default; <c>expiresIn</c> reports the TRUE value).
+/// Deliberately carries NO refresh token — renewal is a fresh exchange with a
+/// fresh web access token, so no long-lived web credential ever persists inside
+/// Kotlin or crosses the JavaScript bridge in either direction.
+/// </summary>
+public record NativeSessionResponse(
+    string AccessToken,
+    string TokenType,
+    int ExpiresIn,
+    Guid StudentId
+);

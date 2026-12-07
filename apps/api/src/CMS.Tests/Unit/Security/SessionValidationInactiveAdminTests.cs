@@ -74,6 +74,8 @@ public sealed class SessionValidationInactiveAdminTests
     {
         public string GenerateAccessToken(Guid userId, string subject, string role, Guid sessionId, string installationId, int tokenVersion) => "access";
         public bool ValidateToken(string token) => true;
+        public CMS.Application.Interfaces.ValidatedTokenIdentity? ValidateIdentity(string token) => null;
+        public string GenerateNativeSessionToken(Guid userId, string subject, string role, Guid sessionId, string installationId, int tokenVersion) => "native-access";
     }
 
     private sealed class MockCache : CMS.Application.Interfaces.ICacheService
