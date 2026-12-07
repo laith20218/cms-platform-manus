@@ -816,7 +816,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
 
   // ITEM-3-STUDENT-CREATE: open the modal with a fresh form (does not touch filter state)
   const openCreate = () => {
-    setCreateForm({ fullName: '', phone: '', password: '', gender: '', email: '' });
+    setCreateForm({ fullName: '', phone: '', password: '', gender: '', email: '', studentNumber: '' });
     setCreateUniversityId('');
     setCreateCollegeId('');
     setCreateYearId('');

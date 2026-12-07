@@ -59,6 +59,8 @@ class CmsApplication : Application() {
          * the repo or the APK.
          */
         const val offlineEnabled = BuildConfig.OFFLINE_TRUSTED_CLIENT_IMPLEMENTED
+        /** Notices ring bound — the panel renders at most a handful. */
+        const val MAX_ADMIN_REVOCATION_NOTICES = 20
     }
 
     private lateinit var installationId: String
@@ -324,11 +326,6 @@ class CmsApplication : Application() {
             // raw-token ephemeral path; the backoff window above throttles retries.
             null
         }
-    }
-
-    private companion object {
-        /** Notices ring bound — the panel renders at most a handful. */
-        const val MAX_ADMIN_REVOCATION_NOTICES = 20
     }
 
     /**
@@ -704,7 +701,7 @@ class CmsApplication : Application() {
             // the notice ring feeds the bridge surface the web panel reads.
             onAdminRevocation = { notice ->
                 adminRevocationNotices.addLast(notice)
-                while (adminRevocationNotices.size() > MAX_ADMIN_REVOCATION_NOTICES) {
+                while (adminRevocationNotices.size > MAX_ADMIN_REVOCATION_NOTICES) {
                     adminRevocationNotices.pollFirst()
                 }
             }

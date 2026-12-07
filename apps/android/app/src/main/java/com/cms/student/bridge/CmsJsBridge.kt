@@ -173,10 +173,12 @@ class CmsJsBridge(
                 // 24-hour native session when none is bound — the media cache then
                 // authenticates with a native session instead of failing with
                 // denied_native_session. The token is used once, server-side.
-                hintsJson?.let { hints -> runCatching {
-                    val parsed = com.google.gson.JsonParser.parseString(hints).takeIf { it.isJsonObject }?.asJsonObject
-                    parsed?.get("webAccessToken")?.takeUnless { it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-                }?.getOrNull()?.let { webToken -> ensureNativeSession(webToken) }
+                hintsJson?.let { hints ->
+                    runCatching {
+                        val parsed = com.google.gson.JsonParser.parseString(hints).takeIf { it.isJsonObject }?.asJsonObject
+                        parsed?.get("webAccessToken")?.takeUnless { it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+                    }.getOrNull()?.let { webToken -> ensureNativeSession(webToken) }
+                }
                 cacheApi.ensureLocal(contentId.trim(), type, hintsJson)
             }, CacheStatus.ERROR)
         } else CacheStatus.DENIED_ORIGIN
