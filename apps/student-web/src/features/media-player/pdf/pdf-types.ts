@@ -128,6 +128,8 @@ export interface PdfWatermark {
   studentPhone: string;
   timestamp: string;
   siteName: string;
+  /** Offline follow-up (req. 19): the rendered watermark is name + student number — never the phone. */
+  studentNumber?: string | null;
 }
 
 /** Wave 11.10 — 'shape' (diagram shapes) and 'note' (sticky notes) join Phase 1's tools.

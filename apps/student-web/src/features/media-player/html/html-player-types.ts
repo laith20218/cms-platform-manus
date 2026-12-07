@@ -13,6 +13,8 @@
 export type HtmlWatermark = {
   studentName: string;
   studentPhone: string;
+  /** Offline follow-up (req. 19): rendered watermark = name + student number («غير متوفر» when null). */
+  studentNumber?: string | null;
   timestamp: string;
   siteName: string;
 };

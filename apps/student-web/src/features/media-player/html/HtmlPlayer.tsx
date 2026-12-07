@@ -80,7 +80,7 @@ export function HtmlPlayer({ assetType, assetId, title, enableScripts, watermark
   }
 
   return (
-    <div dir="rtl" className="relative h-full w-full bg-white" data-testid={testId ?? 'html-player'}>
+    <div dir="rtl" className="cms-protected-content relative h-full w-full bg-white" data-testid={testId ?? 'html-player'}>
       {/*
         R51 render path: src={frameSrc} — the API's html-view response carries
         the lesson's CSP (script-src 'unsafe-inline' when EnableScripts, 'none'
@@ -116,7 +116,7 @@ export function HtmlPlayer({ assetType, assetId, title, enableScripts, watermark
             className="absolute whitespace-nowrap text-2xl font-bold text-[#071426] opacity-[0.05]"
             style={{ top: '18%', left: '8%', transform: 'rotate(-45deg)' }}
           >
-            {watermark.studentName} - {watermark.studentPhone}
+            {watermark.studentName} - {watermark.studentNumber || 'غير متوفر'}
           </div>
           <div
             className="absolute whitespace-nowrap text-2xl font-bold text-[#071426] opacity-[0.05]"

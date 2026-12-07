@@ -9,17 +9,21 @@ import {
   nativeListCached,
   nativeOpenLocal,
   nativeRemoveCached,
+  nativeStorageSummary,
   NATIVE_MEDIA_CACHE_MAX_BYTES,
   UNCACHEABLE_OFFLINE_NOTE,
   type NativeCachedItem,
+  type NativeStorageSummary,
 } from '@/utils/native-cache';
 import {
   isNativePackagesSurfaceActive,
+  nativeAdminRevocationNotices,
   nativeListOfflinePackages,
   nativeOpenOfflineExam,
   nativePackageDenyMessage,
   nativeRemoveOfflinePackage,
   nativeRemoveOfflinePackageConfirmed,
+  type NativeAdminRevocationNotice,
   type NativeOfflinePackageRow,
 } from '@/utils/native-packages';
 import { CenteredDialog } from '@/components/ui/Overlays';
@@ -133,6 +137,10 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
   // simply clears the candidate and deletes NOTHING. Only the explicit
   // «حذف نهائي» press ever calls the confirmed bridge removal.
   const [removalCandidate, setRemovalCandidate] = useState<NativeOfflinePackageRow | null>(null);
+  // Offline follow-up (req. 17): server-confirmed ADMIN revocation notices — the
+  // shell already deleted those packages (+ their pending answers); the banner
+  // tells the student exactly why, in the owner's wording.
+  const [adminRevocations, setAdminRevocations] = useState<NativeAdminRevocationNotice[] | null>(null);
   const catalogActive = isNativeCatalogActive();
   const packagesActive = isNativePackagesSurfaceActive();
   const coursesActive = isNativeCoursesSurfaceActive();
@@ -147,6 +155,7 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
       setItems(null);
       setPackages(null);
       setCourses(null);
+      setAdminRevocations(null);
       return;
     }
     setLoading(true);
@@ -156,6 +165,9 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
       setItems(catalogActive ? nativeListCached() : null);
       setPackages(packagesActive ? nativeListOfflinePackages() : null);
       setCourses(coursesActive ? nativeListOfflineCourseEpisodes() : null);
+      // Offline follow-up (req. 17): admin-revocation notices ride the same
+      // refresh — the shell reports what it already deleted (package + answers).
+      setAdminRevocations(nativeAdminRevocationNotices());
       setLoading(false);
     }, 0);
   }, [anySurfaceActive, catalogActive, packagesActive, coursesActive]);
@@ -268,11 +280,17 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
 
   return (
     <div dir="rtl" className="fixed inset-0 z-[var(--z-modal)]" role="dialog" aria-modal="true" aria-label="وضع بدون إنترنت" data-testid="offline-panel-root">
-      {/* click-outside closes */}
-      <button type="button" aria-label="إغلاق لوحة وضع بدون إنترنت" onClick={onClose} className="absolute inset-0 bg-black/35 backdrop-blur-[2px] cursor-default" data-testid="offline-panel-backdrop" />
+      {/* Click-outside closes. Ghost-rendering fix (offline follow-up): the old
+          layer used backdrop-blur, which some Android WebView/GPU stacks composite
+          as a duplicated translucent frame (the reported «double / transparent»
+          Offline screen). The replacement is a FLAT dim layer — no blur, no
+          filters, no transparency stacking — plus an explicitly opaque, isolated
+          panel surface below. */}
+      <button type="button" aria-label="إغلاق لوحة وضع بدون إنترنت" onClick={onClose} className="absolute inset-0 bg-black/45 cursor-default" data-testid="offline-panel-backdrop" />
       <section
         data-testid="offline-panel"
         className="absolute top-0 end-0 h-full w-full sm:w-[420px] flex flex-col bg-[var(--cms-surface)] border-s border-[var(--c-border-strong)] shadow-2xl"
+        style={{ backgroundColor: 'var(--cms-surface)', isolation: 'isolate', backdropFilter: 'none', WebkitBackdropFilter: 'none' }}
       >
         {/* Header */}
         <header className="flex items-center gap-3 px-5 py-4 border-b border-[var(--c-border)]">
@@ -313,27 +331,104 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
           {offline ? 'يبدو أنك دون اتصال الآن — يمكنك فتح المحتوى المحفوظ فقط' : 'أنت متصل — يمكن فتح المحتوى المحفوظ وتحديثه'}
         </div>
 
-        {/* Storage meter — real media bytes from the bridge vs the native 5 GiB cap
-            (media only: the meter sums cached library files, so it shows on that tab). */}
-        {tab === 'media' && catalogActive && items && items.length > 0 && (
-          <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
-            <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
-              <span>مساحة التخزين دون اتصال</span>
-              <span dir="rtl" data-testid="offline-panel-meter-value">
-                {formatBytes(totalCachedBytes(items))} من {formatBytes(NATIVE_MEDIA_CACHE_MAX_BYTES)}
-              </span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden">
-              <div
-                className="h-full rounded-full"
-                style={{
-                  width: `${Math.min(100, Math.max(1, (totalCachedBytes(items) / NATIVE_MEDIA_CACHE_MAX_BYTES) * 100))}%`,
-                  background: 'var(--grad-primary)',
-                }}
-              />
+        {/* Offline follow-up (req. 17) — server-confirmed ADMIN revocation notices:
+            the shell has already deleted these packages AND their pending answers
+            (an administrator revoked them through the admin panel). The banner is
+            the clear, required message; ordinary revocations never appear here. */}
+        {adminRevocations != null && adminRevocations.length > 0 && (
+          <div
+            role="alert"
+            data-testid="offline-admin-revocations"
+            className="px-5 py-2.5 border-b border-[var(--c-border)] bg-[rgba(255,82,82,0.06)]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--c-danger-500)]" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="text-[12.5px] font-bold text-[var(--c-danger-500)]">حزم أُلغيت بإدارة المنصة</p>
+                <ul className="mt-0.5 space-y-0.5">
+                  {adminRevocations.slice(0, 5).map((notice) => (
+                    <li key={notice.packageId} className="text-[11.5px] text-[var(--c-text-muted)]" data-testid="offline-admin-revocation-notice">
+                      حُذفت «{notice.title || 'حزمة أسئلة'}»
+                      {notice.removedPendingAnswers > 0 ? (
+                        <> مع <strong className="text-[var(--c-danger-500)]">{notice.removedPendingAnswers}</strong> إجابة بانتظار المزامنة</>
+                      ) : null}
+                      نهائياً من هذا الجهاز بسبب إلغاء المشرف لها.
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-1 text-[11px] text-[var(--c-text-muted)]">
+                  الإلغاء صادر عن إدارة المنصة — المحتوى والإجابات المرتبطة به أُزيلت دون انتظار تأكيدك.
+                </p>
+              </div>
             </div>
           </div>
         )}
+
+        {/* Offline follow-up (Owner decision, req. 25): the TRUTHFUL shared storage
+            summary — per-type breakdown (media + course episodes + question
+            packages) against the SHARED 10 GiB cap, read from the native summary
+            surface. Older shells (no summary surface) keep the honest
+            media-only fallback: never a fake total. */}
+        {(() => {
+          const summary: NativeStorageSummary | null = nativeStorageSummary();
+          if (!summary || summary.capBytes <= 0) {
+            // Older shell (no summary surface): keep the previous honest
+            // media-only meter so the panel never shows a fake total.
+            if (!(tab === 'media' && catalogActive && items && items.length > 0)) return null;
+            return (
+              <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
+                <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
+                  <span>مساحة التخزين دون اتصال (ملفات المكتبة)</span>
+                  <span dir="rtl" data-testid="offline-panel-meter-value">
+                    {formatBytes(totalCachedBytes(items))} من {formatBytes(NATIVE_MEDIA_CACHE_MAX_BYTES)}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.min(100, Math.max(1, (totalCachedBytes(items) / NATIVE_MEDIA_CACHE_MAX_BYTES) * 100))}%`,
+                      background: 'var(--grad-primary)',
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          }
+          const used = summary.mediaBytes + summary.episodeBytes + summary.packageBytes;
+          const ratio = Math.min(100, (used / summary.capBytes) * 100);
+          return (
+            <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
+                <span>مساحة التخزين دون اتصال (مشتركة لكل المحتوى)</span>
+                <span dir="rtl" data-testid="offline-panel-meter-value">
+                  {formatBytes(used)} من {formatBytes(summary.capBytes)}
+                </span>
+              </div>
+              <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(ratio)}>
+                <div
+                  className="h-full rounded-full"
+                  style={{ width: `${Math.max(1, ratio)}%`, background: ratio >= 95 ? 'var(--c-danger-500)' : 'var(--grad-primary)' }}
+                />
+              </div>
+              {/* Per-type breakdown — truthful bytes by content type. */}
+              <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
+                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+                  <p className="text-[10px] text-[var(--c-text-faint)]">ملفات</p>
+                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-media">{formatBytes(summary.mediaBytes)}</p>
+                </div>
+                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+                  <p className="text-[10px] text-[var(--c-text-faint)]">حزم الأسئلة</p>
+                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-packages">{formatBytes(summary.packageBytes)}</p>
+                </div>
+                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+                  <p className="text-[10px] text-[var(--c-text-faint)]">حلقات الكورسات</p>
+                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-episodes">{formatBytes(summary.episodeBytes)}</p>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Segmented tab control — media is the DEFAULT tab (existing suite parity) */}
         <div
@@ -617,6 +712,14 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
                 >
                   {PACKAGE_STATUS_LABELS[row.status]}
                 </span>
+                {row.status === 'active' && Date.parse(row.expiresAt) <= Date.now() && (
+                  <span
+                    className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-bold bg-[rgba(255,152,0,0.12)] text-[var(--c-warning-600,rgb(180,120,10))]"
+                    data-testid={`offline-package-expired-${row.packageId}`}
+                  >
+                    منتهية الصلاحية
+                  </span>
+                )}
                 {omittedImages != null && (
                   <span
                     role="note"

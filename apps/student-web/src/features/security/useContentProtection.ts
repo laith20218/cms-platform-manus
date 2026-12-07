@@ -59,7 +59,7 @@ export function useDevToolsDetection(enabled: boolean = true) {
   }, [enabled]);
 }
 
-export function useWatermark(studentName: string, studentPhone: string, enabled: boolean = true) {
+export function useWatermark(studentName: string, studentIdentity: string, enabled: boolean = true) {
   useEffect(() => {
     if (!enabled || !studentName) return;
     const watermark = document.createElement('div');
@@ -67,11 +67,13 @@ export function useWatermark(studentName: string, studentPhone: string, enabled:
     // W14.4 (C.3): token-system font + ink color (the hardcoded 'Cairo'/Material blue
     // predated the --cms-* unification; the watermark must follow the design tokens).
     watermark.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:9999;display:flex;flex-wrap:wrap;justify-content:space-around;align-items:center;opacity:.03;font-family:var(--cms-font-sans),sans-serif;font-size:14px;font-weight:600;color:var(--cms-teal-800);transform:rotate(-15deg);overflow:hidden;";
-    const text = `${studentName} - ${studentPhone} - CMS - ${new Date().toLocaleString('ar')}`;
+    // Offline follow-up (req. 19): the tiled watermark carries the student's name
+    // and their STUDENT NUMBER («غير متوفر» when unset) — never the phone.
+    const text = `${studentName} - ${studentIdentity} - CMS - ${new Date().toLocaleString('ar')}`;
     for (let index = 0; index < 40; index++) { const span = document.createElement('span'); span.textContent = text; span.style.cssText = 'margin:30px;white-space:nowrap;'; watermark.appendChild(span); }
     document.body.appendChild(watermark);
     return () => document.getElementById('cms-watermark')?.remove();
-  }, [studentName, studentPhone, enabled]);
+  }, [studentName, studentIdentity, enabled]);
 }
 
 export function useScreenshotDetection(enabled: boolean = true) {
@@ -85,8 +87,8 @@ export function useScreenshotDetection(enabled: boolean = true) {
   }, [enabled]);
 }
 
-export function useContentProtection(options: { studentName?: string; studentPhone?: string; antiCopy?: boolean; devToolsDetection?: boolean; watermark?: boolean; screenshotDetection?: boolean; } = {}) {
-  const { studentName = '', studentPhone = '', antiCopy = true, devToolsDetection = true, watermark = true, screenshotDetection = false } = options;
-  useAntiCopy(antiCopy); useDevToolsDetection(devToolsDetection); useWatermark(studentName, studentPhone, watermark); useScreenshotDetection(screenshotDetection);
+export function useContentProtection(options: { studentName?: string; studentIdentity?: string; antiCopy?: boolean; devToolsDetection?: boolean; watermark?: boolean; screenshotDetection?: boolean; } = {}) {
+  const { studentName = '', studentIdentity = '', antiCopy = true, devToolsDetection = true, watermark = true, screenshotDetection = false } = options;
+  useAntiCopy(antiCopy); useDevToolsDetection(devToolsDetection); useWatermark(studentName, studentIdentity, watermark); useScreenshotDetection(screenshotDetection);
 }
 

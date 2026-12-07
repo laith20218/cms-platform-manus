@@ -160,7 +160,7 @@ function CoursePlayerContent() {
           episodes={playableEpisodes}
           subjectId={course.subjectId}
           fallbackName={user?.fullName || ''}
-          fallbackPhone={user?.phone || ''}
+          fallbackStudentNumber={user?.studentNumber || null}
         />
       )}
     </div>
@@ -169,13 +169,14 @@ function CoursePlayerContent() {
 
 // ===== Episode stage: player + episode list =====
 
-function EpisodeStage({ episodes, subjectId, fallbackName, fallbackPhone }: {
+function EpisodeStage({ episodes, subjectId, fallbackName, fallbackStudentNumber }: {
   episodes: CourseEpisode[];
   /** W5b-i: the course's subject — the offline CTA threads it so the native
    *  entitlement issuance for course episodes is subject-scoped. */
   subjectId: string;
   fallbackName: string;
-  fallbackPhone: string;
+  /** Offline follow-up (req. 19): the watermark identity is the student number — never the phone. */
+  fallbackStudentNumber: string | null;
 }) {
   const [searchParams] = useSearchParams();
 
@@ -323,7 +324,7 @@ function EpisodeStage({ episodes, subjectId, fallbackName, fallbackPhone }: {
             ) : (
               /* overflow-hidden: the watermark layer's scale-125 rotation must
                  never bleed outside the cinema frame (375px no-overflow contract). */
-              <div className="relative overflow-hidden rounded-3xl">
+              <div className="cms-protected-content relative overflow-hidden rounded-3xl">
                 <VideoPlayer
                   key={selected.id}
                   assetType="course-episode"
@@ -333,7 +334,7 @@ function EpisodeStage({ episodes, subjectId, fallbackName, fallbackPhone }: {
                 />
                 {/* Anti-screen-recording watermark — rides on top of the custom
                     player exactly as it did over the old native stage. */}
-                <WatermarkLayer studentName={fallbackName} studentPhone={fallbackPhone} />
+                <WatermarkLayer studentName={fallbackName} studentNumber={fallbackStudentNumber} />
               </div>
             )}
             {/* 2.B — the episode metadata card (title/description/difficulty/
@@ -376,7 +377,7 @@ function EpisodeStage({ episodes, subjectId, fallbackName, fallbackPhone }: {
                 onLoadedMetadata={handleLoadedMetadata}
                 onError={handleMediaError}
                 fallbackName={fallbackName}
-                fallbackPhone={fallbackPhone}
+                fallbackStudentNumber={fallbackStudentNumber}
               />
             )}
           </div>
@@ -535,14 +536,15 @@ function LockedVideoCard({ failed }: { failed: boolean }) {
  * the hidden engine so the lease-refresh + watermark machinery works
  * unchanged, and every src swap preserves the exact playback position.
  */
-function AudioStage({ access, audioRef, title, onLoadedMetadata, onError, fallbackName, fallbackPhone }: {
+function AudioStage({ access, audioRef, title, onLoadedMetadata, onError, fallbackName, fallbackStudentNumber }: {
   access: EpisodeAccess;
   audioRef: React.RefObject<HTMLAudioElement | null>;
   title: string;
   onLoadedMetadata: () => void;
   onError: () => void;
   fallbackName: string;
-  fallbackPhone: string;
+  /** Offline follow-up (req. 19): the watermark identity is the student number — never the phone. */
+  fallbackStudentNumber: string | null;
 }) {
   const [playing, setPlaying] = useState(false);
   const [currentSeconds, setCurrentSeconds] = useState(0);
@@ -600,8 +602,8 @@ function AudioStage({ access, audioRef, title, onLoadedMetadata, onError, fallba
   const activeBars = Math.round(progressRatio * waveform.length);
 
   return (
-    <div className="relative" data-testid="audio-stage">
-      <WatermarkLayer studentName={access.watermark.studentName || fallbackName} studentPhone={access.watermark.studentPhone || fallbackPhone} />
+    <div className="cms-protected-content relative" data-testid="audio-stage">
+      <WatermarkLayer studentName={access.watermark.studentName || fallbackName} studentNumber={access.watermark.studentNumber || fallbackStudentNumber} />
       <div
         className="flex flex-col items-center justify-center gap-7 py-12 px-6"
         style={{ background: 'linear-gradient(160deg, var(--c-primary-50) 0%, var(--c-surface) 55%, var(--c-bg) 100%)' }}
@@ -783,11 +785,13 @@ function AudioStage({ access, audioRef, title, onLoadedMetadata, onError, fallba
  * the video path passes the student's profile data). z-30 sits above the
  * custom player's control bar (z-20) — clicks pass through regardless.
  */
-function WatermarkLayer({ studentName, studentPhone }: {
+function WatermarkLayer({ studentName, studentNumber }: {
   studentName: string;
-  studentPhone: string;
+  studentNumber: string | null;
 }) {
-  const line = `${studentName} — ${studentPhone}`;
+  // Offline follow-up (req. 19): the watermark carries name + STUDENT NUMBER —
+  // never the phone; «غير متوفر» when the number is unset.
+  const line = `${studentName} — ${studentNumber || 'غير متوفر'}`;
   return (
     <div className="course-watermark-layer absolute inset-0 z-30 pointer-events-none" data-testid="course-watermark">
       <div className="absolute inset-0 flex flex-col items-center justify-around gap-6 rotate-[-24deg] scale-125">
