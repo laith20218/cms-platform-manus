@@ -2399,6 +2399,10 @@ namespace CMS.Infrastructure.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("revoked_at");
 
+                    b.Property<string>("RevokedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("revoked_by");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasColumnType("text")
