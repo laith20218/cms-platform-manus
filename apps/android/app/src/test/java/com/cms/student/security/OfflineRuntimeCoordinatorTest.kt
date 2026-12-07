@@ -196,7 +196,7 @@ class OfflineRuntimeCoordinatorTest {
         assertTrue("no ADMIN notice is recorded for an ordinary revocation", fixture.adminRevocations.isEmpty())
     }
 
-    @Test fun `an unknown revocation source with pending answers never deletes (fail closed)` {
+    @Test fun `an unknown revocation source with pending answers never deletes (fail closed)`() {
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
         assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
