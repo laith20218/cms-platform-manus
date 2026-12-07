@@ -15,6 +15,12 @@ public class Student : BaseEntity
     public string FullName { get; private set; } = string.Empty;
     public string? AvatarUrl { get; private set; }
 
+    // Offline follow-up (Owner decision, req. 19): the institutional student ID
+    // (الرقم الجامعي / رقم الطالب) — the watermark identity. Deliberately NULLABLE and
+    // never auto-derived: when unset, clients show «غير متوفر» and NEVER the phone
+    // number. Not the internal GUID (meaningless to humans), not the phone.
+    public string? StudentNumber { get; private set; }
+
     // Academic info
     public Guid? UniversityId { get; private set; }
     public Guid? CollegeId { get; private set; }
@@ -139,6 +145,21 @@ public class Student : BaseEntity
     public void SetEmail(string? email)
     {
         Email = string.IsNullOrWhiteSpace(email) ? null : email.Trim();
+        UpdatedAt = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Offline follow-up (Owner decision, req. 19): sets the institutional student
+    /// number (the watermark identity). null/blank CLEARS it; values are trimmed and
+    /// capped at 32 characters. Uniqueness is an institutional operational rule, not a
+    /// schema constraint — flagged to the owner rather than silently enforced.
+    /// </summary>
+    public void SetStudentNumber(string? studentNumber)
+    {
+        var trimmed = studentNumber?.Trim();
+        if (trimmed is { Length: > 32 })
+            throw new DomainException("رقم الطالب يجب ألا يتجاوز 32 محرفاً", "STUDENT_NUMBER_TOO_LONG");
+        StudentNumber = string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
         UpdatedAt = DateTime.UtcNow;
     }
 

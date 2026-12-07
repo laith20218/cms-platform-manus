@@ -203,6 +203,50 @@ public sealed class OfflineHttpIntegrationTests : IClassFixture<OfflineHttpFacto
     }
 
     [Fact]
+    public async Task PackageStatus_RevocationSourceDistinguishesStudentFromAdmin()
+    {
+        // Offline follow-up (Owner decision): the authoritative revocation contract.
+        const string studentInstallation = "revocation-source-student-installation";
+        await _factory.EnsureInstallationActiveAsync(studentInstallation);
+        var studentToken = _factory.CreateSignedToken(studentInstallation, new[] { _factory.SubjectId }, DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddMinutes(10));
+
+        var issued = await _factory.Client.SendAsync(_factory.DownloadRequest(studentToken, studentInstallation, "revocation-source-student"));
+        issued.StatusCode.Should().Be(HttpStatusCode.OK);
+        var studentPackageId = JsonDocument.Parse(await issued.Content.ReadAsStringAsync()).RootElement.GetProperty("packageId").GetGuid();
+
+        // Student self-service deletion → ORDINARY revocation, source "student".
+        (await _factory.Client.SendAsync(_factory.AuthenticatedRequest(HttpMethod.Delete, $"/api/v1/offline/packages/{studentPackageId}", null, studentInstallation))).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        var studentRevoked = JsonDocument.Parse(await (await _factory.Client.SendAsync(_factory.AuthenticatedRequest(HttpMethod.Get, $"/api/v1/offline/packages/{studentPackageId}/status", null, studentInstallation))).Content.ReadAsStringAsync()).RootElement;
+        studentRevoked.GetProperty("status").GetString().Should().Be("revoked");
+        studentRevoked.GetProperty("revocationSource").GetString().Should().Be("student");
+
+        // Sync against the student-revoked package → machine-readable revoked code.
+        var studentSync = await _factory.Client.SendAsync(_factory.AuthenticatedRequest(HttpMethod.Post, "/api/v1/offline/sync", new SyncOfflineAnswersDto(studentPackageId, null, new List<OfflineAnswerDto>()), studentInstallation));
+        studentSync.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var studentSyncBody = JsonDocument.Parse(await studentSync.Content.ReadAsStringAsync()).RootElement;
+        // ProblemDetails extensions serialize at the JSON root (ASP.NET Core flattens them).
+        studentSyncBody.GetProperty("errorCode").GetString().Should().Be("OFFLINE_PACKAGE_REVOKED");
+
+        // Administrator revocation (admin panel) → source "admin" on the same wire shape.
+        const string adminInstallation = "revocation-source-admin-installation";
+        await _factory.EnsureInstallationActiveAsync(adminInstallation);
+        var adminToken = _factory.CreateSignedToken(adminInstallation, new[] { _factory.SubjectId }, DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddMinutes(10));
+        var adminIssued = await _factory.Client.SendAsync(_factory.DownloadRequest(adminToken, adminInstallation, "revocation-source-admin"));
+        adminIssued.StatusCode.Should().Be(HttpStatusCode.OK);
+        var adminPackageId = JsonDocument.Parse(await adminIssued.Content.ReadAsStringAsync()).RootElement.GetProperty("packageId").GetGuid();
+
+        var adminRevokeRequest = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/offline/packages/{adminPackageId}/revoke");
+        adminRevokeRequest.Headers.TryAddWithoutValidation("X-Test-Admin-Id", Guid.NewGuid().ToString());
+        var adminRevoke = await _factory.Client.SendAsync(adminRevokeRequest);
+        adminRevoke.StatusCode.Should().Be(HttpStatusCode.OK, await adminRevoke.Content.ReadAsStringAsync());
+
+        var adminRevoked = JsonDocument.Parse(await (await _factory.Client.SendAsync(_factory.AuthenticatedRequest(HttpMethod.Get, $"/api/v1/offline/packages/{adminPackageId}/status", null, adminInstallation))).Content.ReadAsStringAsync()).RootElement;
+        adminRevoked.GetProperty("status").GetString().Should().Be("revoked");
+        adminRevoked.GetProperty("revocationSource").GetString().Should().Be("admin",
+            "the admin source is the ONLY verdict authorizing immediate client-side lock+delete");
+    }
+
+    [Fact]
     public async Task Sync_OtherStudentsPackage_IsForbiddenBeforePersistence()
     {
         var foreignPackageId = await _factory.IssueForeignPackageAsync();
@@ -470,6 +514,21 @@ internal sealed class OfflineHttpAuthenticationHandler : AuthenticationHandler<A
     public OfflineHttpAuthenticationHandler(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, ISystemClock clock) : base(options, logger, encoder, clock) { }
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        // Offline follow-up: the handler also mints a SUPER-ADMIN principal when
+        // X-Test-Admin-Id is present, so the admin offline-revoke endpoint can be
+        // exercised through the same test scheme (revocation-source integration tests).
+        if (Guid.TryParse(Request.Headers["X-Test-Admin-Id"].FirstOrDefault(), out var adminId))
+        {
+            var adminIdentity = new ClaimsIdentity(Scheme);
+            adminIdentity.AddClaim(new Claim(ClaimTypes.NameIdentifier, adminId.ToString()));
+            adminIdentity.AddClaim(new Claim("sub", adminId.ToString()));
+            adminIdentity.AddClaim(new Claim(ClaimTypes.Role, "admin"));
+            adminIdentity.AddClaim(new Claim(ClaimTypes.Role, "super_admin"));
+            adminIdentity.AddClaim(new Claim("sid", "11111111-1111-1111-1111-111111111111"));
+            adminIdentity.AddClaim(new Claim("installation_id", "offline-test-admin"));
+            adminIdentity.AddClaim(new Claim("tv", "0"));
+            return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(adminIdentity), Scheme)));
+        }
         if (!Guid.TryParse(Request.Headers["X-Test-Student-Id"].FirstOrDefault(), out var studentId)) return Task.FromResult(AuthenticateResult.NoResult());
         var identity = new ClaimsIdentity(Scheme);
         identity.AddClaim(new Claim(ClaimTypes.NameIdentifier, studentId.ToString()));

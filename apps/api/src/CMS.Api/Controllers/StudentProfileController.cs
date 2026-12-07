@@ -59,6 +59,7 @@ public sealed class StudentProfileController : ControllerBase
                 candidate.Id,
                 candidate.FullName,
                 candidate.Phone,
+                candidate.StudentNumber,
                 candidate.Email,
                 candidate.AvatarUrl,
                 candidate.Gender,
@@ -156,7 +157,8 @@ public sealed class StudentProfileController : ControllerBase
                 item.ScopeSubjectId,
                 item.ContentScope.ToString(),
                 item.ScopeSubjectId.HasValue && subjectNames.TryGetValue(item.ScopeSubjectId.Value, out var subjectName) ? subjectName : null)).ToList(),
-            student.MustChangePassword));
+            student.MustChangePassword,
+            student.StudentNumber));
     }
 
     /// <summary>
@@ -520,7 +522,10 @@ public sealed record StudentProfileDto(
     // PR-6 (Student Center): true when an admin force-reset the password — the client
     // routes the student through the change-password screen. Optional so any existing
     // construction keeps compiling.
-    bool MustChangePassword = false);
+    bool MustChangePassword = false,
+    // Offline follow-up (req. 19): the institutional student number (watermark
+    // identity). Null → clients render «غير متوفر», never the phone number.
+    string? StudentNumber = null);
 
 public sealed record StudentProfileSubscriptionDto(
     Guid Id,

@@ -11,6 +11,14 @@ import {
   readRememberedUser,
 } from '@/services/session-store';
 import { isSessionEndingFailure } from '@/utils/api-error';
+// Offline follow-up (Owner decision, req. 15): EXPLICIT logout warns about
+// unsynchronized offline answers BEFORE the Phase-P wipe; deletion happens only
+// after the student confirms. Cancelling/dismissing retains everything and does
+// not log out. The auto-package markers are cleared on the confirmed logout so a
+// fresh login re-attempts first-visit downloads.
+import { countPendingOfflineAnswers } from '@/features/offline/offlineLogoutGuard';
+import { clearAutoPackageMarkers } from '@/features/offline/useAutoSubjectPackage';
+import { CenteredDialog } from '@/components/ui/Overlays';
 import { AuthContext, type User } from './auth-context';
 
 /** Wave A (remember-me hardening): max attempts for the background /me verify
@@ -114,7 +122,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     completeAuthentication(await authApi.login(phone, password), options);
   };
 
-  const logout = async () => {
+  /** The REAL logout (unguarded): server logout best-effort, then local wipe. */
+  const performLogout = async () => {
     try {
       await authApi.logout();
     } catch {
@@ -122,9 +131,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       clearSession();
       clearEntitlementToken();
+      clearAutoPackageMarkers();
       setUser(null);
       window.location.assign('/login');
     }
+  };
+
+  /**
+   * Offline follow-up (req. 15): STUDENT-INITIATED logout only. When unsent
+   * offline answers exist, the confirmation dialog opens INSTEAD of logging
+   * out; the student's choice to cancel or dismiss retains the content and
+   * answers. Only the explicit «تسجيل الخروج» confirmation performs the
+   * deletion. (Session-expiry verdicts never reach this prompt.)
+   */
+  const [logoutGuardPending, setLogoutGuardPending] = useState<number | null>(null);
+  const logout = async () => {
+    const pending = countPendingOfflineAnswers();
+    if (pending > 0) {
+      setLogoutGuardPending(pending);
+      return;
+    }
+    await performLogout();
   };
 
   const refreshToken = async () => {
@@ -143,7 +170,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // request retry. Only a 401/403 verdict ends the session.
       if (isSessionEndingFailure(error)) {
         notifySessionExpired();
-        await logout();
+        // A session-ending SERVER verdict is not a student-initiated logout —
+        // the offline-answers guard (req. 15) never prompts on this path.
+        await performLogout();
       }
     }
   };
@@ -159,6 +188,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       completeAuthentication,
     }}>
       {children}
+      {/*
+        Offline follow-up (req. 15): the logout warning. Plain React state — no
+        timers, no unmount/background listeners: ONLY the explicit
+        «تسجيل الخروج» button confirms; dismissing or cancelling retains the
+        offline answers and keeps the student logged in.
+      */}
+      <CenteredDialog
+        open={logoutGuardPending != null}
+        onOpenChange={(nextOpen) => { if (!nextOpen) setLogoutGuardPending(null); }}
+        title="تسجيل الخروج وحذف الإجابات المحفوظة؟"
+        testId="offline-logout-guard"
+      >
+        {logoutGuardPending != null && (
+          <div className="px-5 py-4 space-y-4 text-center">
+            <p className="text-sm text-[var(--c-text-muted)] leading-relaxed">
+              لديك <strong className="text-[var(--c-danger-500)]" data-testid="offline-logout-guard-count">{logoutGuardPending}</strong>
+              {' '}إجابة محفوظة دون اتصال لم تُزامَن بعد. تسجيل الخروج سيحذف المحتوى المحفوظ
+              والإجابات نهائياً من هذا الجهاز.
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setLogoutGuardPending(null)}
+                data-testid="offline-logout-guard-cancel"
+                className="px-4 py-2 rounded-xl border border-[var(--c-border)] text-sm font-semibold text-[var(--c-text-soft)]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={() => { setLogoutGuardPending(null); void performLogout(); }}
+                data-testid="offline-logout-guard-confirm"
+                className="px-4 py-2 rounded-xl bg-[var(--c-danger-500)] text-white text-sm font-bold"
+              >
+                تسجيل الخروج وحذفها
+              </button>
+            </div>
+          </div>
+        )}
+      </CenteredDialog>
     </AuthContext.Provider>
   );
 }

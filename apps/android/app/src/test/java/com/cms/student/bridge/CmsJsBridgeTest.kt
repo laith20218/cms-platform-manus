@@ -103,6 +103,10 @@ class CmsJsBridgeTest {
             packageCalls.add("open:$packageId")
             return OfflinePackageBridgeService.OPENING
         }
+        override fun listOfflineAdminRevocations(): String {
+            packageCalls.add("revocations")
+            return "[]"
+        }
     }
 
     /** Wave 5b-i fake courses surface — records calls, answers canned codes. */
@@ -261,7 +265,7 @@ class CmsJsBridgeTest {
     }
 
     @Test
-    fun `the js surface is exactly the twenty five approved methods`() {
+    fun `the js surface is exactly the twenty seven approved methods`() {
         val jsMethodNames = CmsJsBridge::class.java.methods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }
             .map { it.name }
@@ -275,7 +279,10 @@ class CmsJsBridgeTest {
                 "listOfflinePackages", "downloadOfflinePackage", "offlinePackageStatus",
                 "removeOfflinePackage", "removeOfflinePackageConfirmed", "openOfflineExam", "notifyWebSessionEnded",
                 "listOfflineCourseEpisodes", "ensureCourseEpisodeLocal", "courseEpisodeStatus",
-                "removeOfflineCourseEpisode", "openOfflineCourseEpisode"
+                "removeOfflineCourseEpisode", "openOfflineCourseEpisode",
+                // Offline follow-up (reqs. 17 + 25): the admin-revocation notices
+                // (safe rows only) + the truthful shared storage summary (numbers only).
+                "listOfflineAdminRevocations", "getOfflineStorageSummary"
             ),
             jsMethodNames
         )
@@ -452,6 +459,7 @@ class CmsJsBridgeTest {
             override fun removeOfflinePackage(packageId: String?): String = error("boom")
             override fun removeOfflinePackageConfirmed(packageId: String?): String = error("boom")
             override fun openOfflineExam(packageId: String?): String = error("boom")
+            override fun listOfflineAdminRevocations(): String = error("boom")
         }
         val bridge = bridge(packageApi = throwingPackages) { "https://app.cms.example.com/" }
         assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, bridge.listOfflinePackages())

@@ -115,7 +115,20 @@ class OfflinePackageBridgeService(
     /** F5 remediation (H3): device free-storage floor (StatFs in production). */
     private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
     /** F5 remediation (C1): the shared cross-store reservation ledger. */
-    private val sharedQuota: SharedQuotaLedger? = null
+    private val sharedQuota: SharedQuotaLedger? = null,
+    /**
+     * Offline follow-up (Owner decisions, reqs. 13 + 22): the NATIVE SESSION
+     * EXCHANGE seam. When no native session is bound, a web access token riding a
+     * download request is swapped server-side for an ACCESS-ONLY 24-hour native
+     * session; the raw web token is used once and never stored. Null (older
+     * graphs/tests) → the raw-token ephemeral fallback below, exactly as before.
+     */
+    private val nativeSessionExchange: NativeSessionExchange? = null,
+    /**
+     * Offline follow-up (req. 17): the recent server-confirmed ADMIN revocation
+     * notices the application recorded (package + pending answers already deleted).
+     */
+    private val adminRevocationNotices: () -> List<com.cms.student.security.AdminRevocationNotice> = { emptyList() }
 ) : OfflinePackageBridgeSurface {
 
     private val states = ConcurrentHashMap<PackageDownloadKey, PackageDownloadState>()
@@ -136,6 +149,26 @@ class OfflinePackageBridgeService(
     // =====================================================================
     // Bridge-facing API (string codes — see companion constants)
     // =====================================================================
+
+    /**
+     * Offline follow-up (req. 17): recent server-confirmed ADMIN revocations —
+     * packages (and their pending answers) already deleted by the coordinator's
+     * immediate-deletion path. Safe rows only; the web panel renders the clear
+     * "removed because of an administrator's revocation" message from them.
+     * Titles are NOT retained after deletion — the web renders its honest
+     * generic label («حزمة أسئلة»).
+     */
+    override fun listOfflineAdminRevocations(): String {
+        val notices = adminRevocationNotices()
+        if (notices.isEmpty()) return EMPTY_LIST_JSON
+        return notices.joinToString(separator = ",", prefix = "[", postfix = "]") { notice ->
+            val row = JsonObject()
+            row.addProperty("packageId", notice.packageId.toString())
+            row.addProperty("occurredAt", notice.occurredAt.toString())
+            row.addProperty("removedPendingAnswers", notice.removedPendingAnswers)
+            row.toString()
+        }
+    }
 
     override fun listOfflinePackages(): String {
         val user = storeBoundStudentId() ?: return EMPTY_LIST_JSON
@@ -450,6 +483,12 @@ class OfflinePackageBridgeService(
         val claims = WebJwtClaims.parse(token) ?: return null
         if (!WebJwtClaims.SUBJECT_UUID_PATTERN.matches(claims.subject)) return null
         val studentId = runCatching { UUID.fromString(claims.subject) }.getOrNull() ?: return null
+        // Offline follow-up (reqs. 13 + 22): when an EXCHANGE seam is wired, the web
+        // token is swapped server-side for an ACCESS-ONLY 24-hour native session —
+        // the web token itself is used once (by the server) and never persisted
+        // here. Null (no seam / exchange refused / backoff window) → the
+        // raw-token ephemeral fallback below, exactly as before.
+        nativeSessionExchange?.exchange(token, installationId())?.let { return it }
         return OfflineSession(studentId, token, installationId())
     }
 
@@ -641,4 +680,15 @@ class OfflinePackageBridgeService(
          */
         private const val PACKAGE_RESERVATION_HEADROOM_BYTES: Long = 128L * 1024 * 1024
     }
+}
+
+
+/** Offline follow-up (reqs. 13 + 22): swaps a web access token for an access-only native session. */
+fun interface NativeSessionExchange {
+    /**
+     * Returns the exchanged session, or null when the exchange is unavailable,
+     * refused, or inside a backoff window — the caller falls back to the
+     * raw-token ephemeral path.
+     */
+    fun exchange(webAccessToken: String, installationId: String): com.cms.student.security.OfflineSession?
 }

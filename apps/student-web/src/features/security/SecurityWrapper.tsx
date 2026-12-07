@@ -10,7 +10,9 @@ export function SecurityWrapper({ children }: { children: React.ReactNode }) {
 
   useContentProtection({
     studentName: user?.fullName || '',
-    studentPhone: user?.phone || '',
+    // Offline follow-up (req. 19): the watermark identity is the student NUMBER —
+    // «غير متوفر» when unset — never the phone number.
+    studentIdentity: user?.studentNumber || 'غير متوفر',
     antiCopy: true,
     devToolsDetection: true,
     watermark: true,

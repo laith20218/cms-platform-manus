@@ -126,6 +126,87 @@ public class JwtTokenService : ITokenService
         Guid sessionId,
         string installationId,
         int tokenVersion)
+        => BuildBearerToken(userId, subject, role, sessionId, installationId, tokenVersion, TimeSpan.FromMinutes(AccessLifetimeMinutes));
+
+    /// <summary>
+    /// Native session exchange (Owner decision, offline follow-up): the ACCESS-ONLY
+    /// native-session token. Identical claim shape to <see cref="GenerateAccessToken"/>
+    /// (the session-validation middleware treats it like any other bearer token),
+    /// but the lifetime is the dedicated native one — 24 hours by default
+    /// (<c>Jwt:NativeSessionExpiryHours</c>, clamped 1–48; see <see cref="NativeSessionPolicy"/>).
+    /// No refresh token is ever issued for this session: renewal is a fresh exchange.
+    /// </summary>
+    public string GenerateNativeSessionToken(
+        Guid userId,
+        string subject,
+        string role,
+        Guid sessionId,
+        string installationId,
+        int tokenVersion)
+        => BuildBearerToken(userId, subject, role, sessionId, installationId, tokenVersion, TimeSpan.FromHours(NativeSessionPolicy.Hours(_configuration)));
+
+    public bool ValidateToken(string token)
+    {
+        try
+        {
+            var tokenHandler = new JwtSecurityTokenHandler();
+            tokenHandler.ValidateToken(token, BuildValidationParameters(), out _);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Native session exchange: the VALIDATED identity (sub/sid/tv/installation) of a
+    /// bearer token, or null when invalid/expired. Runs the same validation as
+    /// <see cref="ValidateToken"/> and reads the claims from the validated principal —
+    /// never from an unverified parse.
+    /// </summary>
+    public ValidatedTokenIdentity? ValidateIdentity(string token)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(token)) return null;
+            var tokenHandler = new JwtSecurityTokenHandler
+            {
+                // Match the API's bearer configuration (MapInboundClaims = false):
+                // claims are read under their RAW JWT names (sub/sid/tv/installation_id),
+                // never under the legacy inbound mappings.
+                MapInboundClaims = false
+            };
+            var principal = tokenHandler.ValidateToken(token, BuildValidationParameters(), out _);
+            var subject = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value?.Trim();
+            var sid = principal.FindFirst("sid")?.Value?.Trim();
+            var tv = principal.FindFirst("tv")?.Value?.Trim();
+            var installation = principal.FindFirst("installation_id")?.Value?.Trim();
+            if (subject is not { Length: > 0 } || !Guid.TryParse(subject, out _)) return null;
+            if (!Guid.TryParse(sid, out var sessionId)) return null;
+            if (!int.TryParse(tv, out var tokenVersion)) return null;
+            if (string.IsNullOrEmpty(installation)) return null;
+            return new ValidatedTokenIdentity(subject, sessionId, tokenVersion, installation);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Configured web access-token lifetime (1–60 minutes, default 15).</summary>
+    private int AccessLifetimeMinutes => int.TryParse(_configuration["Jwt:AccessTokenExpiryMinutes"], out var configuredMinutes)
+        ? Math.Clamp(configuredMinutes, 1, 60)
+        : 15;
+
+    private string BuildBearerToken(
+        Guid userId,
+        string subject,
+        string role,
+        Guid sessionId,
+        string installationId,
+        int tokenVersion,
+        TimeSpan lifetime)
     {
         var claims = new List<Claim>
         {
@@ -149,45 +230,28 @@ public class JwtTokenService : ITokenService
 
         var issuer = _configuration["Jwt:Issuer"] ?? throw new InvalidOperationException("JWT issuer not configured");
         var audience = _configuration["Jwt:Audience"] ?? throw new InvalidOperationException("JWT audience not configured");
-        var lifetime = int.TryParse(_configuration["Jwt:AccessTokenExpiryMinutes"], out var configuredMinutes)
-            ? Math.Clamp(configuredMinutes, 1, 60)
-            : 15;
         var token = new JwtSecurityToken(
             issuer: issuer,
             audience: audience,
             claims: claims,
-            expires: DateTime.UtcNow.AddMinutes(lifetime),
+            expires: DateTime.UtcNow.Add(lifetime),
             signingCredentials: new SigningCredentials(_signingKey, SecurityAlgorithms.HmacSha256)
         );
 
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
 
-    public bool ValidateToken(string token)
+    private TokenValidationParameters BuildValidationParameters() => new()
     {
-        try
-        {
-            var tokenHandler = new JwtSecurityTokenHandler();
-            var validationParameters = new TokenValidationParameters
-            {
-                ValidateIssuer = true,
-                ValidateAudience = true,
-                ValidateLifetime = true,
-                ValidateIssuerSigningKey = true,
-                ValidIssuer = _configuration["Jwt:Issuer"],
-                ValidAudience = _configuration["Jwt:Audience"],
-                IssuerSigningKey = _signingKey,
-                ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
-                ClockSkew = TimeSpan.Zero
-            };
-
-            tokenHandler.ValidateToken(token, validationParameters, out _);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = _configuration["Jwt:Issuer"],
+        ValidAudience = _configuration["Jwt:Audience"],
+        IssuerSigningKey = _signingKey,
+        ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
+        ClockSkew = TimeSpan.Zero
+    };
 
 }

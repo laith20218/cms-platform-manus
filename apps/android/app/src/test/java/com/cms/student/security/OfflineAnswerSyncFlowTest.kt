@@ -478,6 +478,7 @@ class OfflineAnswerSyncFlowTest {
 
         override fun invalidate(packageId: UUID, userId: UUID, installationId: String) { records.remove(packageId) }
         override fun wipeAll() { records.clear() }
+        override fun totalBytes(): Long = 0L
     }
 
     private fun answer(

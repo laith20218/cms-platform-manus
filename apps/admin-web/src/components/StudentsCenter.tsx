@@ -118,6 +118,9 @@ type StudentRecord = {
   // P1-01: avatar + gender for profile editing
   avatarUrl?: string | null;
   gender?: string | null;
+  // Offline follow-up (req. 19): institutional student number — the watermark
+  // identity (nullable; «غير متوفر» when unset).
+  studentNumber?: string | null;
   // PR-6 — soft-delete flag (list rows under ?status=archived, contract E).
   archived?: boolean;
 };
@@ -247,7 +250,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
   const [confirmUnban, setConfirmUnban] = useState<StudentRecord | null>(null);
   // P1-01: edit profile state
   const [editStudent, setEditStudent] = useState<StudentRecord | null>(null);
-  const [editForm, setEditForm] = useState({ fullName: '', gender: '' });
+  const [editForm, setEditForm] = useState({ fullName: '', gender: '', studentNumber: '' });
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   // P1-11: student sessions list
@@ -294,7 +297,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
   const [studentProgressLoading, setStudentProgressLoading] = useState(false);
   // ITEM-3-STUDENT-CREATE: create-student modal state (kept separate from filter state)
   const [createOpen, setCreateOpen] = useState(false);
-  const [createForm, setCreateForm] = useState({ fullName: '', phone: '', password: '', gender: '', email: '' });
+  const [createForm, setCreateForm] = useState({ fullName: '', phone: '', password: '', gender: '', email: '', studentNumber: '' });
   const [createUniversityId, setCreateUniversityId] = useState('');
   const [createCollegeId, setCreateCollegeId] = useState('');
   const [createYearId, setCreateYearId] = useState('');
@@ -745,10 +748,16 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
       await apiRequest(`/api/v1/admin/students/${editStudent.id}`, token, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fullName: editForm.fullName.trim(), gender: editForm.gender || null }),
+        // Offline follow-up (req. 19): the institutional student number rides the
+        // same PUT — an EMPTY string clears it, a value sets it (trimmed, ≤32 chars).
+        body: JSON.stringify({
+          fullName: editForm.fullName.trim(),
+          gender: editForm.gender || null,
+          studentNumber: editForm.studentNumber.trim(),
+        }),
       });
       onNotice(t(locale, 'students.toasts.profileUpdated'));
-      setStudents(prev => prev.map(s => s.id === editStudent.id ? { ...s, fullName: editForm.fullName.trim(), gender: editForm.gender || null } : s));
+      setStudents(prev => prev.map(s => s.id === editStudent.id ? { ...s, fullName: editForm.fullName.trim(), gender: editForm.gender || null, studentNumber: editForm.studentNumber.trim() || null } : s));
       setEditStudent(null);
       setAvatarPreview(null);
     } catch (err: unknown) {
@@ -807,7 +816,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
 
   // ITEM-3-STUDENT-CREATE: open the modal with a fresh form (does not touch filter state)
   const openCreate = () => {
-    setCreateForm({ fullName: '', phone: '', password: '', gender: '', email: '' });
+    setCreateForm({ fullName: '', phone: '', password: '', gender: '', email: '', studentNumber: '' });
     setCreateUniversityId('');
     setCreateCollegeId('');
     setCreateYearId('');
@@ -850,6 +859,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
           academicYearId: createYearId,
           gender: createForm.gender || undefined,
           email: createForm.email.trim() || undefined,
+          studentNumber: createForm.studentNumber.trim() || undefined,
         }),
       });
       onNotice(t(locale, 'students.toasts.studentCreated'));
@@ -1069,7 +1079,7 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
                                   key: 'edit',
                                   label: t(locale, 'students.common.editProfile'),
                                   icon: <Pencil className="w-4 h-4" />,
-                                  onSelect: () => { setEditStudent(student); setEditForm({ fullName: student.fullName, gender: student.gender ?? '' }); },
+                                  onSelect: () => { setEditStudent(student); setEditForm({ fullName: student.fullName, gender: student.gender ?? '', studentNumber: student.studentNumber ?? '' }); },
                                 }]
                               : []),
                             ...(can('btn:students.ban') && active
@@ -2215,6 +2225,22 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
                   />
                 </label>
               </div>
+              {/* Offline follow-up (req. 19): institutional student number — the watermark
+                  identity. Empty = unset (watermarks show «غير متوفر»); max 32 chars. */}
+              <div>
+                <label className="block">
+                  <span className="block text-xs font-medium mb-1" style={{ color: 'var(--cms-text-soft)' }}>{t(locale, 'students.editModal.studentNumber')}</span>
+                  <input
+                    value={editForm.studentNumber}
+                    maxLength={32}
+                    onChange={(e) => setEditForm({ ...editForm, studentNumber: e.target.value })}
+                    placeholder={t(locale, 'students.editModal.studentNumberPlaceholder')}
+                    className="w-full px-3 py-2 rounded-lg border text-sm"
+                    style={{ borderColor: 'var(--cms-line-strong)', background: 'var(--cms-surface)', color: 'var(--cms-text)' }}
+                    data-testid="student-edit-number"
+                  />
+                </label>
+              </div>
               <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-2" style={{ borderColor: 'var(--cms-line)' }}>
                 <button type="button" onClick={() => { setEditStudent(null); setAvatarPreview(null); }} disabled={busy} className="px-4 py-2 rounded-lg border text-sm font-medium" style={{ borderColor: 'var(--cms-line-strong)', color: 'var(--cms-text-soft)', background: 'var(--cms-surface)' }}>
                   {t(locale, 'students.common.cancel')}
@@ -2476,6 +2502,24 @@ export function StudentsCenter({ token, isArabic, onError, onNotice }: Props) {
                     />
                   </label>
                 </div>
+              </div>
+              {/* Offline follow-up (req. 19): optional institutional student number —
+                  the watermark identity; blank = unset («غير متوفر» in watermarks). */}
+              <div>
+                <label className="block">
+                  <span className="block text-xs font-medium mb-1" style={{ color: 'var(--cms-text-soft)' }}>
+                    {t(locale, 'students.createModal.studentNumberOptional')}
+                  </span>
+                  <input
+                    value={createForm.studentNumber}
+                    maxLength={32}
+                    onChange={(e) => setCreateForm({ ...createForm, studentNumber: e.target.value })}
+                    placeholder={t(locale, 'students.editModal.studentNumberPlaceholder')}
+                    className="w-full px-3 py-2 rounded-lg border text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                    style={{ borderColor: 'var(--cms-line-strong)', color: 'var(--cms-text)' }}
+                    data-testid="student-create-number"
+                  />
+                </label>
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-2" style={{ borderColor: 'var(--cms-line)' }}>
                 <button type="button" onClick={() => !createBusy && setCreateOpen(false)} disabled={createBusy} className="px-4 py-2 rounded-lg border text-sm font-medium disabled:opacity-50" style={{ borderColor: 'var(--cms-line-strong)', color: 'var(--cms-text-soft)', background: 'var(--cms-surface)' }}>

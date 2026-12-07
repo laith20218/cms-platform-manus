@@ -635,7 +635,10 @@ public class LibraryHandlers :
         student.FullName,
         student.Phone,
         DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm"),
-        "CMS"
+        "CMS",
+        // Offline follow-up (req. 19): the watermark identity is the STUDENT NUMBER,
+        // not the phone. Null → clients render «غير متوفر».
+        student.StudentNumber
     );
 
     private static SubscriptionContentScope RequiredContentScope(LibraryFileType type) => type is LibraryFileType.Video or LibraryFileType.Audio

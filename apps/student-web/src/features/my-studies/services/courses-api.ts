@@ -107,6 +107,8 @@ export interface EpisodeAccess {
     studentPhone: string;
     timestamp: string;
     siteName: string;
+    /** Offline follow-up (req. 19): the rendered watermark is name + student number — never the phone. */
+    studentNumber?: string | null;
   };
 }
 

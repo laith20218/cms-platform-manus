@@ -79,7 +79,17 @@ class ShellActivity : AppCompatActivity() {
                 tokenSeal = (application as CmsApplication).webTokenSeal(),
                 // Phase P (containment): the web session ended inside THIS shell —
                 // the offline stores wipe per the Phase P policy.
-                webSessionEnd = (application as CmsApplication).webSessionEndApi()
+                webSessionEnd = (application as CmsApplication).webSessionEndApi(),
+                // Offline follow-up (Owner decision, req. 25): truthful per-type
+                // storage totals (media / episodes / packages) + the shared 10 GiB
+                // cap for the offline panel's storage summary.
+                storageSummary = { (application as CmsApplication).offlineStorageSummaryJson() },
+                // Offline follow-up (reqs. 13 + 22): a web access token in the
+                // ensureLocal hints is exchanged (once, with backoff) for the
+                // access-only 24-hour native session before the media download.
+                ensureNativeSession = { webToken ->
+                    (application as CmsApplication).exchangeNativeSession(webToken)
+                }
             )
         )
 

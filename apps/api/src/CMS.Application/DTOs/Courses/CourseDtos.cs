@@ -70,11 +70,17 @@ public record EpisodeAccessDto(
     WatermarkEnvelopeDto Watermark
 );
 
+/// <summary>
+/// Offline follow-up (Owner decision, req. 19): same contract as the library
+/// WatermarkDto — the rendered identity is name + STUDENT NUMBER («غير متوفر»
+/// fallback when null), never the phone number.
+/// </summary>
 public record WatermarkEnvelopeDto(
     string StudentName,
     string StudentPhone,
     string Timestamp,
-    string SiteName
+    string SiteName,
+    string? StudentNumber = null
 );
 
 // ===== Admin: single-PUT upload (Hotfix 10.8f — multipart abandoned) =====

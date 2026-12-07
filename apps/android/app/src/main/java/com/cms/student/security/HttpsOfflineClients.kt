@@ -88,6 +88,33 @@ class HttpsOfflinePackageClient(
     private val pinnedSocketFactory = OfflineCertificatePinning.socketFactoryIfPinned(certificatePins)
 
     /** Login establishes an in-memory OfflineSession; neither password nor refresh token is persisted here. */
+    /**
+     * Offline follow-up (Owner decisions, reqs. 13 + 22) — native session exchange:
+     * swaps a SHORT-LIVED web access token (JWT) for an ACCESS-ONLY native session
+     * bound to the same student + installation (POST auth/native-exchange), with
+     * the approved 24-hour lifetime.
+     *
+     * Security shape:
+     *  - The web token is used ONCE, server-side, and never stored on this side;
+     *    the response carries NO refresh token, so no long-lived web credential
+     *    ever persists inside Kotlin.
+     *  - Renewal = a fresh exchange with a FRESH web access token; reuse the
+     *    session until it expires — never re-exchange on every request.
+     *  - Expiry of this session does NOT lock saved offline content — it only
+     *    gates NEW downloads/opens-while-online (the durable offline policy).
+     *  - Tokens are never logged and never returned to JavaScript.
+     */
+    fun exchangeNativeSession(webAccessToken: String, installationId: String): OfflineExchangeSession {
+        require(webAccessToken.isNotBlank() && installationId.isNotBlank()) { "Exchange inputs are required" }
+        val body = JsonObject().apply { addProperty("webAccessToken", webAccessToken) }
+        val response = unauthenticatedRequest("POST", "auth/native-exchange", gson.toJson(body), OfflineRequestHeaders.installation(installationId))
+        return OfflineExchangeSession(
+            accessToken = response.requiredString("accessToken"),
+            studentId = UUID.fromString(response.requiredString("studentId")),
+            expiresInSeconds = response.get("expiresIn")?.takeUnless { it.isJsonNull }?.asInt ?: 86_400
+        )
+    }
+
     fun login(phone: String, password: String, installationId: String, deviceName: String?): OfflineLoginResult {
         require(phone.isNotBlank() && password.isNotBlank() && installationId.isNotBlank()) { "Login inputs are required" }
         val body = JsonObject().apply {
@@ -190,7 +217,10 @@ class HttpsOfflinePackageClient(
             status = response.requiredString("status"),
             expiresAt = Instant.parse(response.requiredString("expiresAt")),
             revokedAt = response.get("revokedAt")?.takeUnless { it.isJsonNull }?.asString?.let(Instant::parse),
-            confirmedAt = Instant.parse(response.requiredString("confirmedAt"))
+            confirmedAt = Instant.parse(response.requiredString("confirmedAt")),
+            // Offline follow-up (req. 17): the authoritative revocation source —
+            // "student" | "admin" | null (absent on older APIs = unknown, never admin).
+            revocationSource = response.get("revocationSource")?.takeUnless { it.isJsonNull }?.asString
         )
     }
 

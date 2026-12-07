@@ -109,46 +109,47 @@ class NativeSessionManagerTest {
         assertNotNull(store.persisted)
     }
 
-    // ===== Batch 4: the onTokensCleared hook must fire on EVERY token wipe =====
-    // (CmsApplication wires it to the media cache wipe — owner lock 3: logout /
-    // auth-reject wipes all encrypted media files + index immediately.)
+    // ===== Offline follow-up (req. 14): the hook carries the CLEAR CAUSE =====
+    // (CmsApplication wipes the media cache ONLY on LOGGED_OUT — an auth
+    // rejection keeps offline content and pending answers per the durable
+    // offline policy; only the tokens die.)
 
     @Test
-    fun `logout fires the token-cleared hook exactly once`() {
+    fun `logout fires the hook once with the LOGGED_OUT cause`() {
         val store = FakeTokenStore().apply { persisted = storedSession() }
-        var wipeCalls = 0
-        val manager = NativeSessionManager(store) { wipeCalls++ }
+        val causes = mutableListOf<NativeSessionManager.TokensClearedCause>()
+        val manager = NativeSessionManager(store) { causes.add(it) }
         manager.onLoggedOut()
         assertNull(store.persisted)
-        assertEquals(1, wipeCalls)
+        assertEquals(listOf(NativeSessionManager.TokensClearedCause.LOGGED_OUT), causes)
     }
 
     @Test
-    fun `auth rejection fires the token-cleared hook`() {
+    fun `auth rejection fires the hook with the AUTH_REJECTED cause — tokens only`() {
         val store = FakeTokenStore().apply { persisted = storedSession() }
-        var wipeCalls = 0
-        val manager = NativeSessionManager(store) { wipeCalls++ }
+        val causes = mutableListOf<NativeSessionManager.TokensClearedCause>()
+        val manager = NativeSessionManager(store) { causes.add(it) }
         manager.onAuthRejected()
         assertNull(store.persisted)
-        assertEquals(1, wipeCalls)
+        assertEquals(listOf(NativeSessionManager.TokensClearedCause.AUTH_REJECTED), causes)
     }
 
     @Test
-    fun `a refresh-401 during restore fires the token-cleared hook`() {
+    fun `a refresh-401 during restore fires the AUTH_REJECTED cause`() {
         val store = FakeTokenStore().apply { persisted = storedSession() }
-        var wipeCalls = 0
-        val manager = NativeSessionManager(store) { wipeCalls++ }
+        val causes = mutableListOf<NativeSessionManager.TokensClearedCause>()
+        val manager = NativeSessionManager(store) { causes.add(it) }
         val result = manager.restore { throw OfflineTransportException(401, "refresh rejected") }
         assertEquals(NativeSessionManager.RestoreResult.AuthRejected, result)
         assertNull(store.persisted)
-        assertEquals(1, wipeCalls)
+        assertEquals(listOf(NativeSessionManager.TokensClearedCause.AUTH_REJECTED), causes)
     }
 
     @Test
     fun `successful logins and rotations never fire the wipe hook`() {
         val store = FakeTokenStore()
         var wipeCalls = 0
-        val manager = NativeSessionManager(store) { wipeCalls++ }
+        val manager = NativeSessionManager(store) { _ -> wipeCalls++ }
         manager.onLoginSucceeded(storedSession())
         manager.restore { storedSession(access = "rotated") }
         assertEquals(0, wipeCalls)

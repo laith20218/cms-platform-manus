@@ -59,6 +59,8 @@ class CmsApplication : Application() {
          * the repo or the APK.
          */
         const val offlineEnabled = BuildConfig.OFFLINE_TRUSTED_CLIENT_IMPLEMENTED
+        /** Notices ring bound — the panel renders at most a handful. */
+        const val MAX_ADMIN_REVOCATION_NOTICES = 20
     }
 
     private lateinit var installationId: String
@@ -68,7 +70,14 @@ class CmsApplication : Application() {
     private val installationIdProvider by lazy { InstallationIdProvider(EncryptedInstallationIdStore(this)) }
     /** Batch 2: native login tokens (access + refresh) encrypted at rest, never plaintext, never logged. */
     private val tokenStore: TokenStore by lazy { EncryptedTokenStore(this) }
-    private val sessionManager by lazy { NativeSessionManager(tokenStore) { mediaCacheService.wipe() } }
+    // Offline follow-up (req. 14): an auth rejection (401/expired native session)
+    // wipes the TOKENS only — the media cache (and every other offline store)
+    // survives per the durable offline policy; only an explicit LOGOUT wipes it.
+    private val sessionManager by lazy {
+        NativeSessionManager(tokenStore) { cause ->
+            if (cause == NativeSessionManager.TokensClearedCause.LOGGED_OUT) mediaCacheService.wipe()
+        }
+    }
     @Volatile private var sessionVerifiedThisProcess = false
     /**
      * D-PIN (debt closure, 2026-11-24): the SPKI pin set parsed ONCE for every
@@ -164,12 +173,20 @@ class CmsApplication : Application() {
         wipeOfflineStoresForNativeSessionDeath()
     }
 
-    /** A 401 from any offline/API client means the stored tokens are dead; wipe them too. */
+    /**
+     * A 401 from any offline/API client means the stored tokens are dead — wipe the
+     * TOKENS only. Offline follow-up (Owner decision, req. 14): a dead/expired
+     * native session alone must NOT delete saved offline content or pending
+     * answers — they stay usable per their own validity policy (stored entitlement
+     * expiry, package expiresAt, trusted clock) until an explicit student-confirmed
+     * logout or a server-confirmed administrator revocation. The student re-logs-in
+     * (or re-exchanges) to renew NEW downloads/sync; the full wipe stays on the
+     * logout/device-revoke path only.
+     */
     fun onNativeAuthRejected() {
         activeSession = null
         sessionVerifiedThisProcess = false
         sessionManager.onAuthRejected()
-        wipeOfflineStoresForNativeSessionDeath()
     }
 
     /**
@@ -223,6 +240,93 @@ class CmsApplication : Application() {
     @Volatile
     var lastWebStudentId: UUID? = null
         private set
+
+    // =====================================================================
+    // Offline follow-up (Owner decisions, reqs. 13/17/22/25)
+    // =====================================================================
+
+    /** Safe per-type storage totals surfaced through the bridge (no paths, no tokens). */
+    data class StorageSummary(
+        val mediaBytes: Long,
+        val episodeBytes: Long,
+        val packageBytes: Long,
+        val capBytes: Long
+    )
+
+    /**
+     * Total offline-content bytes on this installation: library media + chunked
+     * course episodes + stored question packages. Read-only aggregation, safe from
+     * any thread; each store computes its own total (legacy packages count by
+     * their real at-rest bytes — never faked as zero).
+     */
+    fun totalOfflineBytes(): Long = offlineStorageSummary().let {
+        it.mediaBytes + it.episodeBytes + it.packageBytes
+    }
+
+    /** Per-type offline byte totals for the truthful storage summary surface. */
+    fun offlineStorageSummary(): StorageSummary = StorageSummary(
+        mediaBytes = runCatching { mediaCache().catalogEntries().sumOf { it.bytes } }.getOrDefault(0L),
+        episodeBytes = runCatching { courseChunkStore.listMetas().sumOf { it.totalBytes } }.getOrDefault(0L),
+        packageBytes = runCatching { offlinePackageStore.totalBytes() }.getOrDefault(0L),
+        capBytes = com.cms.student.media.CachePolicy.MAX_CACHE_BYTES
+    )
+
+    /** The bridge-facing JSON form of [offlineStorageSummary] (stable keys, numbers only). */
+    fun offlineStorageSummaryJson(): String {
+        val summary = offlineStorageSummary()
+        return com.google.gson.Gson().toJson(
+            linkedMapOf(
+                "mediaBytes" to summary.mediaBytes,
+                "episodeBytes" to summary.episodeBytes,
+                "packageBytes" to summary.packageBytes,
+                "capBytes" to summary.capBytes
+            )
+        )
+    }
+
+    /**
+     * Offline follow-up (req. 17): recent server-confirmed ADMIN revocations —
+     * bounded in-memory ring (the web panel reads them while the process lives;
+     * process death forgets, which is correct: the deletion already happened).
+     */
+    private val adminRevocationNotices =
+        java.util.concurrent.ConcurrentLinkedDeque<com.cms.student.security.AdminRevocationNotice>()
+
+    /** The recent admin-revocation notices, newest first, bounded. */
+    fun recentAdminRevocations(): List<com.cms.student.security.AdminRevocationNotice> =
+        adminRevocationNotices.toList().takeLast(MAX_ADMIN_REVOCATION_NOTICES).asReversed()
+
+    /** The native-session exchange seam (reqs. 13/22) with its backoff policy. */
+    private val nativeSessionExchangePolicy = com.cms.student.session.NativeSessionExchangePolicy()
+    private val nativeSessionExchangeLock = Any()
+
+    /**
+     * Offline follow-up (Owner decisions, reqs. 13 + 22): swaps a SHORT-LIVED web
+     * access token for the ACCESS-ONLY 24-hour native session (POST
+     * auth/native-exchange) and binds it in memory. Renewal policy: the session is
+     * REUSED until it expires — never re-exchanged on every request; after a
+     * failed exchange no further attempt for [NATIVE_EXCHANGE_BACKOFF_MS] (no retry
+     * loop). The web token is used once server-side and never stored; the exchanged
+     * access token is bound in memory only (process death re-exchanges on the next
+     * web-token bridge call — the web layer re-authenticates then). An expired
+     * session keeps saved offline content (req. 14) — it only gates new
+     * downloads/online opens.
+     */
+    fun exchangeNativeSession(webAccessToken: String): com.cms.student.security.OfflineSession? {
+        val client = apiClient ?: return null
+        synchronized(nativeSessionExchangeLock) {
+            if (!nativeSessionExchangePolicy.shouldAttempt()) return null
+        }
+        return try {
+            val exchanged = client.exchangeNativeSession(webAccessToken, installationId)
+            bindAuthenticatedStudent(exchanged.studentId, exchanged.accessToken)
+            activeSession
+        } catch (_: Exception) {
+            // 401/expiry/network: honest null — the caller falls back to the
+            // raw-token ephemeral path; the backoff window above throttles retries.
+            null
+        }
+    }
 
     /**
      * The student binding the offline exam webview resolves: the native session
@@ -591,7 +695,16 @@ class CmsApplication : Application() {
                 cache
             ),
             trustedClock = trustedClock,
-            publicKeyProvider = { OfflineKeystoreKeyManager.getOrCreatePublicKeySpki(alias) }
+            publicKeyProvider = { OfflineKeystoreKeyManager.getOrCreatePublicKeySpki(alias) },
+            // Offline follow-up (req. 17): server-confirmed ADMIN revocations — the
+            // coordinator deleted the package AND its pending answers immediately;
+            // the notice ring feeds the bridge surface the web panel reads.
+            onAdminRevocation = { notice ->
+                adminRevocationNotices.addLast(notice)
+                while (adminRevocationNotices.size > MAX_ADMIN_REVOCATION_NOTICES) {
+                    adminRevocationNotices.pollFirst()
+                }
+            }
         )
     }
 
@@ -661,6 +774,16 @@ class CmsApplication : Application() {
             // combined budget — disk-floor + combined-usage pre-gate, the shared
             // reservation ledger, and the post-persist footprint check.
             combinedUsedBytes = { offlineCombinedUsedBytes() },
+            // Offline follow-up (reqs. 13 + 22): when no native session is bound, a
+            // web access token riding a package download is EXCHANGED server-side
+            // for the access-only 24-hour native session (60 s backoff window,
+            // no retry loop); null keeps the raw-token ephemeral fallback.
+            nativeSessionExchange = { webToken, _ ->
+                exchangeNativeSession(webToken)
+            },
+            // Offline follow-up (req. 17): the recent server-confirmed ADMIN
+            // revocation notices (package + pending answers already deleted).
+            adminRevocationNotices = { recentAdminRevocations() },
             availableDiskBytes = { availableDeviceStorageBytes() },
             sharedQuota = offlineSharedQuotaLedger
         )

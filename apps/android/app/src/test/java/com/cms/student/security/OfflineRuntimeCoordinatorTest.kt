@@ -161,6 +161,67 @@ class OfflineRuntimeCoordinatorTest {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Offline follow-up (req. 17) — the ADMIN-revocation exception: the ONLY
+    // verdict that deletes a package AND its pending answers without student
+    // confirmation. Ordinary/student and unknown sources NEVER do.
+    // ------------------------------------------------------------------
+
+    @Test fun `a server-confirmed ADMIN revocation with pending answers deletes immediately and reports the notice`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 12, now))
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        fixture.active = false
+        fixture.revocationSource = "admin"
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNull("the ADMIN-revoked package is deleted immediately (no confirmation)", fixture.store.load(packageId, userId, session.installationId))
+        assertTrue("its pending answers died with it", fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
+        assertEquals(listOf(AdminRevocationNotice(packageId, 1, now)), fixture.adminRevocations)
+    }
+
+    @Test fun `an ORDINARY student-source revocation with pending answers still preserves the record`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 5, now))
+        fixture.active = false
+        fixture.revocationSource = "student"
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNotNull("an ordinary revocation keeps the record + answers for the W2 confirmation", fixture.store.load(packageId, userId, session.installationId))
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertTrue("no ADMIN notice is recorded for an ordinary revocation", fixture.adminRevocations.isEmpty())
+    }
+
+    @Test fun `an unknown revocation source with pending answers never deletes (fail closed)`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 9, now))
+        fixture.active = false
+        fixture.revocationSource = null // older API: source absent — NEVER treated as admin
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNotNull("an unknown source preserves the record + answers (fail closed)", fixture.store.load(packageId, userId, session.installationId))
+        assertEquals(1, fixture.store.pendingAnswers(packageId, userId, session.installationId).size)
+        assertTrue(fixture.adminRevocations.isEmpty())
+    }
+
+    @Test fun `an unreachable status verdict never deletes anything and never reports an admin revocation`() {
+        val fixture = Fixture(active = true)
+        assertEquals(packageId, fixture.coordinator.download(session, subjectId))
+        assertNotNull(fixture.coordinator.openOnline(session, packageId, subjectId))
+        assertTrue(fixture.coordinator.captureAnswer(session, packageId, questionId, optionId, 6, now))
+        fixture.statusFailure = true
+
+        assertFalse(fixture.coordinator.refreshStatus(session, packageId))
+        assertNotNull("no server verdict — no deletion, ever", fixture.store.load(packageId, userId, session.installationId))
+        assertTrue(fixture.adminRevocations.isEmpty())
+    }
+
     @Test fun `a server-confirmed revocation with zero pending answers invalidates immediately`() {
         // No pending answers → no destructive warning → the empty record is junk
         // and goes exactly as before (no preservation of an empty record).
@@ -507,6 +568,10 @@ class OfflineRuntimeCoordinatorTest {
         var statusFailure = false
         var statusRejectAuth = false
         var downloadCalls = 0
+        /** Offline follow-up (req. 17): the revocation source the fake status API reports. */
+        var revocationSource: String? = null
+        /** Offline follow-up (req. 17): server-confirmed ADMIN revocation notices. */
+        val adminRevocations = mutableListOf<AdminRevocationNotice>()
         val store = InMemoryStore()
         val syncRequests = mutableListOf<OfflineSyncRequest>()
         private val cache = CachedOfflineRevocationStatusProvider()
@@ -531,7 +596,7 @@ class OfflineRuntimeCoordinatorTest {
         private val statusApi = OfflinePackageStatusApi { id, _ ->
             if (statusFailure) throw OfflineTransportException(message = "network unavailable")
             if (statusRejectAuth) throw OfflineTransportException(401, message = "unauthorized")
-            OfflinePackageStatus(id, if (this.active) "active" else "revoked", now.plusSeconds(600), if (this.active) null else now, now)
+            OfflinePackageStatus(id, if (this.active) "active" else "revoked", now.plusSeconds(600), if (this.active) null else now, now, revocationSource)
         }
         private val decryptor = IOfflinePackageDecryptor { _, _, _, _, _ -> plaintext().toByteArray(StandardCharsets.UTF_8) }
         val coordinator = OfflineRuntimeCoordinator(
@@ -543,7 +608,9 @@ class OfflineRuntimeCoordinatorTest {
             revocationCache = cache,
             revocationRefresher = OfflineRevocationRefresher(statusApi, cache),
             trustedClock = trustedClock,
-            publicKeyProvider = { "test-device-public-key" }
+            publicKeyProvider = { "test-device-public-key" },
+            // Offline follow-up (req. 17): the notices seam under test.
+            onAdminRevocation = { notice -> adminRevocations.add(notice) }
         )
     }
 
@@ -618,6 +685,7 @@ class OfflineRuntimeCoordinatorTest {
             wipeAllCalls++
             records.clear()
         }
+        override fun totalBytes(): Long = 0L
 
         var wipeAllCalls = 0
             private set

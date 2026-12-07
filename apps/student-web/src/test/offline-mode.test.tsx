@@ -152,7 +152,9 @@ describe('OfflinePanel', () => {
     // The size label lives inside the row; the storage meter shows the same total,
     // so the query is scoped to the row (Wave 3 added the used/5 GiB meter).
     expect(within(row).getByText(/4 ك\.ب/)).toBeInTheDocument();
-    expect(screen.getByTestId('offline-panel-meter-value')).toHaveTextContent('من 5.00 ج.ب');
+    // Offline follow-up: the honest fallback meter on old shells mirrors the
+    // native 10 GiB shared cap (the summary surface is absent in this stub).
+    expect(screen.getByTestId('offline-panel-meter-value')).toHaveTextContent('من 10.00 ج.ب');
     expect(screen.getByTestId('offline-panel-uncacheable-note')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /فتح ملف القلب/ }));

@@ -120,11 +120,18 @@ public record FileAccessDto(
     WatermarkDto Watermark
 );
 
+/// <summary>
+/// Offline follow-up (Owner decision, req. 19): the rendered watermark identity is the
+/// student's NAME + STUDENT NUMBER — never the phone number. StudentPhone stays on the
+/// DTO for old-client compatibility only; new UIs must not render it. A null
+/// StudentNumber renders as «غير متوفر» client-side — never blank, never the phone.
+/// </summary>
 public record WatermarkDto(
     string StudentName,
     string StudentPhone,
     string Timestamp,
-    string SiteName
+    string SiteName,
+    string? StudentNumber = null
 );
 
 // ===== View Recording =====

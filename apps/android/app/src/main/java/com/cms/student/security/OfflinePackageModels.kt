@@ -245,12 +245,38 @@ data class OfflineTokenPair(
         "OfflineTokenPair(accessToken=<redacted>, refreshToken=<redacted>)"
 }
 
+/**
+ * Offline follow-up (Owner decisions, reqs. 13 + 22) — the ACCESS-ONLY native
+ * session issued by POST auth/native-exchange. Carries no refresh token:
+ * renewal is a fresh exchange with a fresh web access token. The 24-hour
+ * lifetime is server-authoritative; expiry gates NEW downloads/online opens
+ * only — saved offline content stays usable (the durable offline policy).
+ * Tokens must never leak into logs, crash reports, or error messages.
+ */
+data class OfflineExchangeSession(
+    val accessToken: String,
+    val studentId: UUID,
+    val expiresInSeconds: Int
+) {
+    override fun toString(): String =
+        "OfflineExchangeSession(studentId=$studentId, accessToken=<redacted>, expiresInSeconds=$expiresInSeconds)"
+}
+
 data class OfflinePackageStatus(
     val packageId: UUID,
     val status: String,
     val expiresAt: Instant,
     val revokedAt: Instant?,
-    val confirmedAt: Instant
+    val confirmedAt: Instant,
+    /**
+     * Offline follow-up (Owner decision, req. 17): WHO revoked the package —
+     * "student" (ordinary revocation: the student-confirmation flow applies) or
+     * "admin" (an administrator-originated revocation: the ONLY verdict that
+     * authorizes immediate lock+delete of the package AND its pending answers
+     * without waiting for student confirmation). Null until revoked; an absent
+     * field (older API) is treated as unknown and NEVER as an admin verdict.
+     */
+    val revocationSource: String? = null
 )
 
 /** Persisted only inside the authenticated, installation-bound encrypted file store. */
@@ -282,6 +308,13 @@ data class StoredOfflinePackage(
 interface IOfflinePackageStore {
     fun saveEnvelope(envelope: OfflinePackageEnvelope, userId: UUID, installationId: String)
     fun load(packageId: UUID, userId: UUID, installationId: String): StoredOfflinePackage?
+
+    /**
+     * Offline follow-up (req. 25): total at-rest bytes of the store directory
+     * (all users, all packages) for the SHARED 10 GiB offline quota and the
+     * truthful per-type storage summary. Read-only; never throws.
+     */
+    fun totalBytes(): Long
 
     /**
      * Every persisted package bound to `userId` + `installationId`, newest first

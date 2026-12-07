@@ -163,7 +163,7 @@ public class VerifyOtpCommandHandler : IRequestHandler<VerifyOtpCommand, AuthRes
         phone.StartsWith("09") ? "+963" + phone[1..] :
         phone.StartsWith("9") ? "+963" + phone : phone;
 
-    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, null, null);
+    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, s.StudentNumber, null, null);
 }
 
 /// <summary>
@@ -299,7 +299,7 @@ public class LoginCommandHandler : IRequestHandler<LoginCommand, AuthResponse>
         phone.StartsWith("09") ? "+963" + phone[1..] :
         phone.StartsWith("9") ? "+963" + phone : phone;
 
-    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, null, null);
+    private static UserDto MapToUserDto(Student s) => new(s.Id, s.Phone, s.FullName, "student", s.AvatarUrl, s.StudentNumber, null, null);
 }
 
 /// <summary>
@@ -486,5 +486,79 @@ public class ChangePasswordCommandHandler : IRequestHandler<ChangePasswordComman
         await _sessionService.RevokeAllForUserAsync(student.Id, "password_change", ct);
         await _audit.LogSecurityEventAsync(student.Id, null, SecurityEventType.PasswordChanged, SecuritySeverity.Warning, "credential_change=completed", ct: ct);
         return Unit.Value;
+    }
+}
+
+// ===== Native Session Exchange (Owner decision, offline follow-up) =====
+
+/// <summary>
+/// Native session exchange: validates the web access token server-side (the SAME
+/// signature/issuer/audience/lifetime validation the API's bearer authentication
+/// runs, plus a live-session check against the server-side session registry) and
+/// issues an ACCESS-ONLY native session bound to the same student + installation
+/// with the approved 24-hour lifetime (Jwt:NativeSessionExpiryHours, default 24).
+/// No refresh token is issued — the native side renews by re-running the exchange
+/// with a fresh web access token, so a long-lived web credential never persists
+/// inside Kotlin and never crosses the JavaScript bridge back to the web layer.
+/// </summary>
+public class NativeSessionExchangeCommandHandler : IRequestHandler<NativeSessionExchangeCommand, NativeSessionResponse>
+{
+    private readonly ISessionService _sessionService;
+    private readonly ITokenService _tokenService;
+    private readonly IStudentRepository _students;
+    private readonly Microsoft.Extensions.Configuration.IConfiguration _configuration;
+
+    public NativeSessionExchangeCommandHandler(
+        ISessionService sessionService,
+        ITokenService tokenService,
+        IStudentRepository students,
+        Microsoft.Extensions.Configuration.IConfiguration configuration)
+    {
+        _sessionService = sessionService;
+        _tokenService = tokenService;
+        _students = students;
+        _configuration = configuration;
+    }
+
+    public async Task<NativeSessionResponse> Handle(NativeSessionExchangeCommand request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.WebAccessToken) || string.IsNullOrWhiteSpace(request.InstallationId))
+            throw new UnauthorizedAccessException("بيانات تبادل الجلسة غير مكتملة");
+
+        // Stateless, NON-consuming validation of the web access token — the caller's
+        // web session stays intact. ValidateIdentity reads the claims from a VALIDATED
+        // principal (never an unverified parse) and requires the student session claims.
+        var identity = _tokenService.ValidateIdentity(request.WebAccessToken)
+            ?? throw new UnauthorizedAccessException("رمز وصول الويب غير صالح أو منتهي الصلاحية");
+
+        // Keep the exchange bound to the installation that owns the validated web session.
+        if (!string.Equals(identity.InstallationId, request.InstallationId, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("رمز الويب غير مرتبط بهذا التثبيت");
+
+        // Server-side liveness of the web session the token belongs to: a revoked,
+        // expired or terminated web session must not be exchangeable.
+        if (!await _sessionService.IsActiveAsync(identity.SessionId, identity.TokenVersion, identity.InstallationId, ct))
+            throw new UnauthorizedAccessException("جلسة الويب غير صالبة أو منتهية أو ملغاة");
+
+        var studentId = Guid.Parse(identity.Subject);
+        var student = await _students.GetByIdAsync(studentId, ct);
+        if (student is null || student.IsBanned() || student.DeletedAt is not null)
+            throw new UnauthorizedAccessException("الطالب غير مؤهل للحصول على جلسة أصلية");
+
+        // Create the native session row through the SAME rules as a normal login
+        // (student device binding + installation validation enforced inside
+        // CreateAsync). The returned refresh token is discarded — the exchange
+        // is access-only by contract; that refresh token is never returned to any client.
+        var pair = await _sessionService.CreateAsync(
+            student.Id, student.Phone, Roles.Student, request.InstallationId, request.DeviceName, ct);
+
+        // The 24-hour ACCESS-ONLY native token carries the new session id, so the
+        // session-validation middleware enforces revocation exactly like any other
+        // bearer token. TokenVersion of a freshly created session is 0.
+        var accessToken = _tokenService.GenerateNativeSessionToken(
+            student.Id, student.Phone, Roles.Student, pair.SessionId, request.InstallationId, 0);
+
+        // expiresIn reports the TRUE native lifetime — never a hard-coded number.
+        return new NativeSessionResponse(accessToken, "Bearer", NativeSessionPolicy.Seconds(_configuration), student.Id);
     }
 }

@@ -377,3 +377,52 @@ describe('PR-6 StudentsCenter — deep link (?student=<id>)', () => {
     expect(document.getElementById(descriptionId!)?.textContent).toContain('طالب تجريبي');
   });
 });
+
+describe('StudentsCenter — institutional student number (offline follow-up, req. 19)', () => {
+  it('edit modal sends the student number in the PUT body (the watermark identity)', async () => {
+    renderCenter();
+    await screen.findByText('طالب تجريبي');
+
+    const rowMenu = screen.getAllByRole('button', { name: 'إجراءات طالب تجريبي' })[0];
+    fireEvent.click(rowMenu);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'تعديل الملف' }));
+
+    const numberInput = await screen.findByTestId('student-edit-number');
+    expect(numberInput).toHaveValue('');
+    fireEvent.change(numberInput, { target: { value: 'MED-2026-0147' } });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'حفظ' }));
+
+    await waitFor(() => {
+      // The component calls apiRequest(path, token, init) — the init is the THIRD arg.
+      const put = apiRequestMock.mock.calls.find(
+        (call) => typeof call[0] === 'string' && call[0] === '/api/v1/admin/students/s-1' && (call[2] as RequestInit | undefined)?.method === 'PUT',
+      );
+      expect(put).toBeDefined();
+      const body = JSON.parse((put![2] as RequestInit).body as string);
+      expect(body.studentNumber).toBe('MED-2026-0147');
+      expect(body.gender).toBeNull();
+    });
+  });
+
+  it('edit modal sends an EMPTY string to CLEAR the student number (watermark → «غير متوفر»)', async () => {
+    renderCenter();
+    await screen.findByText('طالب تجريبي');
+
+    const rowMenu = screen.getAllByRole('button', { name: 'إجراءات طالب تجريبي' })[0];
+    fireEvent.click(rowMenu);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'تعديل الملف' }));
+
+    const numberInput = await screen.findByTestId('student-edit-number');
+    fireEvent.change(numberInput, { target: { value: '' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'حفظ' }));
+
+    await waitFor(() => {
+      const put = apiRequestMock.mock.calls.find(
+        (call) => typeof call[0] === 'string' && call[0] === '/api/v1/admin/students/s-1' && (call[2] as RequestInit | undefined)?.method === 'PUT',
+      );
+      expect(put).toBeDefined();
+      expect(JSON.parse((put![2] as RequestInit).body as string).studentNumber).toBe('');
+    });
+  });
+});
