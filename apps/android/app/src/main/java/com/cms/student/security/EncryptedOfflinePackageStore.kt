@@ -131,6 +131,12 @@ class EncryptedOfflinePackageStore(
     override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> =
         load(packageId, userId, installationId)?.answers?.filterNot { it.synced } ?: emptyList()
 
+    /** Offline follow-up (req. 25): at-rest bytes of the store directory — shared quota + truthful summary. */
+    override fun totalBytes(): Long =
+        directory.listFiles { file -> file.isFile && (file.name.endsWith(".bin") || file.name.endsWith(".tmp")) }
+            ?.sumOf { it.length() }
+            ?: 0L
+
     override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) {
         val record = read(packageFile(packageId), packageId) ?: return
         if (record.userId != userId.toString() || record.installationId != installationId) return

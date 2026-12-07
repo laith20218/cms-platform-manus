@@ -36,4 +36,13 @@ interface OfflinePackageBridgeSurface {
 
     /** Opens the offline exam player for a downloaded package. */
     fun openOfflineExam(packageId: String?): String
+
+    /**
+     * Offline follow-up (Owner decision, req. 17): JSON array of recent
+     * server-confirmed ADMIN revocation notices — packages (and their pending
+     * answers) the shell already deleted after an administrator's revocation
+     * through the admin panel. The web panel renders these as the clear removal
+     * message. Safe rows only (packageId/title/occurredAt/removedPendingAnswers).
+     */
+    fun listOfflineAdminRevocations(): String
 }

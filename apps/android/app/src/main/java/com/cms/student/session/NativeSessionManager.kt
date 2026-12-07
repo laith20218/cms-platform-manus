@@ -12,14 +12,26 @@ import com.cms.student.security.OfflineTransportException
  *  - logout                 → tokens wiped
  *  - process death          → [restore] rebuilds the session from the encrypted store
  *
- * Batch 4 adds the [onTokensCleared] hook: it fires on EVERY path that wipes the
- * tokens (logout, auth rejection, refresh-401) so the encrypted media cache can
- * wipe itself in the same instant — no cached media ever outlives a dead session.
+ * Offline follow-up (Owner decision, req. 14): the [onTokensCleared] hook now carries
+ * the CAUSE — an auth rejection (401 / expired native session) wipes the TOKENS only,
+ * because an expired native session alone must not delete saved offline content or
+ * pending answers; they stay usable per their own validity policy. Only a LOGGOUT
+ * clears the media cache with the tokens (the full Phase-P store wipe rides the
+ * application's logout/device-revoke path).
  */
 class NativeSessionManager(
     private val store: TokenStore,
-    private val onTokensCleared: () -> Unit = {}
+    private val onTokensCleared: (TokensClearedCause) -> Unit = {}
 ) {
+
+    /** Why the stored tokens were cleared — drives the wipe policy of the hook. */
+    enum class TokensClearedCause {
+        /** A 401/expiry verdict: tokens dead; offline content and answers are KEPT (req. 14). */
+        AUTH_REJECTED,
+
+        /** Explicit logout: the full account-context teardown applies. */
+        LOGGED_OUT
+    }
 
     sealed interface RestoreResult {
         /** A usable session exists; [verifiedByServer] is true only when a fresh refresh succeeded. */
@@ -37,16 +49,16 @@ class NativeSessionManager(
         check(store.save(session)) { "Unable to persist native session tokens" }
     }
 
-    /** A 401 from login or any offline client means the tokens are dead — wipe them. */
+    /** A 401 from login or any offline client means the tokens are dead — wipe them (content survives, req. 14). */
     fun onAuthRejected() {
         store.clear()
-        onTokensCleared()
+        onTokensCleared(TokensClearedCause.AUTH_REJECTED)
     }
 
     /** Explicit logout wipes both tokens. */
     fun onLoggedOut() {
         store.clear()
-        onTokensCleared()
+        onTokensCleared(TokensClearedCause.LOGGED_OUT)
     }
 
     /**
@@ -64,7 +76,7 @@ class NativeSessionManager(
         } catch (error: OfflineTransportException) {
             if (error.statusCode == 401) {
                 store.clear()
-                onTokensCleared()
+                onTokensCleared(TokensClearedCause.AUTH_REJECTED)
                 RestoreResult.AuthRejected
             } else {
                 // Transient network failure: keep the stored pair and proceed with the

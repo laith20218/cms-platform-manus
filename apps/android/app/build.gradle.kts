@@ -153,10 +153,15 @@ android {
 
     defaultConfig {
         applicationId = "com.cms.student"
-        minSdk = 26
+        // Owner decision (offline follow-up, req. 1): Android 10 (API 29) is the
+        // minimum supported student device; raised from 26. Device effect: devices
+        // on Android 8/9 (API 26–28) can no longer install future builds — they keep
+        // the last compatible build; the WebView, storage and crypto paths used by
+        // the offline experience are guaranteed from API 29 upward.
+        minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Safe defaults: release pipeline may inject public configuration only; never a private key.
         // Repo default OFF; -POFFLINE_TRUSTED_CLIENT_IMPLEMENTED=true (with full public

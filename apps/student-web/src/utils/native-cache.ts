@@ -10,6 +10,11 @@
  */
 
 import { hasNativeShell } from './native-bridge';
+// Offline follow-up (reqs. 13 + 22): the page's own web access token rides the
+// ensureLocal hints so the shell can EXCHANGE it (once, server-side) for the
+// access-only 24-hour native session when none is bound. The token never comes
+// back from the bridge. session-store has no imports of its own — no cycles.
+import { readSession } from '@/services/session-store';
 
 /** Cacheable library-file kinds the native side can store and open. */
 export type NativeCacheType = 'pdf' | 'txt' | 'html' | 'image' | 'video' | 'audio';
@@ -107,7 +112,12 @@ export function nativeEnsureLocal(contentId: string, type: NativeCacheType, hint
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
   try {
-    const hintsJson = hints && (hints.title || hints.subjectId) ? JSON.stringify(hints) : undefined;
+    // Offline follow-up (reqs. 13 + 22): attach the page's web access token so the
+    // shell can exchange it for the access-only native session when none is bound.
+    // Never on the bridge answers — web→native only.
+    const webAccessToken = readSession()?.accessToken ?? undefined;
+    const merged = webAccessToken ? { ...(hints ?? {}), webAccessToken } : hints;
+    const hintsJson = merged && (merged.title || merged.subjectId || webAccessToken) ? JSON.stringify(merged) : undefined;
     const code = bridge.ensureLocal(id, type, hintsJson);
     return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {

@@ -383,14 +383,14 @@ class MediaCacheService(
                 abandon(state, contentId, CacheStatus.CANCELED)
                 return
             }
-            trimToQuota(contentId)
+            verifySharedCap(contentId)
             states.remove(contentId)
             progressBus.publish(contentId, CacheProgressBus.Phase.READY, 100)
         } catch (auth: TransportAuthorizationException) {
             fail(state, contentId, CacheProgressBus.Phase.DENIED_AUTH, CacheStatus.DENIED_AUTH)
         } catch (quota: MediaQuotaExceededException) {
-            // trimToQuota removed the fresh entry; the staged target aborted itself —
-            // a previous good object (when this was a replacement) survives.
+            // verifySharedCap removed the fresh entry; the staged target aborted itself —
+            // a previous good object (when this was a replacement) survives (no eviction).
             fail(state, contentId, CacheProgressBus.Phase.ERROR, CacheStatus.QUOTA)
         } catch (canceled: MediaDownloadCanceledException) {
             abandon(state, contentId, CacheStatus.CANCELED)
@@ -479,48 +479,34 @@ class MediaCacheService(
     }
 
     /**
-     * LRU eviction pass after a successful insert; refuses the fresh object when the
-     * cap cannot hold it. F5 remediation (H2): when a COMBINED usage seam is
-     * injected, the decision counts EVERY offline store (media + course chunks +
-     * package envelopes) against the 10 GiB budget — the media path is no longer
-     * blind to the other two stores (media stays the only EVICTABLE store:
-     * packages are never auto-deleted and course chunks keep their own trim).
+     * Shared-capacity verification (Owner decision, offline follow-up — NO automatic
+     * eviction): the mid-copy ledger guard already aborted over-cap writes
+     * ([QuotaCheckedDownloadOutput]); this is the post-write invariant. When the
+     * entry does not fit the SHARED offline budget it is the FRESH entry that is
+     * rolled back — existing content is NEVER touched to make room. The student is
+     * told to free space (the bridge's honest `quota` code); only an explicit
+     * remove/clear or a confirmed wipe deletes existing content.
      */
-    private fun trimToQuota(freshContentId: String) {
-        val protected = states.keys.toSet() + freshContentId
+    private fun verifySharedCap(freshContentId: String) {
         val combined = combinedUsedBytes()
         if (combined >= 0) {
-            // Combined-budget mode: evict LRU media until the WHOLE offline footprint
-            // fits; when media alone cannot bring it under (the other stores own the
-            // overflow), refuse the fresh object honestly.
-            if (combined <= CachePolicy.MAX_CACHE_BYTES) return
-            var overBy = combined - CachePolicy.MAX_CACHE_BYTES
-            val evictable = index.all()
-                .filter { it.contentId !in protected }
-                .sortedBy { it.lastAccessAt }
-            for (entry in evictable) {
-                if (overBy <= 0) break
-                if (index.remove(entry.contentId) != null) {
-                    fileStore.delete(entry.contentId)
-                    overBy -= entry.bytes
-                }
-            }
-            if (overBy > 0) {
+            // Combined-budget mode: the whole offline footprint (media + course
+            // chunks + package envelopes) counts against the 10 GiB budget.
+            val fresh = index.get(freshContentId)?.bytes ?: 0L
+            if (!quota.fits(combined - fresh, fresh)) {
                 index.remove(freshContentId)
                 fileStore.delete(freshContentId)
                 throw MediaQuotaExceededException()
             }
             return
         }
-        val plan = quota.planEviction(index.all(), incomingBytes = 0, protectedIds = protected)
-        if (!plan.sufficient) {
-            // The cap cannot hold even after evicting every unprotected entry — refuse the new object.
+        // Legacy (no combined seam — tests): the media index alone decides.
+        val others = index.all().filter { it.contentId != freshContentId }.sumOf { it.bytes }
+        val fresh = index.get(freshContentId)?.bytes ?: 0L
+        if (!quota.fits(others, fresh)) {
             index.remove(freshContentId)
             fileStore.delete(freshContentId)
             throw MediaQuotaExceededException()
-        }
-        plan.evictIds.forEach { evictId ->
-            if (index.remove(evictId) != null) fileStore.delete(evictId)
         }
     }
 

@@ -343,7 +343,15 @@ class OfflineCourseBridgeService(
                 states.remove(state.episodeId, state)
                 return
             }
-            trimToQuota(request.episodeId)
+            // Exact shared-cap check AFTER the meta lands (Owner decision, offline
+            // follow-up — NO automatic eviction): an over-cap episode is deleted and
+            // the state answers `error:quota`; existing episodes are NEVER evicted.
+            if (!fitsSharedCap(request.episodeId)) {
+                runCatching { chunkStore.delete(request.episodeId) }
+                state.phase = EpisodeDownloadState.Phase.ERROR
+                state.errorCode = QUOTA
+                return
+            }
             state.phase = EpisodeDownloadState.Phase.READY
             states.remove(request.episodeId)
         } catch (auth: CourseDownloadException) {
@@ -365,7 +373,7 @@ class OfflineCourseBridgeService(
                 }
             }
         } catch (quota: CourseQuotaExceededException) {
-            // trimToQuota already deleted the fresh episode — the state row tells the panel why.
+            // The guard already deleted the fresh episode — the state row tells the panel why.
             state.phase = EpisodeDownloadState.Phase.ERROR
             state.errorCode = QUOTA
         } catch (mediaQuota: MediaQuotaExceededException) {
@@ -401,23 +409,21 @@ class OfflineCourseBridgeService(
      * evictions. When the fresh episode alone busts the cap it is deleted and the
      * download refuses itself with `error:quota`.
      */
-    private fun trimToQuota(freshEpisodeId: String) {
-        val metas = runCatching { chunkStore.listMetas() }.getOrDefault(emptyList())
-        val protected = states.keys + freshEpisodeId
-        var projected = mediaBytesUsed()
-        if (projected <= CachePolicy.MAX_CACHE_BYTES) return
-        val evictable = metas
-            .filter { it.episodeId !in protected }
-            .sortedBy { parseIsoInstantOrNull(it.lastAccessAt) ?: Instant.EPOCH } // LRU first
-        for (meta in evictable) {
-            if (projected <= CachePolicy.MAX_CACHE_BYTES) break
-            runCatching { chunkStore.delete(meta.episodeId) }
-            projected -= meta.totalBytes
-        }
-        if (projected > CachePolicy.MAX_CACHE_BYTES) {
-            runCatching { chunkStore.delete(freshEpisodeId) }
-            throw CourseQuotaExceededException()
-        }
+    /**
+     * Shared-capacity check (Owner decision, offline follow-up — NO automatic
+     * eviction): the projected shared footprint (media bytes + chunked bytes,
+     * excluding the freshly published episode counted separately) vs the 10 GiB
+     * cap. The caller refuses the fresh episode with `error:quota` when false —
+     * existing content is never touched.
+     */
+    private fun fitsSharedCap(freshEpisodeId: String): Boolean {
+        val chunkedFresh = runCatching { chunkStore.readMeta(freshEpisodeId) }
+            .getOrNull()?.totalBytes ?: 0L
+        val chunkedOthers = runCatching { chunkStore.listMetas() }
+            .getOrDefault(emptyList())
+            .filter { it.episodeId != freshEpisodeId }
+            .sumOf { it.totalBytes }
+        return mediaBytesUsed() + chunkedOthers + chunkedFresh <= CachePolicy.MAX_CACHE_BYTES
     }
 
     /** F7: true when the session died after this run started (wipe generation changed or the state was cleared). */

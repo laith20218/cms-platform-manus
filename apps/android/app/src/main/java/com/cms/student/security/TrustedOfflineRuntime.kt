@@ -33,7 +33,7 @@ class OfflineRevocationRefresher(
     /** The typed refresh verdict — see the class doc for the honesty contract. */
     sealed interface Outcome {
         /** The SERVER answered: [active] is its verdict for this package right now. */
-        data class Confirmed(val active: Boolean) : Outcome
+        data class Confirmed(val active: Boolean, val revocationSource: String? = null) : Outcome
 
         /**
          * No usable server verdict: transport failure ([statusCode] == null), a rejected
@@ -81,7 +81,10 @@ class OfflineRevocationRefresher(
             status.revokedAt == null &&
             status.expiresAt.isAfter(now)
         cache.applyConfirmedStatus(packageId, if (active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED)
-        return Outcome.Confirmed(active)
+        // Offline follow-up (req. 17): the CONFIRMED verdict carries the authoritative
+        // revocation SOURCE so the coordinator can separate the immediate
+        // administrator-revocation deletion from the ordinary student-confirmation flow.
+        return Outcome.Confirmed(active, status.revocationSource)
     }
 }
 
