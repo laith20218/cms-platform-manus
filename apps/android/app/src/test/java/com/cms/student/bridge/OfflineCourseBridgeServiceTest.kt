@@ -469,7 +469,10 @@ class OfflineCourseBridgeServiceTest {
     }
 
     @Test
-    fun `eviction removes the lru chunked episode but never the fresh one`() {
+    fun `an over-cap download is refused and existing episodes are never evicted`() {
+        // Owner decision (offline follow-up): NO automatic eviction. The fresh
+        // episode is deleted, the state answers error:quota, and every previously
+        // stored episode stays intact — the student is told to free space.
         val store = FakeChunkedFileStore()
         val older = "11111111-0000-4000-8000-000000000001"
         val newer = "11111111-0000-4000-8000-000000000002"
@@ -477,20 +480,16 @@ class OfflineCourseBridgeServiceTest {
         store.publish(newer, bytes = 2000, at = now.minusSeconds(3600))
         val facade = FakeFacade()
         facade.outcome = CourseEpisodeDownloadOutcome(bytes = 500)
-        // F5 remediation (H1): mediaBytesUsed() is now the SINGLE combined usage
-        // seam (it already includes the chunk store's on-disk bytes in production
-        // — the old code added the chunk metas on top of it and double-counted).
-        // The fake models the combined footprint as 500 bytes over the cap; the
-        // trim's decrement arithmetic then exercises the LRU eviction exactly
-        // like a multi-GiB episode would.
+        // The combined footprint (media + chunks) already sits 500 bytes over the
+        // shared 10 GiB cap — the fresh download cannot fit and is refused.
         val bridge = service(facade = facade, store = store, mediaBytes = { CachePolicy.MAX_CACHE_BYTES + 500 })
         assertEquals(OfflineCourseBridgeService.QUEUED, bridge.ensureCourseEpisodeLocal(requestJson()))
-        // Combined 5 GiB + 500 > cap: the LRU (older) chunked episode goes (3000
-        // projected bytes freed); the fresh one and the newer one stay.
-        assertNull(store.readMeta(older))
+        assertEquals("${OfflineCourseBridgeService.ERROR}:quota", bridge.courseEpisodeStatus(episodeId))
+        assertNull(store.readMeta(episodeId))
+        assertNull(store.chunksOf(episodeId))
+        // BOTH pre-existing episodes remain (no LRU eviction, ever).
+        assertNotNull(store.readMeta(older))
         assertNotNull(store.readMeta(newer))
-        assertNotNull(store.readMeta(episodeId))
-        assertEquals(OfflineCourseBridgeService.READY, bridge.courseEpisodeStatus(episodeId))
     }
 
     // ------------------------------------------------------------------

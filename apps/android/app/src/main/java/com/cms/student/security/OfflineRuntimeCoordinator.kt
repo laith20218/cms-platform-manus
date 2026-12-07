@@ -30,7 +30,14 @@ class OfflineRuntimeCoordinator(
     private val revocationCache: CachedOfflineRevocationStatusProvider,
     private val revocationRefresher: OfflineRevocationRefresher,
     private val trustedClock: TrustedClock,
-    private val publicKeyProvider: () -> String
+    private val publicKeyProvider: () -> String,
+    /**
+     * Offline follow-up (req. 17): the seam through which server-confirmed ADMIN
+     * revocations are reported AFTER their package (and pending answers) were
+     * deleted — the bridge surfaces them to the web panel as the clear message.
+     * Default no-op keeps the coordinator JVM-testable in isolation.
+     */
+    private val onAdminRevocation: (AdminRevocationNotice) -> Unit = {}
 ) {
     private val gson = Gson()
 
@@ -367,12 +374,21 @@ class OfflineRuntimeCoordinator(
                 val state = if (outcome.active) RevocationStatus.ACTIVE else RevocationStatus.REVOKED
                 packageStore.updateConfirmedStatus(packageId, state, if (outcome.active) now else null, session.studentId, session.installationId)
                 if (!outcome.active) {
-                    // W2: only an answer-free record goes now — a record holding
-                    // unsynced answers stays until the student confirms deletion.
                     val pending = runCatching {
                         packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
                     }.getOrDefault(emptyList())
-                    if (pending.isEmpty()) {
+                    if (outcome.revocationSource == REVOCATION_SOURCE_ADMIN) {
+                        // Offline follow-up (Owner decision, req. 17) — the explicit
+                        // exception: a server-CONFIRMED administrator revocation deletes
+                        // the package AND its pending answers IMMEDIATELY (no student
+                        // confirmation), and the notice seam records why. ONLY this
+                        // source takes the immediate path; "student" keeps the W2
+                        // confirmation flow; unknown sources NEVER delete.
+                        packageStore.invalidate(packageId, session.studentId, session.installationId)
+                        onAdminRevocation(AdminRevocationNotice(packageId, pending.size, now))
+                    } else if (pending.isEmpty()) {
+                        // W2: only an answer-free record goes now — a record holding
+                        // unsynced answers stays until the student confirms deletion.
                         packageStore.invalidate(packageId, session.studentId, session.installationId)
                     }
                 }
@@ -524,3 +540,16 @@ class OfflineRuntimeCoordinator(
         const val MAX_SUPPORTED_CONTENT_VERSION = 2
     }
 }
+
+
+// ===== Offline follow-up (req. 17) =====
+
+/** The only revocation-source value that authorizes immediate deletion. */
+const val REVOCATION_SOURCE_ADMIN = "admin"
+
+/** One server-confirmed ADMIN revocation the coordinator acted on (package + answers deleted). */
+data class AdminRevocationNotice(
+    val packageId: UUID,
+    val removedPendingAnswers: Int,
+    val occurredAt: Instant = Instant.now()
+)

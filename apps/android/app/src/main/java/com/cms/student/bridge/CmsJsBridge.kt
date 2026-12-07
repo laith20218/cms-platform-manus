@@ -117,7 +117,21 @@ class CmsJsBridge(
     private val packageApi: OfflinePackageBridgeSurface,
     private val courseApi: OfflineCourseBridgeSurface,
     private val tokenSeal: TokenSeal,
-    private val webSessionEnd: WebSessionEndApi
+    private val webSessionEnd: WebSessionEndApi,
+    /**
+     * Offline follow-up (Owner decision, req. 25): truthful per-type storage
+     * totals (media / episodes / packages) + the shared 10 GiB cap, surfaced to
+     * the offline panel as stable JSON. Numbers only — no paths, no tokens.
+     */
+    private val storageSummary: () -> String = { EMPTY_STORAGE_SUMMARY_JSON },
+    /**
+     * Offline follow-up (Owner decisions, reqs. 13 + 22): when the page's
+     * ensureLocal hints carry a web access token and no native session is
+     * bound, the seam exchanges it server-side for an ACCESS-ONLY 24-hour
+     * native session before the media download proceeds. Never returns token
+     * material to JavaScript.
+     */
+    private val ensureNativeSession: (webAccessToken: String) -> Unit = {}
 ) {
 
     /**
@@ -153,7 +167,18 @@ class CmsJsBridge(
     fun ensureLocal(contentId: String?, type: String?, hintsJson: String?): String =
         if (isOriginAllowed()) {
             if (contentId.isNullOrBlank() || contentId.trim().length > CachePolicy.MAX_INPUT_LENGTH) CacheStatus.INVALID_ARGS
-            else guarded({ cacheApi.ensureLocal(contentId.trim(), type, hintsJson) }, CacheStatus.ERROR)
+            else guarded({
+                // Offline follow-up (reqs. 13 + 22): a web access token in the hints
+                // (optional, additive) lets the shell EXCHANGE it for an access-only
+                // 24-hour native session when none is bound — the media cache then
+                // authenticates with a native session instead of failing with
+                // denied_native_session. The token is used once, server-side.
+                hintsJson?.let { hints -> runCatching {
+                    val parsed = com.google.gson.JsonParser.parseString(hints).takeIf { it.isJsonObject }?.asJsonObject
+                    parsed?.get("webAccessToken")?.takeUnless { it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+                }?.getOrNull()?.let { webToken -> ensureNativeSession(webToken) }
+                cacheApi.ensureLocal(contentId.trim(), type, hintsJson)
+            }, CacheStatus.ERROR)
         } else CacheStatus.DENIED_ORIGIN
 
     /** Opens the in-app viewer when the entitlement policy allows it. */
@@ -229,6 +254,29 @@ class CmsJsBridge(
     fun listOfflinePackages(): String =
         if (isOriginAllowed()) guarded({ packageApi.listOfflinePackages() }, OfflinePackageBridgeService.EMPTY_LIST_JSON)
         else OfflinePackageBridgeService.EMPTY_LIST_JSON
+
+    /**
+     * Offline follow-up (req. 17): recent server-confirmed ADMIN revocation
+     * notices — packages (and their pending answers) the shell already deleted
+     * because an administrator revoked them. Safe rows only; the web panel
+     * renders the clear removal message. Empty JSON array outside the
+     * allowlisted origin.
+     */
+    @JavascriptInterface
+    fun listOfflineAdminRevocations(): String =
+        if (isOriginAllowed()) guarded({ packageApi.listOfflineAdminRevocations() }, OfflinePackageBridgeService.EMPTY_LIST_JSON)
+        else OfflinePackageBridgeService.EMPTY_LIST_JSON
+
+    /**
+     * Offline follow-up (Owner decision, req. 25) — truthful shared-storage
+     * summary for the offline panel: per-type byte totals (media files / course
+     * episodes / question packages) and the shared 10 GiB cap. Read-only
+     * aggregate numbers only — no paths, no tokens, no content metadata. Empty
+     * JSON when the origin is not allowlisted.
+     */
+    @JavascriptInterface
+    fun getOfflineStorageSummary(): String =
+        if (isOriginAllowed()) guarded({ storageSummary() }, EMPTY_STORAGE_SUMMARY_JSON) else EMPTY_STORAGE_SUMMARY_JSON
 
     /**
      * Starts (or answers) a question-package download. The serialized request may
@@ -366,6 +414,10 @@ class CmsJsBridge(
     companion object {
         /** The object name the shell injects this bridge under: `window.CmsNative`. */
         const val JS_NAME = "CmsNative"
+
+        /** Safe empty storage summary — the answer outside the allowlisted origin. */
+        const val EMPTY_STORAGE_SUMMARY_JSON =
+            """{"mediaBytes":0,"episodeBytes":0,"packageBytes":0,"capBytes":0}"""
 
         /** Stable platform identifier returned by [getPlatform]. */
         const val PLATFORM = "android"
