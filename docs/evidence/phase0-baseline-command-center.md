@@ -47,9 +47,12 @@ merge/deploy approval, and why pushes to `main` are prohibited in this program.
   `deploy/monitoring/monitoring-setup.tf`, `deploy/scripts/setup-dns-ssl.sh`, README) and is **not** wired anywhere.
 - Upstash Blob storage is retired (`.env.example` marks the token names RETIRED); Upstash Redis REST remains the cache.
 
-Known drift: committed defaults (`appsettings.json`/`render.yaml`: bucket `cms-files`, region `eu-central-1`)
-contradict the documented live bucket/region; live values are dashboard-only. This is configuration drift,
-not a leak, and PR-5/PR-10 address documentation alignment.
+Historical baseline drift: at the audited commit, committed defaults (`appsettings.json`/`render.yaml`: bucket
+`cms-files`, region `eu-central-1`) contradicted the live bucket/region configured in the Render dashboard. On
+2026-12-08 the live service was corrected to bucket `CMSmedia` and region `eu-central-003`; Render logs confirmed
+that the B2 CORS policy applied successfully, and health/preflight checks returned HTTP 200. The follow-up fix
+branch aligns `render.yaml`, the API local defaults, and `docker-compose.prod.yml` with those values. The baseline
+finding was configuration drift, not a credential leak; this correction does not change or expose credentials.
 
 ## 4. Quality baseline (run on this base, in this environment)
 
