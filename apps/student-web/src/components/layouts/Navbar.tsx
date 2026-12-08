@@ -5,9 +5,7 @@ import { Bell, CloudOff, Search, Moon, Sun } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { useTheme } from '@/app/providers/useTheme';
 import { useAuth } from '@/app/providers/useAuth';
-// Night Task 3 — «وضع بدون إنترنت»: the control beside the notifications bell
-// opens the offline panel (cached-content review) even while online.
-import { OfflinePanel } from '@/features/offline/OfflinePanel';
+// Offline management is a dedicated protected route, not a modal nested in the sticky header.
 import { useOfflineStatus } from '@/features/offline/useOfflineStatus';
 // Night Task 4 — the bell opens a top-start quarter DROPDOWN (not a full page);
 // «عرض الكل» inside it links to the full notifications page.
@@ -19,7 +17,6 @@ export function Navbar() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [query, setQuery] = useState('');
-  const [offlineOpen, setOfflineOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const offline = useOfflineStatus();
   const bellRef = useRef<HTMLButtonElement>(null);
@@ -64,15 +61,13 @@ export function Navbar() {
           <Search className="w-5 h-5" />
         </Link>
         <button onClick={toggleTheme} data-testid="navbar-theme-toggle" className="w-10 h-10 rounded-[10px] flex items-center justify-center text-[var(--c-text-soft)] hover:bg-[var(--c-primary-50)] hover:text-[var(--c-primary-700)] transition-colors" aria-label="تبديل الوضع الليلي">{theme === 'light' ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}</button>
-        {/* Night Task 3 — «وضع بدون إنترنت» beside the bell: opens the offline
-            panel (native cached-content review) even while online; pulses when
-            the browser reports no connection so the student knows where to go. */}
+        {/* Offline center: a full-screen, dedicated route; never mounted inside
+            this sticky / backdrop-blurred header. */}
         <button
           type="button"
-          onClick={() => setOfflineOpen(true)}
+          onClick={() => navigate('/offline')}
           data-testid="navbar-offline-mode"
-          aria-label="وضع بدون إنترنت — المحتوى المحفوظ"
-          aria-pressed={offlineOpen}
+          aria-label="إدارة المحتوى دون اتصال"
           className={`w-10 h-10 rounded-[10px] flex items-center justify-center transition-colors ${offline ? 'text-[var(--c-danger-500)] bg-[rgba(255,82,82,0.08)] animate-pulse' : 'text-[var(--c-text-soft)] hover:bg-[var(--c-primary-50)] hover:text-[var(--c-primary-700)]'}`}
         >
           <CloudOff className="w-5 h-5" />
@@ -103,7 +98,6 @@ export function Navbar() {
         <Link to="/profile" data-testid="navbar-avatar" aria-label="فتح الملف الشخصي" className="flex items-center gap-2.5 py-1 ps-3 pe-1 rounded-3xl border backdrop-blur-md transition-all hover:bg-[var(--c-glass-strong)]" style={{ background: 'var(--c-glass)', borderColor: 'var(--c-border-glass)' }}><div className="w-8 h-8 rounded-full flex items-center justify-center text-white font-bold text-[13px]" style={{ background: 'var(--grad-primary)' }}>{user?.fullName?.charAt(0) || 'ط'}</div><span className="hidden sm:block text-[13px] font-semibold text-[var(--c-text-soft)]">{user?.fullName?.split(' ')[0] || 'طالب'}</span></Link>
       </div>
 
-      <OfflinePanel open={offlineOpen} onClose={() => setOfflineOpen(false)} />
       <NotificationsDropdown
         open={notificationsOpen}
         onClose={() => {

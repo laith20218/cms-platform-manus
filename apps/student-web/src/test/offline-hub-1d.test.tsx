@@ -82,9 +82,13 @@ const { toastMessageMock, toastErrorMock } = vi.hoisted(() => ({
   toastMessageMock: vi.fn(),
   toastErrorMock: vi.fn(),
 }));
+const { subjectsGetMock } = vi.hoisted(() => ({ subjectsGetMock: vi.fn() }));
 
 vi.mock('sonner', () => ({
   toast: { message: toastMessageMock, error: toastErrorMock, success: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
+vi.mock('@/services/api-client', () => ({
+  apiClient: { get: subjectsGetMock, post: vi.fn(), put: vi.fn(), delete: vi.fn(), patch: vi.fn() },
 }));
 
 // ---- ExamPage mount mock: the minimal DTO the page loads on open ----
@@ -145,6 +149,7 @@ vi.mock('@/features/exams/services/exam-api', () => ({ examApi: examApiMock }));
 beforeEach(() => {
   removeBridge();
   vi.clearAllMocks();
+  subjectsGetMock.mockResolvedValue({ data: { items: [] } });
   window.sessionStorage.clear();
   window.localStorage.clear();
 });
@@ -362,14 +367,21 @@ describe('offline courses wrapper (native-courses.ts)', () => {
 // ---------------------------------------------------------------------
 import { OfflinePanel } from '@/features/offline/OfflinePanel';
 
-function renderPanel(): void {
-  render(<OfflinePanel open onClose={() => undefined} />);
+function renderPanel(subjects: Array<{ id: string; slug: string; nameAr: string; contentScopes: string[] }> = [], onNavigateTo?: (path: string) => void): void {
+  subjectsGetMock.mockResolvedValue({ data: { items: subjects } });
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <OfflinePanel open onClose={() => undefined} onNavigateTo={onNavigateTo} />
+    </QueryClientProvider>,
+  );
 }
 
 describe('OfflinePanel hub (three tabs)', () => {
   it('renders three tabs with media selected by default', () => {
     installFullBridge();
     renderPanel();
+    expect(screen.getByTestId('offline-panel-root').parentElement).toBe(document.body);
+    expect(screen.getByTestId('offline-panel')).toHaveClass('w-full');
     expect(screen.getByRole('tablist', { name: 'أقسام وضع بدون إنترنت' })).toBeInTheDocument();
     expect(screen.getByTestId('offline-panel-tab-media')).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByTestId('offline-panel-tab-packages')).toHaveAttribute('aria-selected', 'false');
@@ -485,6 +497,58 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.getByTestId('offline-courses-unavailable')).toHaveTextContent(
       'تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.',
     );
+  });
+
+  it('downloads an entitled subject package, exposes a bridge check, then permits explicit retry', async () => {
+    const downloadSpy = vi.fn<(requestJson: string) => string>()
+      .mockReturnValueOnce('queued')
+      .mockReturnValueOnce('error:network')
+      .mockReturnValueOnce('queued');
+    installFullBridge({ downloadOfflinePackage: downloadSpy });
+    renderPanel([
+      { id: 'sub-1', slug: 'cardiology', nameAr: 'أمراض القلب', contentScopes: ['QuestionsExams'] },
+      { id: 'sub-2', slug: 'lectures-only', nameAr: 'محاضرات فقط', contentScopes: ['LecturesText'] },
+    ]);
+    fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+
+    const row = await screen.findByTestId('offline-subject-sub-1');
+    expect(screen.queryByTestId('offline-subject-sub-2')).not.toBeInTheDocument();
+    fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    expect(downloadSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', title: 'أمراض القلب' });
+    expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument();
+
+    fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    expect(downloadSpy).toHaveBeenCalledTimes(2);
+    expect(within(row).getByText(/حدث خطأ أثناء تجهيز الحزمة/)).toBeInTheDocument();
+
+    fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    expect(downloadSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not start another download when an active package is already stored', async () => {
+    const downloadSpy = vi.fn(() => 'queued');
+    installFullBridge({
+      downloadOfflinePackage: downloadSpy,
+      listOfflinePackages: () => JSON.stringify([{ packageId: PACKAGE_ID, subjectIds: ['sub-1'], status: 'active', expiresAt: '2999-01-01T00:00:00Z' }]),
+    });
+    renderPanel([{ id: 'sub-1', slug: 'cardiology', nameAr: 'أمراض القلب', contentScopes: ['QuestionsExams'] }]);
+    fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    const button = await screen.findByTestId('offline-subject-download-sub-1');
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent('محفوظة');
+    expect(downloadSpy).not.toHaveBeenCalled();
+  });
+
+  it('links directly to the existing library bulk-add and course episode download flows', () => {
+    const navigate = vi.fn();
+    installFullBridge();
+    renderPanel([], navigate);
+    fireEvent.click(screen.getByTestId('offline-browse-library'));
+    expect(navigate).toHaveBeenCalledWith('/study?tab=library');
+    fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    fireEvent.click(screen.getByTestId('offline-browse-courses'));
+    expect(navigate).toHaveBeenCalledWith('/study?tab=courses');
   });
 
   it('courses tab: lists downloaded episodes with open/remove actions', async () => {

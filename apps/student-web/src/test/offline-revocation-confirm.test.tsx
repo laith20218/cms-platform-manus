@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+const { subjectsGetMock } = vi.hoisted(() => ({ subjectsGetMock: vi.fn() }));
+vi.mock('@/services/api-client', () => ({
+  apiClient: { get: subjectsGetMock, post: vi.fn(), put: vi.fn(), delete: vi.fn(), patch: vi.fn() },
+}));
 
 /**
  * W2 (revocation-confirm, Owner decision B) — regression suite.
@@ -81,6 +87,7 @@ vi.mock('sonner', () => ({
 beforeEach(() => {
   removeBridge();
   vi.clearAllMocks();
+  subjectsGetMock.mockResolvedValue({ data: { items: [] } });
   window.sessionStorage.clear();
   window.localStorage.clear();
 });
@@ -160,7 +167,11 @@ function packageRow(overrides: Record<string, unknown> = {}): Record<string, unk
 }
 
 function renderPanel(): void {
-  render(<OfflinePanel open onClose={() => undefined} />);
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <OfflinePanel open onClose={() => undefined} />
+    </QueryClientProvider>,
+  );
 }
 
 async function openPackagesTabWithRows(rows: Array<Record<string, unknown>>): Promise<void> {

@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+const { subjectsGetMock } = vi.hoisted(() => ({ subjectsGetMock: vi.fn() }));
+vi.mock('@/services/api-client', () => ({
+  apiClient: { get: subjectsGetMock, post: vi.fn(), put: vi.fn(), delete: vi.fn(), patch: vi.fn() },
+}));
 
 /**
  * W3 (incomplete images, Owner decision 3C) — the LISTING-level honesty suite.
@@ -66,6 +72,7 @@ function packageRow(packageId: string, extra: Record<string, unknown>): Record<s
 beforeEach(() => {
   removeBridge();
   vi.clearAllMocks();
+  subjectsGetMock.mockResolvedValue({ data: { items: [] } });
 });
 
 afterEach(() => {
@@ -138,7 +145,11 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
 import { OfflinePanel } from '@/features/offline/OfflinePanel';
 
 function renderPanel(): void {
-  render(<OfflinePanel open onClose={() => undefined} />);
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <OfflinePanel open onClose={() => undefined} />
+    </QueryClientProvider>,
+  );
 }
 
 async function openPackagesTab(): Promise<void> {

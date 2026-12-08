@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import {
   AlertTriangle, CloudOff, FileQuestion, FileText, Film, GraduationCap, Image as ImageIcon, ImageOff,
@@ -21,6 +22,7 @@ import {
   nativeListOfflinePackages,
   nativeOpenOfflineExam,
   nativePackageDenyMessage,
+  nativeDownloadOfflinePackage,
   nativeRemoveOfflinePackage,
   nativeRemoveOfflinePackageConfirmed,
   type NativeAdminRevocationNotice,
@@ -39,6 +41,8 @@ import {
 import { hasNativeShell } from '@/utils/native-bridge';
 import { useOfflineStatus } from './useOfflineStatus';
 import { formatDate } from '@/utils';
+import { useMySubjects, hasScope, type MySubjectEntry } from '@/features/my-studies/hooks/useMySubjects';
+import { readSession } from '@/services/session-store';
 
 /**
  * Wave 1 (UX 1D) — «وضع بدون إنترنت» becomes a THREE-TAB offline hub:
@@ -123,7 +127,7 @@ function totalCachedBytes(items: NativeCachedItem[]): number {
   );
 }
 
-export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; onClose: () => void; onNavigateTo?: (path: string) => void }) {
   const offline = useOfflineStatus();
   const [tab, setTab] = useState<OfflineTab>('media');
   const [items, setItems] = useState<NativeCachedItem[] | null>(null);
@@ -278,18 +282,11 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
     tabRefs.current[nextIndex]?.focus();
   };
 
-  return (
-    <div dir="rtl" className="fixed inset-0 z-[var(--z-modal)]" role="dialog" aria-modal="true" aria-label="وضع بدون إنترنت" data-testid="offline-panel-root">
-      {/* Click-outside closes. Ghost-rendering fix (offline follow-up): the old
-          layer used backdrop-blur, which some Android WebView/GPU stacks composite
-          as a duplicated translucent frame (the reported «double / transparent»
-          Offline screen). The replacement is a FLAT dim layer — no blur, no
-          filters, no transparency stacking — plus an explicitly opaque, isolated
-          panel surface below. */}
-      <button type="button" aria-label="إغلاق لوحة وضع بدون إنترنت" onClick={onClose} className="absolute inset-0 bg-black/45 cursor-default" data-testid="offline-panel-backdrop" />
+  return createPortal((
+    <div dir="rtl" className="fixed inset-0 z-[var(--z-modal)] min-h-[100dvh] overflow-hidden bg-[var(--cms-bg)]" role="dialog" aria-modal="true" aria-label="إدارة المحتوى دون اتصال" data-testid="offline-panel-root">
       <section
         data-testid="offline-panel"
-        className="absolute top-0 end-0 h-full w-full sm:w-[420px] flex flex-col bg-[var(--cms-surface)] border-s border-[var(--c-border-strong)] shadow-2xl"
+        className="absolute inset-0 h-full w-full flex flex-col bg-[var(--cms-surface)]"
         style={{ backgroundColor: 'var(--cms-surface)', isolation: 'isolate', backdropFilter: 'none', WebkitBackdropFilter: 'none' }}
       >
         {/* Header */}
@@ -464,10 +461,12 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
         <div className="flex-1 overflow-y-auto min-h-0" data-testid="offline-panel-body">
           {tab === 'media' ? (
             <div role="tabpanel" id="offline-panel-panel-media" aria-labelledby="offline-panel-tab-control-media">
+              {onNavigateTo && <BrowseContentAction label="تصفح الملفات وإضافتها" description="انتقل إلى المكتبة لاختيار ملف واحد أو تنزيل مجموعة ملفات." onClick={() => onNavigateTo('/study?tab=library')} testId="offline-browse-library" />}
               <OfflineMediaList items={items} loading={loading} catalogActive={catalogActive} onOpen={nativeOpenLocal} onRemove={handleRemoveMedia} />
             </div>
           ) : tab === 'packages' ? (
             <div role="tabpanel" id="offline-panel-panel-packages" aria-labelledby="offline-panel-tab-control-packages">
+              {packagesActive && <SubjectPackageManager packages={packages} onRefresh={refresh} />}
               <OfflinePackagesList
                 packages={packages}
                 loading={loading}
@@ -479,6 +478,7 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
             </div>
           ) : (
             <div role="tabpanel" id="offline-panel-panel-courses" aria-labelledby="offline-panel-tab-control-courses">
+              {onNavigateTo && <BrowseContentAction label="تصفح الكورسات وتنزيل الحلقات" description="اختر كورسًا ثم نزّل الحلقات المدعومة من صفحة الكورس." onClick={() => onNavigateTo('/study?tab=courses')} testId="offline-browse-courses" />}
               <OfflineCourseEpisodesList
                 episodes={courses}
                 loading={loading}
@@ -558,6 +558,96 @@ export function OfflinePanel({ open, onClose }: { open: boolean; onClose: () => 
         )}
       </CenteredDialog>
     </div>
+  ), document.body);
+}
+
+function BrowseContentAction({ label, description, onClick, testId }: { label: string; description: string; onClick: () => void; testId: string }) {
+  return (
+    <div className="mx-4 mt-4 mb-2 flex items-center gap-3 rounded-2xl border border-[var(--c-border)] bg-[var(--c-bg-hover)] p-4" data-testid={`${testId}-card`}>
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-bold text-[var(--c-text)]">{label}</p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">{description}</p>
+      </div>
+      <button type="button" onClick={onClick} data-testid={testId} className="press min-h-10 shrink-0 rounded-xl px-4 text-xs font-bold text-white" style={{ background: 'var(--grad-primary)' }}>
+        فتح
+      </button>
+    </div>
+  );
+}
+
+type SubjectDownloadState = { phase: 'downloading' | 'error'; message?: string };
+
+/** Direct package management from the Offline destination. Re-checking a request
+ * reuses Android's subject-keyed state; it never starts a parallel download. */
+function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflinePackageRow[] | null; onRefresh: () => void }) {
+  const { data: subjects, isLoading, isError, refetch } = useMySubjects();
+  const [states, setStates] = useState<Record<string, SubjectDownloadState>>({});
+  const eligible = (subjects ?? []).filter((subject) => hasScope(subject, 'QuestionsExams'));
+
+  const requestPackage = (subject: MySubjectEntry) => {
+    const token = readSession()?.accessToken;
+    const code = nativeDownloadOfflinePackage({ subjectId: subject.id, accessToken: token, title: subject.nameAr });
+    if (code === 'queued' || code === 'started' || code === 'downloading') {
+      setStates((current) => ({ ...current, [subject.id]: { phase: 'downloading' } }));
+      toast.message(code === 'downloading' ? 'الحزمة قيد التنزيل بالفعل؛ لم يبدأ تنزيل مكرر.' : `بدأ تنزيل حزمة «${subject.nameAr}».`);
+      return;
+    }
+    if (code === 'ready') {
+      setStates((current) => {
+        const next = { ...current };
+        delete next[subject.id];
+        return next;
+      });
+      toast.success(`حزمة «${subject.nameAr}» محفوظة بالفعل.`);
+      onRefresh();
+      return;
+    }
+    const message = code ? nativePackageDenyMessage(code) : null;
+    const errorMessage = message ?? 'تعذّر تنزيل الحزمة. تحقّق من الاتصال ثم أعد المحاولة.';
+    setStates((current) => ({ ...current, [subject.id]: { phase: 'error', message: errorMessage } }));
+    toast.error(errorMessage);
+  };
+
+  return (
+    <section className="mx-4 mt-4 mb-3 rounded-2xl border border-[var(--c-border)] bg-[var(--cms-surface)] p-4" aria-label="تنزيل حزم المواد" data-testid="offline-subject-package-manager">
+      <div className="mb-3 flex items-start gap-3">
+        <div className="mt-0.5 rounded-xl bg-[var(--c-primary-50)] p-2 text-[var(--c-primary-700)]"><PackageOpen className="h-5 w-5" aria-hidden="true" /></div>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-extrabold text-[var(--c-text)]">تنزيل حزمة مادة</h3>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">اختر مادة مخوّلًا بها. الحزمة تشمل أسئلة المادة وامتحاناتها، ولا يُعاد تنزيل الحزمة السارية المحفوظة.</p>
+        </div>
+        <button type="button" onClick={() => void refetch()} aria-label="تحديث المواد المصرح بها" data-testid="offline-subjects-refresh" className="rounded-lg p-2 text-[var(--c-text-muted)] hover:bg-[var(--c-bg-hover)]"><RefreshCw className="h-4 w-4" /></button>
+      </div>
+      {isLoading ? (
+        <div className="flex items-center gap-2 py-3 text-xs text-[var(--c-text-muted)]" data-testid="offline-subjects-loading"><Loader2 className="h-4 w-4 animate-spin" /> جارٍ تحميل المواد المصرح بها…</div>
+      ) : isError ? (
+        <div className="flex items-center justify-between gap-3 rounded-xl bg-[var(--c-bg-hover)] p-3" role="alert" data-testid="offline-subjects-error">
+          <span className="text-xs text-[var(--c-text-muted)]">تعذّر جلب المواد. اتصل بالإنترنت ثم حدّث القائمة.</span>
+          <button type="button" onClick={() => void refetch()} className="shrink-0 text-xs font-bold text-[var(--c-primary-700)]">إعادة المحاولة</button>
+        </div>
+      ) : eligible.length === 0 ? (
+        <p className="rounded-xl bg-[var(--c-bg-hover)] p-3 text-xs leading-relaxed text-[var(--c-text-muted)]" data-testid="offline-subjects-empty">لا توجد مادة متاحة لتنزيل حزمة أسئلتها في الحساب الحالي.</p>
+      ) : (
+        <ul className="divide-y divide-[var(--c-border)]" data-testid="offline-subjects-list">
+          {eligible.map((subject) => {
+            const saved = packages?.some((item) => item.status === 'active' && Date.parse(item.expiresAt) > Date.now() && item.subjectIds.includes(subject.id));
+            const state = states[subject.id];
+            return (
+              <li key={subject.id} className="flex flex-wrap items-center gap-3 py-3" data-testid={`offline-subject-${subject.id}`}>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-bold text-[var(--c-text)]">{subject.nameAr}</p>
+                  {saved ? <p className="mt-1 text-[11px] font-semibold text-[var(--cms-success-700)]">الحزمة محفوظة وصالحة</p> : state?.phase === 'downloading' ? <p className="mt-1 text-[11px] text-[var(--c-text-muted)]">جارٍ التنزيل — اضغط للتحقق من الحالة</p> : state?.phase === 'error' ? <p className="mt-1 text-[11px] text-[var(--c-danger-500)]">{state.message}</p> : <p className="mt-1 text-[11px] text-[var(--c-text-muted)]">لم تُحفظ الحزمة بعد</p>}
+                </div>
+                <button type="button" disabled={Boolean(saved)} onClick={() => requestPackage(subject)} data-testid={`offline-subject-download-${subject.id}`} className="press inline-flex min-h-10 items-center gap-2 rounded-xl px-4 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-55" style={{ background: 'var(--grad-primary)' }}>
+                  {state?.phase === 'downloading' ? <RefreshCw className="h-4 w-4" /> : saved ? <PackageOpen className="h-4 w-4" /> : <FileQuestion className="h-4 w-4" />}
+                  {state?.phase === 'downloading' ? 'تحقق من الحالة' : state?.phase === 'error' ? 'إعادة المحاولة' : saved ? 'محفوظة' : 'تنزيل الحزمة'}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }
 

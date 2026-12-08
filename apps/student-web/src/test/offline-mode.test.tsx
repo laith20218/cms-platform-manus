@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { ReactElement } from 'react';
 
 /**
@@ -13,8 +13,8 @@ import type { ReactElement } from 'react';
  *     payloads; removeCached passes trimmed ids.
  *  3. The offline panel renders native rows with open/remove actions and the
  *     honest browser empty state when no catalog bridge exists.
- *  4. The Navbar carries the «وضع بدون إنترنت» control BESIDE the bell and
- *     it opens the panel without navigating.
+ *  4. The Navbar carries the offline control BESIDE the bell and navigates to
+ *     the standalone full-screen management destination.
  *  5. DocumentViewer's first-open flow queues ensureLocal automatically when
  *     the native cache is active (auto-cache on VIEW — no separate download
  *     click), and stays on the plain web path in a browser.
@@ -185,11 +185,11 @@ describe('OfflinePanel', () => {
     expect(screen.getByText(/لم يُحفَظ أي ملف بعد/)).toBeInTheDocument();
   });
 
-  it('closes on backdrop click and Escape', async () => {
+  it('closes only from the explicit close control or Escape, never a backdrop click', async () => {
     const onClose = vi.fn();
     installFullBridge();
     render(<OfflinePanel open onClose={onClose} />);
-    fireEvent.click(screen.getByTestId('offline-panel-backdrop'));
+    fireEvent.click(screen.getByTestId('offline-panel-close'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -212,13 +212,17 @@ vi.mock('@/app/providers/useAuth', () => ({
 vi.mock('@/app/providers/useTheme', () => ({ useTheme: () => ({ theme: 'light', toggleTheme: () => {} }) }));
 
 import { Navbar } from '@/components/layouts/Navbar';
+import OfflineManagementPage from '@/features/offline/OfflineManagementPage';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 function renderNavbar(): ReturnType<typeof render> {
   return render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <MemoryRouter>
-        <Navbar />
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<Navbar />} />
+          <Route path="/offline" element={<OfflineManagementPage />} />
+        </Routes>
       </MemoryRouter>
     </QueryClientProvider>
   );
@@ -233,17 +237,16 @@ describe('Navbar — «وضع بدون إنترنت» control', () => {
     expect(bell).toBeInTheDocument();
     // The offline control sits immediately BEFORE the bell in the DOM.
     expect(offlineButton.compareDocumentPosition(bell) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(offlineButton).toHaveAttribute('aria-label', 'وضع بدون إنترنت — المحتوى المحفوظ');
+    expect(offlineButton).toHaveAttribute('aria-label', 'إدارة المحتوى دون اتصال');
   });
 
-  it('opens the offline panel on click without navigating away', () => {
+  it('navigates to the dedicated offline route instead of opening a nested panel', async () => {
     renderNavbar();
     expect(screen.queryByTestId('offline-panel')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('navbar-offline-mode'));
-    expect(screen.getByTestId('offline-panel')).toBeInTheDocument();
-    // Night Task 4: the bell is a dropdown trigger button (not a link) —
-    // the offline control still sits immediately before it.
-    expect(screen.getByTestId('navbar-bell').tagName).toBe('BUTTON');
+    expect(await screen.findByTestId('offline-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('offline-panel-root').parentElement).toBe(document.body);
+    expect(screen.queryByTestId('navbar-offline-mode')).not.toBeInTheDocument();
   });
 });
 
