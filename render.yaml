@@ -69,13 +69,13 @@ services:
       - key: Storage__S3__Endpoint
         sync: false
       - key: Storage__S3__Region
-        value: eu-central-1
+        value: eu-central-003
       - key: Storage__S3__AccessKey
         sync: false
       - key: Storage__S3__SecretKey
         sync: false
       - key: Storage__S3__BucketName
-        value: cms-files
+        value: CMSmedia
 
       # === Feature flags (default off) ===
       - key: Features__OtpEnabled
