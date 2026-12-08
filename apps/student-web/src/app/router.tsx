@@ -45,6 +45,7 @@ const ContactPage = lazy(() => import('@/features/legal/ContactPage'));
 // dedicated CmsOfflineExam bridge inside OfflineExamWebActivity's WebView, not
 // by the web session); a plain browser gets the honest "Android app only" state.
 const OfflineExamPage = lazy(() => import('@/features/offline/OfflineExamPage'));
+const OfflineManagementPage = lazy(() => import('@/features/offline/OfflineManagementPage'));
 const NotFoundPage = lazy(() => import('@/pages/NotFoundPage'));
 const ActivateCodePage = lazy(() => import('@/features/subscriptions/ActivateCodePage'));
 const SettingsPage = lazy(() => import('@/features/settings/SettingsPage'));
@@ -76,6 +77,7 @@ export function AppRoutes() {
         {/* Protected Routes */}
         <Route element={<ProtectedRoute><AppShell /></ProtectedRoute>}>
           <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/offline" element={<OfflineManagementPage />} />
           {/* W15.4.1 — parallel /study hub: direct URL only until the 15.4.4 cutover. */}
           <Route path="/study" element={<StudyPage />} />
           <Route path="/subjects" element={<SubjectsPage />} />
