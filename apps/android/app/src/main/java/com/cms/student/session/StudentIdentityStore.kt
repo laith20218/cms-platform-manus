@@ -13,9 +13,9 @@ import com.cms.student.bridge.OfflineOpenDecisions
  * token, and cleared on every native-session death / logout wipe so a following
  * account can never inherit the previous student's watermark.
  */
-class StudentIdentityStore(context: Context) {
+class StudentIdentityStore internal constructor(private val preferences: SharedPreferences?) {
 
-    private val preferences: SharedPreferences = runCatching {
+    constructor(context: Context) : this(runCatching {
         EncryptedSharedPreferences.create(
             context,
             "cms_student_identity",
@@ -23,25 +23,25 @@ class StudentIdentityStore(context: Context) {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
-    }.getOrNull() ?: context.getSharedPreferences("cms_student_identity_plain_absent", Context.MODE_PRIVATE)
+    }.getOrNull())
 
     fun save(identity: OfflineOpenDecisions.StudentIdentity) {
         runCatching {
-            preferences.edit()
-                .putString(KEY_FULL_NAME, identity.fullName)
-                .putString(KEY_STUDENT_NUMBER, identity.studentNumber)
-                .apply()
+            preferences?.edit()
+                ?.putString(KEY_FULL_NAME, identity.fullName)
+                ?.putString(KEY_STUDENT_NUMBER, identity.studentNumber)
+                ?.apply()
         }
     }
 
     fun load(): OfflineOpenDecisions.StudentIdentity? {
-        val name = preferences.getString(KEY_FULL_NAME, null)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val number = preferences.getString(KEY_STUDENT_NUMBER, null)?.trim()?.takeIf { it.isNotEmpty() }
+        val name = preferences?.getString(KEY_FULL_NAME, null)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val number = preferences?.getString(KEY_STUDENT_NUMBER, null)?.trim()?.takeIf { it.isNotEmpty() }
         return OfflineOpenDecisions.StudentIdentity(name, number)
     }
 
     fun clear() {
-        runCatching { preferences.edit().clear().apply() }
+        runCatching { preferences?.edit()?.clear()?.apply() }
     }
 
     private companion object {
