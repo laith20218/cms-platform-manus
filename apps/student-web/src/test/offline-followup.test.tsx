@@ -21,11 +21,17 @@ import React from 'react';
  *   • req. 19 — watermark fallback «غير متوفر» when the student number is unset.
  */
 
-const { getMock, postMock, deleteMock, authLogoutMock } = vi.hoisted(() => ({
+const { getMock, postMock, deleteMock, authLogoutMock, toastErrorMock, toastMessageMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
   postMock: vi.fn(),
   deleteMock: vi.fn(),
   authLogoutMock: vi.fn(),
+  toastErrorMock: vi.fn(),
+  toastMessageMock: vi.fn(),
+}));
+
+vi.mock('sonner', () => ({
+  toast: { message: toastMessageMock, error: toastErrorMock, success: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
 vi.mock('@/services/api-client', () => ({
@@ -241,7 +247,10 @@ describe('LibraryHub offline actions (req. 6 — per-file + bulk)', () => {
     );
     await screen.findAllByTestId('library-card');
     fireEvent.click(screen.getByTestId('library-card-offline-add-f1'));
-    expect(ensureSpy).toHaveBeenCalledWith('f1', 'pdf', expect.any(String));
+    // The per-file add resolves the native cache type asynchronously (the summary
+    // family consults the file-detail MIME first; a direct PDF resolves in a
+    // microtask) — await the settled call instead of asserting synchronously.
+    await waitFor(() => expect(ensureSpy).toHaveBeenCalledWith('f1', 'pdf', expect.any(String)));
   });
 
   it('bulk-adds the checked files sequentially and shows per-item progress', async () => {
@@ -319,6 +328,103 @@ describe('LibraryHub offline actions (req. 6 — per-file + bulk)', () => {
     await waitFor(() => {
       const canceled = screen.queryAllByText('أُلغي');
       expect(canceled.length).toBe(2);
+    });
+  });
+
+  // Offline completion follow-up (Owner decision 2): the summary family
+  // (Summary/Comprehensive/Paragraph) resolves its native cache type from the
+  // FILE DETAIL's real MIME — the per-card button can save it WITHOUT opening
+  // it, closing the gap where the card path answered "unsupported" while the
+  // viewer path (open-then-cache) accepted the same file.
+  const SUMMARY_FILES = {
+    items: [
+      { id: 'fs1', type: 'Summary', title: 'ملخص شامل بصيغة PDF', fileSize: 51200, viewsCount: 3, isFavorite: false, category: 'Summary', createdAt: '2026-11-01T10:00:00Z' },
+      { id: 'fs2', type: 'Comprehensive', title: 'شرح وورد غير مدعوم', fileSize: 20480, viewsCount: 2, isFavorite: false, category: 'Curriculum', createdAt: '2026-11-02T10:00:00Z' },
+    ],
+  };
+
+  function stubStudyApiWithSummaryFiles(): void {
+    getMock.mockImplementation(async (url: string) => {
+      if (url.includes('/subjects/my-subjects')) return { data: MY_SUBJECTS };
+      if (url.includes('/library/subject/')) return { data: SUMMARY_FILES };
+      if (url.includes('/library/fs1')) return { data: { ...SUMMARY_FILES.items[0], fileFormat: 'application/pdf' } };
+      if (url.includes('/library/fs2')) return { data: { ...SUMMARY_FILES.items[1], fileFormat: 'application/msword' } };
+      if (url.includes('/stats/me')) return { data: { bySubject: [], byDifficulty: [], streak: { current: 0, longest: 0 }, totals: { questions: 0, correct: 0, accuracy: 0 } } };
+      return { data: [] };
+    });
+  }
+
+  it('summary-family row: per-card add resolves the real MIME and downloads WITHOUT opening', async () => {
+    stubStudyApiWithSummaryFiles();
+    const ensureSpy = vi.fn(() => 'started');
+    installBridge({ ensureLocal: ensureSpy });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/study?tab=library']}>
+          <Routes>
+            <Route path="/study" element={<StudyPage />} />
+            <Route path="*" element={<div data-testid="route-fallback" />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findAllByTestId('library-card');
+    fireEvent.click(screen.getByTestId('library-card-offline-add-fs1'));
+    // The detail's real MIME (application/pdf) resolves the native type — the
+    // file downloads from the CARD, no viewer involved.
+    await waitFor(() => {
+      expect(ensureSpy).toHaveBeenCalledWith('fs1', 'pdf', expect.any(String));
+    });
+    expect(getMock).toHaveBeenCalledWith(expect.stringContaining('/library/fs1'), expect.anything());
+  });
+
+  it('summary-family row with an unstorable MIME stays honestly unsupported', async () => {
+    stubStudyApiWithSummaryFiles();
+    const ensureSpy = vi.fn(() => 'started');
+    installBridge({ ensureLocal: ensureSpy });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/study?tab=library']}>
+          <Routes>
+            <Route path="/study" element={<StudyPage />} />
+            <Route path="*" element={<div data-testid="route-fallback" />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findAllByTestId('library-card');
+    fireEvent.click(screen.getByTestId('library-card-offline-add-fs2'));
+    await waitFor(() => {
+      // The honest unsupported toast — never a guessed download attempt.
+      expect(toastErrorMock).toHaveBeenCalledWith('نوع الملف غير مدعوم للعرض دون اتصال.');
+    });
+    expect(ensureSpy).not.toHaveBeenCalledWith('fs2', expect.anything(), expect.anything());
+  });
+
+  it('bulk-add resolves summary-family rows through their real MIME', async () => {
+    stubStudyApiWithSummaryFiles();
+    const ensureSpy = vi.fn(() => 'ready');
+    installBridge({ ensureLocal: ensureSpy, cacheStatus: () => 'ready' });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/study?tab=library']}>
+          <Routes>
+            <Route path="/study" element={<StudyPage />} />
+            <Route path="*" element={<div data-testid="route-fallback" />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findAllByTestId('library-card');
+    fireEvent.click(screen.getByTestId('library-bulk-toggle'));
+    fireEvent.click(screen.getByTestId('library-bulk-select-all'));
+    fireEvent.click(screen.getByTestId('library-bulk-start'));
+    await screen.findByTestId('library-bulk-progress');
+    await waitFor(() => {
+      // fs1 resolves to pdf through its detail; fs2 (msword) is honestly
+      // unsupported and fails its row instead of being silently skipped.
+      expect(ensureSpy).toHaveBeenCalledWith('fs1', 'pdf', expect.any(String));
+      expect(ensureSpy).not.toHaveBeenCalledWith('fs2', expect.anything(), expect.anything());
     });
   });
 });

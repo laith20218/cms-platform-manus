@@ -25,8 +25,11 @@ import {
   isNativeMediaCacheActive,
   nativeCacheStatus,
   nativeCacheTypeFor,
+  nativeCacheTypeForMime,
   nativeEnsureLocal,
   nativeCacheDenyMessage,
+  needsMimeResolutionForNativeCache,
+  type NativeCacheType,
 } from '@/utils/native-cache';
 import { useOfflineBulkQueue } from '@/features/offline/useOfflineBulkQueue';
 
@@ -375,38 +378,67 @@ export function LibraryHub({
   // dependency arrays evaluate during render and must never reference a
   // binding still in its temporal dead zone (PR #229's LibraryHub bug).
 
-  /** Adds ONE file to the encrypted offline store without opening it. */
-  const addFileOffline = useCallback((file: HubLibraryFile) => {
-    const type = nativeCacheTypeFor((file.type ?? '').trim().toLowerCase(), file.youtubeVideoId);
-    if (!type) {
-      toast.error('نوع الملف غير مدعوم للعرض دون اتصال.');
-      return;
+  /**
+   * Resolves a row's native cache type. Direct classes map immediately; the
+   * summary family (Summary/Comprehensive/Paragraph) has a physical format only
+   * the file detail knows — its real MIME (fileFormat) resolves the type, so a
+   * Summary-PDF downloads without opening it (Owner decision 2). A detail fetch
+   * failure or unstorable MIME stays honestly unsupported.
+   */
+  const resolveCacheType = useCallback(async (file: HubLibraryFile): Promise<NativeCacheType | null> => {
+    const direct = nativeCacheTypeFor((file.type ?? '').trim().toLowerCase(), file.youtubeVideoId);
+    if (direct) return direct;
+    if (!needsMimeResolutionForNativeCache(file.type)) return null;
+    try {
+      const detail = await libraryApi.getFile(file.id);
+      return nativeCacheTypeForMime(detail?.fileFormat);
+    } catch {
+      return null; // detail unreachable — honest unsupported, never a guess
     }
-    const code = nativeEnsureLocal(file.id, type, { title: file.title });
-    if (code == null) return; // bridge unavailable — nothing to do
-    if (code === 'ready') {
-      toast.success(`«${file.title}» محفوظ مسبقاً في وضع اللاإنترنت.`);
-      return;
-    }
-    if (code === 'started' || code === 'downloading') {
-      toast.message(`بدأ تحميل «${file.title}» دون اتصال — تابع التقدم من لوحة «وضع بدون إنترنت».`);
-      return;
-    }
-    const message = nativeCacheDenyMessage(code);
-    if (message) toast.error(message);
   }, []);
 
-  /** Starts the bulk add for every checked file (idempotent: ready items skip instantly). */
+  /** Adds ONE file to the encrypted offline store without opening it. */
+  const addFileOffline = useCallback((file: HubLibraryFile) => {
+    void (async () => {
+      const type = await resolveCacheType(file);
+      if (!type) {
+        toast.error('نوع الملف غير مدعوم للعرض دون اتصال.');
+        return;
+      }
+      const code = nativeEnsureLocal(file.id, type, { title: file.title });
+      if (code == null) return; // bridge unavailable — nothing to do
+      if (code === 'ready') {
+        toast.success(`«${file.title}» محفوظ مسبقاً في وضع اللاإنترنت.`);
+        return;
+      }
+      if (code === 'started' || code === 'downloading') {
+        toast.message(`بدأ تحميل «${file.title}» دون اتصال — تابع التقدم من لوحة «وضع بدون إنترنت».`);
+        return;
+      }
+      const message = nativeCacheDenyMessage(code);
+      if (message) toast.error(message);
+    })();
+  }, [resolveCacheType]);
+
+  /** Starts the bulk add for every checked file (idempotent: ready items skip instantly).
+   * Summary-family rows resolve their real MIME FIRST (bounded by the selection);
+   * an unresolvable row starts the queue honestly marked unsupported. */
   const startBulkAdd = useCallback(() => {
     const targets = visibleFiles.filter((file) => selectedIds.has(file.id));
     if (targets.length === 0) return;
-    bulkQueue.start(targets.map((file) => ({
-      contentId: file.id,
-      title: file.title,
-      type: file.type,
-      cacheable: nativeCacheTypeFor((file.type ?? '').trim().toLowerCase(), file.youtubeVideoId) !== null,
-    })));
-  }, [visibleFiles, selectedIds, bulkQueue]);
+    void (async () => {
+      const resolved = await Promise.all(targets.map(async (file) => ({
+        file,
+        type: await resolveCacheType(file),
+      })));
+      bulkQueue.start(resolved.map(({ file, type }) => ({
+        contentId: file.id,
+        title: file.title,
+        type: type ?? file.type,
+        cacheable: type !== null,
+      })));
+    })();
+  }, [visibleFiles, selectedIds, bulkQueue, resolveCacheType]);
 
   /** Per-file offline status for the card badge (ready | downloading | absent). */
   const fileOfflineStatus = useCallback((fileId: string): string | null => {

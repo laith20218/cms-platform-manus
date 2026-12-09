@@ -46,6 +46,17 @@ interface CmsNativePackageBridge {
    * message. Older shells simply expose no notices.
    */
   listOfflineAdminRevocations?(): string;
+  /**
+   * Offline completion follow-up — OPTIONAL: side-effect-free status of the
+   * REQUEST scope (subjectId / examId). Same vocabulary as downloadOfflinePackage
+   * (queued | downloading | downloading:<pct> | ready | revoked | deny codes |
+   * error:<code> | absent) but a READ-ONLY view over the native request-state map
+   * + encrypted store — polling it NEVER starts or restarts a download (unlike
+   * downloadOfflinePackage, whose post-failure rows are observable exactly once
+   * before a retry). Older shells never grew it; the wrapper reports
+   * 'unsupported' so callers fall back to the established toast behavior.
+   */
+  offlinePackageRequestStatus?(requestJson: string): string;
   openOfflineExam(packageId: string): string;
 }
 
@@ -225,6 +236,61 @@ export function nativeOfflinePackageStatus(packageId: string): string | null {
     return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {
     return null;
+  }
+}
+
+/** Result of the read-only request-status surface. 'unsupported' marks shells
+ * that predate the method (callers keep the toast-only contract). */
+export type NativePackageRequestStatus =
+  | 'unsupported'
+  | 'absent'
+  | 'queued'
+  | 'downloading'
+  | 'ready'
+  | 'revoked'
+  | 'denied_native_session'
+  | 'denied_auth'
+  | 'denied_disabled'
+  | string; // error:<code> | downloading:<pct> pass through verbatim
+
+/** True when the shell carries the read-only request-status surface. */
+export function isNativePackageRequestStatusActive(): boolean {
+  if (!isNativePackagesSurfaceActive()) return false;
+  const bridge = readPackageBridge();
+  return typeof bridge?.offlinePackageRequestStatus === 'function';
+}
+
+/** Extracts the integer percent out of a "downloading:<pct>" status (shared
+ * shape with the media cache surface); null when the shell reports no percent. */
+export function nativePackagePercent(status: string): number | null {
+  const match = /^downloading:(\d{1,3})$/.exec(status);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * READ-ONLY status of a package request scope: `offlinePackageRequestStatus`.
+ * Mirrors downloadOfflinePackage's request shape ({subjectId?, examId?,
+ * accessToken?} — at least one scope id) but never starts a download: the native
+ * side answers from its request-state map and the encrypted store. Returns
+ * 'unsupported' outside the shell / when the shell predates the method, the
+ * verbatim status code otherwise (downloading:<pct> included).
+ */
+export function nativeOfflinePackageRequestStatus(input: NativeOfflinePackageDownloadInput): NativePackageRequestStatus {
+  const bridge = readPackageBridge();
+  if (!bridge || typeof bridge.offlinePackageRequestStatus !== 'function') return 'unsupported';
+  const subjectId = input.subjectId?.trim();
+  const examId = input.examId?.trim();
+  if (!subjectId && !examId) return 'unsupported';
+  const request: Record<string, string> = {};
+  if (subjectId) request.subjectId = subjectId;
+  if (examId) request.examId = examId;
+  const accessToken = input.accessToken?.trim();
+  if (accessToken) request.accessToken = accessToken;
+  try {
+    const code = bridge.offlinePackageRequestStatus(JSON.stringify(request));
+    return typeof code === 'string' && code.length > 0 ? code : 'absent';
+  } catch {
+    return 'unsupported';
   }
 }
 

@@ -104,6 +104,35 @@ export function nativeCacheTypeFor(kind: string | null | undefined, youtubeVideo
   return CACHEABLE_KINDS[key];
 }
 
+/** True for the summary-family API classes whose PHYSICAL format is only known
+ * from the file detail (real MIME via GET /library/{id}) — they can still be
+ * cached offline once that MIME resolves to a storable kind. */
+const SUMMARY_FAMILY = new Set(['summary', 'comprehensive', 'paragraph']);
+
+/** True when a library row's class needs the file-detail MIME before its native
+ * cache type can be known (Owner decision 2: every eligible file must have an
+ * explicit download action, including the summary family). */
+export function needsMimeResolutionForNativeCache(kind: string | null | undefined): boolean {
+  const key = (kind ?? '').trim().toLowerCase();
+  return SUMMARY_FAMILY.has(key);
+}
+
+/** Maps a real MIME type (file detail `fileFormat`) onto the native cache type;
+ * null when the physical format is not storable offline. Mirrors the viewer's
+ * resolveViewerKind mapping so a file the viewer can open is cacheable and
+ * vice versa. */
+export function nativeCacheTypeForMime(mime: string | null | undefined): NativeCacheType | null {
+  const value = (mime ?? '').trim().toLowerCase();
+  if (!value) return null;
+  if (value === 'application/pdf') return 'pdf';
+  if (value === 'text/html' || value === 'application/xhtml+xml') return 'html';
+  if (value === 'text/plain' || value === 'text/markdown') return 'txt';
+  if (value.startsWith('image/')) return 'image';
+  if (value.startsWith('video/')) return 'video';
+  if (value.startsWith('audio/')) return 'audio';
+  return null;
+}
+
 export interface NativeCacheHints {
   title?: string;
   subjectId?: string;
