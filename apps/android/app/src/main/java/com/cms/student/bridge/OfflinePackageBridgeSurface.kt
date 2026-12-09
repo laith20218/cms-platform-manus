@@ -38,6 +38,16 @@ interface OfflinePackageBridgeSurface {
     fun openOfflineExam(packageId: String?): String
 
     /**
+     * Offline completion follow-up (Owner decisions 3 + 11) — the READ-ONLY status
+     * of one request scope ({@code subjectId}/{@code examId} request JSON, same
+     * shape as [downloadOfflinePackage]). Vocabulary:
+     * `absent | queued | downloading | downloading:<pct> | ready | revoked |
+     * denied_* | error:<code>` — answering NEVER starts or restarts a download,
+     * so the web CTA can poll it safely for its truthful inline states.
+     */
+    fun offlinePackageRequestStatus(requestJson: String?): String
+
+    /**
      * Offline follow-up (Owner decision, req. 17): JSON array of recent
      * server-confirmed ADMIN revocation notices — packages (and their pending
      * answers) the shell already deleted after an administrator's revocation

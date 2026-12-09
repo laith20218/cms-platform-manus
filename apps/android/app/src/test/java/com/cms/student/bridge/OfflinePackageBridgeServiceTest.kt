@@ -190,7 +190,8 @@ class OfflinePackageBridgeServiceTest {
         examLauncher: (String) -> Unit = {},
         combinedUsedBytes: () -> Long = { -1L },
         availableDiskBytes: () -> Long = { Long.MAX_VALUE },
-        sharedQuota: com.cms.student.media.SharedQuotaLedger? = null
+        sharedQuota: com.cms.student.media.SharedQuotaLedger? = null,
+        networkAvailable: () -> Boolean = { true }
     ): OfflinePackageBridgeService = OfflinePackageBridgeService(
         runtime = runtime,
         packageStore = store,
@@ -202,6 +203,7 @@ class OfflinePackageBridgeServiceTest {
         packageListMax = listMax,
         combinedUsedBytes = combinedUsedBytes,
         availableDiskBytes = availableDiskBytes,
+        networkAvailable = networkAvailable,
         sharedQuota = sharedQuota
     )
 
@@ -1074,5 +1076,305 @@ class OfflinePackageBridgeServiceTest {
         // No download state, no web binding left → status degrades to absent.
         assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(packageId.toString()))
         assertEquals(OfflinePackageBridgeService.EMPTY_LIST_JSON, service.listOfflinePackages())
+    }
+}
+
+// ===========================================================================
+// Offline completion follow-up (Owner decisions 3, 6, 11) — the honest offline
+// pre-check, the READ-ONLY request-status surface, the truthful stream percent
+// and replacement-on-success.
+// ===========================================================================
+
+class OfflinePackageCompletionTest {
+
+    private val userId = UUID.fromString("11111111-1111-1111-1111-111111111111")
+    private val subjectId = UUID.fromString("22222222-2222-2222-2222-222222222222")
+    private val otherSubjectId = UUID.fromString("33333333-3333-3333-3333-333333333333")
+    private val oldPackageId = UUID.fromString("44444444-4444-4444-4444-444444444444")
+    private val newPackageId = UUID.fromString("55555555-5555-5555-5555-555555555555")
+    private val installation = "installation-a"
+    private val now = Instant.parse("2026-12-01T12:00:00Z")
+    private val session = OfflineSession(userId, "native-token", installation)
+
+    private class CompletionFakeStore(initial: List<StoredOfflinePackage> = emptyList()) : com.cms.student.security.IOfflinePackageStore {
+        private val records = initial.associateBy { it.envelope.manifest.packageId }.toMutableMap()
+        var invalidations = 0
+            private set
+
+        private fun binding(record: StoredOfflinePackage, userId: UUID, installationId: String) =
+            record.envelope.manifest.userId == userId && record.envelope.manifest.installationId == installationId
+
+        override fun saveEnvelope(envelope: com.cms.student.security.OfflinePackageEnvelope, userId: UUID, installationId: String) {
+            records[envelope.manifest.packageId] = StoredOfflinePackage(1, envelope, RevocationStatus.ACTIVE, Instant.now(), emptyList())
+        }
+
+        override fun load(packageId: UUID, userId: UUID, installationId: String): StoredOfflinePackage? =
+            records[packageId]?.takeIf { binding(it, userId, installationId) }
+
+        override fun listAll(userId: UUID, installationId: String): List<StoredOfflinePackage> =
+            records.values.filter { binding(it, userId, installationId) }.sortedByDescending { it.envelope.manifest.issuedAt }
+
+        override fun replaceQuestionIndex(packageId: UUID, questionIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
+        override fun recordImageOmissionSummary(packageId: UUID, omittedImageCount: Int, userId: UUID, installationId: String) = Unit
+        override fun recordAnswer(answer: OfflineAnswer, userId: UUID, installationId: String): Boolean = false
+        override fun pendingAnswers(packageId: UUID, userId: UUID, installationId: String): List<OfflineAnswer> =
+            load(packageId, userId, installationId)?.answers?.filterNot { it.synced } ?: emptyList()
+        override fun markAnswersSynced(packageId: UUID, localAttemptIds: Collection<UUID>, userId: UUID, installationId: String) = Unit
+        override fun acknowledgeAnswers(accepted: List<OfflineAnswer>, userId: UUID, installationId: String) = Unit
+        override fun updateConfirmedStatus(packageId: UUID, status: RevocationStatus, confirmedAt: Instant?, userId: UUID, installationId: String) = Unit
+        override fun invalidate(packageId: UUID, userId: UUID, installationId: String) {
+            val record = records[packageId] ?: return
+            if (binding(record, userId, installationId) && records.remove(packageId) != null) invalidations++
+        }
+        override fun wipeAll() = records.clear()
+        override fun totalBytes(): Long = 0L
+    }
+
+    private fun envelope(
+        pkgId: UUID,
+        owner: UUID = userId,
+        subjects: List<UUID> = listOf(subjectId),
+        issuedAt: Instant = now.minusSeconds(600),
+        expiresAt: Instant = now.plusSeconds(3600)
+    ) = com.cms.student.security.OfflinePackageEnvelope(
+        com.cms.student.security.OfflinePackageManifest(pkgId, owner, installation, 1, subjects, issuedAt, expiresAt, "nonce", "aad", "signature"),
+        "ciphertext", "tag", "wrapped", "release-token"
+    )
+
+    private fun stored(
+        pkgId: UUID,
+        subjects: List<UUID> = listOf(subjectId),
+        status: RevocationStatus = RevocationStatus.ACTIVE,
+        expiresAt: Instant = now.plusSeconds(3600),
+        answers: List<OfflineAnswer> = emptyList()
+    ): StoredOfflinePackage = StoredOfflinePackage(1, envelope(pkgId, subjects = subjects, expiresAt = expiresAt), status, now, answers)
+
+    private fun pendingAnswerFor(pkgId: UUID): OfflineAnswer = OfflineAnswer(
+        localAttemptId = UUID.randomUUID(), packageId = pkgId, questionId = UUID.randomUUID(),
+        selectedOptionId = UUID.randomUUID(), answeredAt = now, durationSeconds = 10,
+        installationId = installation, synced = false
+    )
+
+    private fun service(
+        runtime: () -> AuthenticatedOfflineRuntimeFacade? = { null },
+        store: CompletionFakeStore = CompletionFakeStore(),
+        executor: Executor = Executor { it.run() },
+        networkAvailable: () -> Boolean = { true }
+    ): OfflinePackageBridgeService = OfflinePackageBridgeService(
+        runtime = runtime,
+        packageStore = store,
+        sessionProvider = { session },
+        installationId = { installation },
+        executor = executor,
+        clock = { now },
+        combinedUsedBytes = { -1L },
+        networkAvailable = networkAvailable
+    )
+
+    private fun request(subject: UUID = subjectId): String = """{"subjectId":"$subject"}"""
+
+    /** A coordinator-shaped facade: persists the envelope (like the real one) and streams the percent. */
+    private class PersistingProgressFacade(
+        private val store: CompletionFakeStore,
+        private val newPackageId: UUID,
+        private val subjects: List<UUID>,
+        private val freshEnvelope: com.cms.student.security.OfflinePackageEnvelope,
+        private val percentTicks: List<Int> = emptyList()
+    ) : AuthenticatedOfflineRuntimeFacade {
+        var facadeCalls = 0
+            private set
+
+        override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
+            facadeCalls++
+            store.saveEnvelope(freshEnvelope, session.studentId, session.installationId)
+            return newPackageId
+        }
+
+        override fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? {
+            facadeCalls++
+            percentTicks.forEach(onProgress)
+            store.saveEnvelope(freshEnvelope, session.studentId, session.installationId)
+            return newPackageId
+        }
+    }
+
+    // --- Owner decision 11: the honest offline fast-fail ---
+
+    @Test
+    fun `offline download attempt answers denied_offline without touching the network`() {
+        val store = CompletionFakeStore()
+        var facadeCalls = 0
+        val runtime = {
+            object : AuthenticatedOfflineRuntimeFacade {
+                override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
+                    facadeCalls++
+                    return null
+                }
+            }
+        }
+        val service = service(runtime = runtime, store = store, networkAvailable = { false })
+        assertEquals(OfflinePackageBridgeService.DENIED_OFFLINE, service.downloadOfflinePackage(request()))
+        assertEquals(0, facadeCalls)
+        assertEquals(0, store.invalidations)
+    }
+
+    @Test
+    fun `offline with a usable stored package still answers ready from the store fast path`() {
+        val store = CompletionFakeStore(listOf(stored(newPackageId)))
+        val service = service(store = store, networkAvailable = { false })
+        assertEquals(OfflinePackageBridgeService.READY, service.downloadOfflinePackage(request()))
+        // The stored package is also openable offline (the pre-check never blocks reads).
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request()))
+    }
+
+    // --- Owner decision 3: the READ-ONLY request-status surface ---
+
+    @Test
+    fun `request status surfaces the in-flight percent and never starts a download`() {
+        val store = CompletionFakeStore()
+        var observedMidDownload: String? = null
+        lateinit var service: OfflinePackageBridgeService
+        val runtime = {
+            object : AuthenticatedOfflineRuntimeFacade {
+                override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? = newPackageId
+                override fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? {
+                    onProgress(42)
+                    observedMidDownload = service.offlinePackageRequestStatus(request())
+                    store.saveEnvelope(envelope(newPackageId), session.studentId, session.installationId)
+                    return newPackageId
+                }
+            }
+        }
+        service = service(runtime = runtime, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals("downloading:42", observedMidDownload)
+        // Terminal state after success.
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status without a percent stays indeterminate`() {
+        val store = CompletionFakeStore()
+        lateinit var service: OfflinePackageBridgeService
+        val runtime = {
+            object : AuthenticatedOfflineRuntimeFacade {
+                override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? = newPackageId
+                override fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? {
+                    onProgress(7)
+                    assertEquals("downloading:7", service.offlinePackageRequestStatus(request()))
+                    store.saveEnvelope(envelope(newPackageId), session.studentId, session.installationId)
+                    return newPackageId
+                }
+            }
+        }
+        service = service(runtime = runtime, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status is read-only for the encrypted store fast path`() {
+        var facadeCalls = 0
+        val runtime = {
+            object : AuthenticatedOfflineRuntimeFacade {
+                override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
+                    facadeCalls++
+                    return null
+                }
+            }
+        }
+        val store = CompletionFakeStore(
+            listOf(
+                stored(newPackageId),
+                stored(UUID.randomUUID(), subjects = listOf(otherSubjectId), expiresAt = now.minusSeconds(60))
+            )
+        )
+        val service = service(runtime = runtime, store = store)
+        // Active + unexpired stored package covering the subject.
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request()))
+        // Polling NEVER started a download.
+        assertEquals(0, facadeCalls)
+        assertEquals(0, store.invalidations)
+        // A different subject with only an expired record answers absent (nothing usable).
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageRequestStatus(request(otherSubjectId)))
+    }
+
+    @Test
+    fun `request status names a server-confirmed revocation`() {
+        val store = CompletionFakeStore(listOf(stored(newPackageId, status = RevocationStatus.REVOKED)))
+        val service = service(store = store)
+        assertEquals(OfflinePackageBridgeService.REVOKED, service.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status keeps a terminal failure observable until the next attempt`() {
+        val store = CompletionFakeStore()
+        val runtime = {
+            object : AuthenticatedOfflineRuntimeFacade {
+                override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? =
+                    throw OfflineTransportException(null, message = "offline")
+            }
+        }
+        val service = service(runtime = runtime, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals("error:network", service.offlinePackageRequestStatus(request()))
+        // Still observable on the next poll — unlike downloadOfflinePackage, the
+        // read-only surface never clears it (the retry does).
+        assertEquals("error:network", service.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status rejects malformed requests with invalid_args`() {
+        val service = service()
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.offlinePackageRequestStatus("not-json"))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.offlinePackageRequestStatus(null))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.offlinePackageRequestStatus("{}"))
+    }
+
+    // --- Owner decision 6: replacement-on-success ---
+
+    @Test
+    fun `a successful re-download supersedes the older overlapping package`() {
+        // The re-download scenario: the OLD package expired (that's why the student
+        // re-downloads) — the store fast path is skipped and the download runs.
+        val old = stored(oldPackageId, expiresAt = now.minusSeconds(60))
+        val store = CompletionFakeStore(listOf(old))
+        val facade = PersistingProgressFacade(store, newPackageId, listOf(subjectId), envelope(newPackageId), percentTicks = listOf(25, 60, 90))
+        val service = service(runtime = { facade }, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageStatus(newPackageId.toString()))
+        // The OLD overlapping package is gone — no stale duplicate row.
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageStatus(oldPackageId.toString()))
+        assertEquals(1, store.invalidations)
+    }
+
+    @Test
+    fun `an older package holding unsynced answers is NEVER auto-deleted`() {
+        // The old package expired while answers were still unsynced — the row (and
+        // its answers) must survive the replacement until the student confirms.
+        val old = stored(oldPackageId, expiresAt = now.minusSeconds(60), answers = listOf(pendingAnswerFor(oldPackageId)))
+        val store = CompletionFakeStore(listOf(old))
+        val facade = PersistingProgressFacade(store, newPackageId, listOf(subjectId), envelope(newPackageId))
+        val service = service(runtime = { facade }, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageStatus(newPackageId.toString()))
+        // The old row (and its unsynced answers) survives until the student confirms:
+        // an expired record answers `absent` on the per-id status (honest — it is
+        // not usable offline anymore) but is STILL LISTED with its pending answers.
+        assertTrue(service.listOfflinePackages().contains(oldPackageId.toString()))
+        assertEquals(OfflinePackageBridgeService.CONFIRM_REQUIRED, service.removeOfflinePackage(oldPackageId.toString()))
+        assertEquals(0, store.invalidations)
+    }
+
+    @Test
+    fun `a non-overlapping subject's package is never superseded`() {
+        val other = stored(UUID.randomUUID(), subjects = listOf(otherSubjectId))
+        val store = CompletionFakeStore(listOf(other))
+        val facade = PersistingProgressFacade(store, newPackageId, listOf(subjectId), envelope(newPackageId))
+        val service = service(runtime = { facade }, store = store)
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request()))
+        assertEquals(OfflinePackageBridgeService.READY, service.offlinePackageRequestStatus(request(otherSubjectId)))
+        assertEquals(0, store.invalidations)
     }
 }

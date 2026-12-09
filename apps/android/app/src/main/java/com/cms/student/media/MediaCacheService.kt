@@ -92,8 +92,9 @@ internal class DownloadState(val contentId: String) {
  *    expiry stored with the entry ([MediaCacheEntry.entitlementExpiresAt]) has
  *    passed (`denied_stale`). Entries without stored expiry stay usable offline —
  *    an online open still re-checks the server, so rights are never faked.
- *  - Over-cap (5 GiB) downloads evict LRU completed entries; protected (in-flight)
- *    entries are never evicted; an un-trimmable plan refuses the download (`quota`).
+ *  - Over-cap (the shared 10 GiB budget) downloads are REFUSED: the fresh entry is
+ *    deleted, existing user content is NEVER auto-evicted to make room (Owner
+ *    decision — the student frees space deliberately), and the call answers `quota`.
  */
 class MediaCacheService(
     private val index: CacheIndex,

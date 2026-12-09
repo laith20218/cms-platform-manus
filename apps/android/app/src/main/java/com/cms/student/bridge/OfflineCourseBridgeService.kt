@@ -62,7 +62,7 @@ data class CourseEpisodeDownloadOutcome(
 class CourseDownloadException(val statusCode: Int?) :
     RuntimeException("course episode download failed with HTTP ${statusCode ?: "n/a"}")
 
-/** The combined 10 GiB shared cap cannot hold the fresh episode even after LRU eviction. */
+/** The combined 10 GiB shared cap cannot hold the fresh episode (no automatic eviction makes room). */
 class CourseQuotaExceededException : RuntimeException("course episode quota exceeded")
 
 /** Download bookkeeping for one episodeId (terminal rows stay observable once). */
@@ -399,15 +399,9 @@ class OfflineCourseBridgeService(
     }
 
     /**
-     * Combined-cap eviction pass (honest, Owner lock): evicts LRU chunked
-     * episodes — never the in-flight or the fresh id — while the
-     * `mediaBytesUsed()` combined usage exceeds [CachePolicy.MAX_CACHE_BYTES].
-     * F5 remediation (H1): `mediaBytesUsed()` already includes the course-chunk
-     * directory's on-disk bytes (ciphertext, staging + aside files) — the fresh
-     * episode's meta total is no longer ADDED on top of it, which double-counted
-     * every episode (~2×) and caused premature `error:quota` refusals and LRU
-     * evictions. When the fresh episode alone busts the cap it is deleted and the
-     * download refuses itself with `error:quota`.
+     * Historical note (retired by the no-eviction Owner decision): this eviction
+     * pass was REPLACED by the shared-capacity check below — existing episodes
+     * are never evicted to make room; only the fresh episode can be refused.
      */
     /**
      * Shared-capacity check (Owner decision, offline follow-up — NO automatic

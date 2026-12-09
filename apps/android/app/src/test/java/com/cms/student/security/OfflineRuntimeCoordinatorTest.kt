@@ -41,6 +41,17 @@ class OfflineRuntimeCoordinatorTest {
         assertTrue(fixture.store.pendingAnswers(packageId, userId, session.installationId).isEmpty())
     }
 
+    @Test fun `progress-aware download streams the client percent verbatim to the caller`() {
+        val fixture = Fixture(active = true)
+        fixture.progressTicks = listOf(11, 47, 98)
+        val observed = mutableListOf<Int>()
+        val downloaded = fixture.coordinator.download(session, subjectId, null) { percent -> observed += percent }
+        assertEquals(packageId, downloaded)
+        // The percent list rides through EXACTLY as the HTTP layer reported it —
+        // no fake numbers, no clamping, no synthesized ticks.
+        assertEquals(listOf(11, 47, 98), observed)
+    }
+
     @Test fun `network failure preserves the confirmed package, pending answers and answers network_failure`() {
         val fixture = Fixture(active = true)
         assertEquals(packageId, fixture.coordinator.download(session, subjectId))
@@ -568,6 +579,10 @@ class OfflineRuntimeCoordinatorTest {
         var statusFailure = false
         var statusRejectAuth = false
         var downloadCalls = 0
+        /** Offline completion follow-up: the progress ticks the fake client streams (defaults to a full 10/55/99 pass). */
+        var progressTicks: List<Int>
+            get() = client.progressTicks
+            set(value) { client.progressTicks = value }
         /** Offline follow-up (req. 17): the revocation source the fake status API reports. */
         var revocationSource: String? = null
         /** Offline follow-up (req. 17): server-confirmed ADMIN revocation notices. */
@@ -586,6 +601,14 @@ class OfflineRuntimeCoordinatorTest {
             override fun issueEntitlement(session: OfflineSession) = "entitlement"
             override fun download(session: OfflineSession, entitlementToken: String, request: OfflinePackageRequest, devicePublicKeySpkiBase64: String): OfflinePackageEnvelope {
                 downloadCalls++
+                return envelope
+            }
+
+            /** Offline completion follow-up: the progress-aware path the bridge streams. */
+            var progressTicks = listOf(10, 55, 99)
+            override fun downloadWithProgress(session: OfflineSession, entitlementToken: String, request: OfflinePackageRequest, devicePublicKeySpkiBase64: String, onProgress: (Int) -> Unit): OfflinePackageEnvelope {
+                downloadCalls++
+                progressTicks.forEach(onProgress)
                 return envelope
             }
             override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {
