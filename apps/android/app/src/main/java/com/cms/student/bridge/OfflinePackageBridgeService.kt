@@ -279,32 +279,33 @@ class OfflinePackageBridgeService(
      * download attempt clears it.
      *
      * Resolution order:
-     *  1. the in-memory request-state map (queued / downloading(:<pct>) / ready /
-     *     denied_auth / error:<code>) — a fresh download attempt clears it;
-     *  2. the encrypted store fast path for the request's subject scope (same
-     *     honest shape as the download fast path): server-confirmed REVOKED →
-     *     `revoked`, expired → `absent` (nothing usable without connectivity),
-     *     active + unexpired → `ready`;
-     *  3. otherwise `absent`.
+     *  1. non-READY in-memory request state (queued / downloading(:<pct>) /
+     *     denied_auth / error:<code>);
+     *  2. the newest matching encrypted-store record determines the current
+     *     request-scope status; only ACTIVE and unexpired permits `ready`;
+     *  3. otherwise `absent`. In-memory READY is only a download-history fact,
+     *     never a substitute for the store's current server-confirmed verdict.
      */
     override fun offlinePackageRequestStatus(requestJson: String?): String {
         val request = parseDownloadRequest(requestJson) ?: return INVALID_ARGS
         val key = PackageDownloadKey(request.subjectId, request.examId)
-        states[key]?.let { return stateCode(it) }
+        states[key]?.let { if (it.phase != PackageDownloadState.Phase.READY) return stateCode(it) }
         val subject = request.subjectId ?: return ABSENT // exam-only scopes cannot match a manifest
         val user = resolveSession(request.accessToken)?.studentId ?: lastWebStudentId ?: return ABSENT
         val now = clock()
         val stored = runCatching { packageStore.listAll(user, installationId()) }.getOrNull() ?: return ABSENT
-        stored.forEach { record ->
-            if (subject in record.envelope.manifest.allowedSubjects) {
-                return when {
-                    record.lastConfirmedStatus == RevocationStatus.REVOKED -> REVOKED
-                    !record.envelope.manifest.expiresAt.isAfter(now) -> ABSENT
-                    else -> READY
-                }
-            }
+        val latest = stored.asSequence()
+            .filter { subject in it.envelope.manifest.allowedSubjects }
+            .maxWithOrNull(
+                compareBy<StoredOfflinePackage> { it.envelope.manifest.issuedAt }
+                    .thenBy { it.envelope.manifest.packageId.toString() }
+            ) ?: return ABSENT
+        return when {
+            latest.lastConfirmedStatus == RevocationStatus.REVOKED -> REVOKED
+            latest.lastConfirmedStatus != RevocationStatus.ACTIVE -> ABSENT
+            !latest.envelope.manifest.expiresAt.isAfter(now) -> ABSENT
+            else -> READY
         }
-        return ABSENT
     }
 
     override fun offlinePackageStatus(packageId: String?): String {
