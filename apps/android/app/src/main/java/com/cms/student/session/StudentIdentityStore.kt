@@ -6,6 +6,16 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.cms.student.bridge.OfflineOpenDecisions
 
+private fun createEncryptedStudentIdentityPreferences(context: Context): SharedPreferences? = runCatching {
+    EncryptedSharedPreferences.create(
+        context,
+        "cms_student_identity",
+        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+}.getOrNull()
+
 /**
  * Offline completion follow-up (Owner decision 10) — the ENCRYPTED store for the
  * student identity the web page publishes for the native watermark (name +
@@ -15,15 +25,7 @@ import com.cms.student.bridge.OfflineOpenDecisions
  */
 class StudentIdentityStore internal constructor(private val preferences: SharedPreferences?) {
 
-    constructor(context: Context) : this(runCatching {
-        EncryptedSharedPreferences.create(
-            context,
-            "cms_student_identity",
-            MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }.getOrNull())
+    constructor(context: Context) : this(createEncryptedStudentIdentityPreferences(context))
 
     fun save(identity: OfflineOpenDecisions.StudentIdentity) {
         runCatching {
