@@ -122,6 +122,47 @@ public sealed partial class OfflineHandlerSecurityTests
         item.ExpiresAt.Should().BeOnOrAfter(now);
     }
 
+    [Fact]
+    public async Task GetOfflinePackages_CorruptedManifestFailsClosedForThatRowOnly()
+    {
+        await using var db = TestDbHelper.CreateInMemoryContext();
+        var student = TestDbHelper.GetTestStudent(db);
+        var subject = TestDbHelper.GetTestSubject(db);
+        var now = DateTime.UtcNow;
+
+        var validId = Guid.NewGuid();
+        var validManifest = new OfflinePackageManifest(validId, student.Id, "listing-installation", 1,
+            new[] { subject.Id }, now.AddMinutes(-5), now.AddHours(1), "nonce", "aad", "signature");
+        var corruptedId = Guid.NewGuid();
+        var corruptedManifest = new OfflinePackageManifest(corruptedId, student.Id, "listing-installation", 1,
+            new[] { subject.Id }, now.AddMinutes(-5), now.AddHours(1), "nonce", "aad", "signature");
+        db.OfflinePackageRecords.AddRange(
+            CreateRecord(validId, student.Id, validManifest, now.AddHours(1), "active"),
+            CreateRecord(corruptedId, student.Id, corruptedManifest, now.AddHours(1), "active"));
+        await db.SaveChangesAsync();
+        // Corrupt the stored manifest JSON of the second record AFTER creation —
+        // unparseable JSON must exclude ONLY that row from the listing.
+        var corruptedRecord = await db.OfflinePackageRecords.SingleAsync(record => record.Id == corruptedId);
+        corruptedRecord.ManifestJson = "{not-valid-json";
+        await db.SaveChangesAsync();
+
+        var handler = new OfflineHandlers(
+            db,
+            new Mock<IUnitOfWork>().Object,
+            new Mock<ICacheService>().Object,
+            OfflineEnabledConfiguration(),
+            new Mock<IOfflinePackageLifecycleService>().Object,
+            new Mock<ISecurityAuditWriter>().Object,
+            new Mock<IPresignedUrlService>().Object);
+
+        // The whole listing must NOT 403: the corrupted row is skipped (fail-closed
+        // for that row) and the student still sees their one valid package.
+        var result = await handler.Handle(new GetOfflinePackagesQuery(student.Id), CancellationToken.None);
+
+        result.Should().ContainSingle();
+        result.Single().PackageId.Should().Be(validId);
+    }
+
     private static OfflinePackageRecord CreateRecord(Guid packageId, Guid studentId, OfflinePackageManifest manifest, DateTime expiresAt, string status) =>
         new(packageId)
         {

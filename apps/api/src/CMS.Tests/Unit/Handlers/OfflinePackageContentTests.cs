@@ -49,7 +49,7 @@ public sealed class OfflinePackageContentTests
             return Task.FromResult(LastEnvelope);
         }
 
-        public Task RevokeAsync(Guid studentId, Guid packageId, string reason, CancellationToken ct = default) =>
+        public Task RevokeAsync(Guid studentId, Guid packageId, string reason, string revokedBy = CMS.Domain.Entities.OfflinePackageRevocation.Student, CancellationToken ct = default) =>
             throw new NotSupportedException();
     }
 

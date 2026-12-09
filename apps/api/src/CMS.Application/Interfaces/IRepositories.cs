@@ -423,7 +423,14 @@ public interface IOfflinePackageCryptoService
 public interface IOfflinePackageLifecycleService
 {
     Task<OfflineEncryptedPackage> IssueAsync(Guid studentId, string installationId, int contentVersion, string idempotencyKey, IReadOnlyList<Guid> allowedSubjects, DateTime expiresAt, ReadOnlyMemory<byte> plaintext, string? devicePublicKeySpki = null, CancellationToken ct = default);
-    Task RevokeAsync(Guid studentId, Guid packageId, string reason, CancellationToken ct = default);
+
+    /// <summary>
+    /// Marks a package REVOKED with the canonical ledger status ("revoked") plus the
+    /// revocation SOURCE (student/admin). The reason is audit context only — it is
+    /// never concatenated into the status (the previous "revoked:&lt;reason&gt;" shape was
+    /// invisible to every Status == "revoked" consumer and left RevokedBy unset).
+    /// </summary>
+    Task RevokeAsync(Guid studentId, Guid packageId, string reason, string revokedBy = CMS.Domain.Entities.OfflinePackageRevocation.Student, CancellationToken ct = default);
 }
 
 /// <summary>

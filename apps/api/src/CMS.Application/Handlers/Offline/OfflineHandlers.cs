@@ -930,14 +930,19 @@ public class OfflineHandlers :
         if (records.Count == 0)
             return new List<OfflinePackageListItemDto>();
 
-        var packages = records.Select(record => new
-        {
-            Record = record,
-            Manifest = JsonSerializer.Deserialize<OfflinePackageManifest>(record.ManifestJson)
-                ?? throw new ForbiddenException("manifest الحزمة غير صالح")
-        }).ToList();
-        if (packages.Any(package => package.Manifest.UserId != req.StudentId || package.Manifest.ExpiresAt <= now || package.Manifest.AllowedSubjects.Count == 0))
-            throw new ForbiddenException("manifest إحدى الحزم لا يطابق الطالب أو انتهى أو لا يملك نطاق محتوى");
+        // One corrupted/foreign manifest must fail CLOSED FOR THAT ROW ONLY — the
+        // row cannot be validated, so it is excluded from the listing (never
+        // surfaced as usable) instead of 403-ing the student's ENTIRE package list.
+        // The client's local encrypted store remains the display authority; this
+        // endpoint is the informational overlay.
+        var packages = records
+            .Select(record => (Record: record, Manifest: TryDeserializeManifest(record.ManifestJson)))
+            .Where(package => package.Manifest is not null
+                && package.Manifest.UserId == req.StudentId
+                && package.Manifest.ExpiresAt > now
+                && package.Manifest.AllowedSubjects.Count > 0)
+            .Select(package => new { package.Record, Manifest = package.Manifest! })
+            .ToList();
 
         var subjectIds = packages.SelectMany(package => package.Manifest.AllowedSubjects).Distinct().ToList();
         var subjects = await _db.Subjects.AsNoTracking()
@@ -1006,4 +1011,15 @@ public class OfflineHandlers :
     }
 
     // No raw encryption key is generated or returned here. Key release belongs to the Phase 36 package service.
+
+    /// <summary>
+    /// Per-row manifest parse for the listing: malformed JSON yields null so the row
+    /// is EXCLUDED (fail-closed for that row only) instead of failing the whole list.
+    /// </summary>
+    private static OfflinePackageManifest? TryDeserializeManifest(string? manifestJson)
+    {
+        if (string.IsNullOrWhiteSpace(manifestJson)) return null;
+        try { return JsonSerializer.Deserialize<OfflinePackageManifest>(manifestJson); }
+        catch (JsonException) { return null; }
+    }
 }
