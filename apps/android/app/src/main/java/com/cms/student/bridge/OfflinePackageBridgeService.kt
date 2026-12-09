@@ -33,6 +33,16 @@ fun interface AuthenticatedOfflineRuntimeFacade {
      * the client cannot know the subject the exam page's CTA never carried.
      */
     fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID?
+
+    /**
+     * Offline completion follow-up — the PROGRESS-aware acquisition. Default
+     * implementation keeps the progressless semantics (existing SAM lambdas and
+     * test fakes stay source-compatible; no fake percent is ever reported — the
+     * bridge state stays indeterminate). The production facade overrides it to
+     * stream the coordinator's truthful percent.
+     */
+    fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? =
+        download(session, subjectId, examId)
 }
 
 /** Download bookkeeping for one subjectId(+optional examId) request key. */
@@ -42,6 +52,13 @@ internal class PackageDownloadState(val key: PackageDownloadKey) {
     @Volatile var phase: Phase = Phase.QUEUED
     @Volatile var packageId: UUID? = null
     @Volatile var errorCode: String? = null
+
+    /**
+     * Offline completion follow-up — the truthful stream percent (0..100) the
+     * HTTP layer reports while the envelope downloads; null when the server sent
+     * no Content-Length (an honest indeterminate download, never a fake number).
+     */
+    @Volatile var percent: Int? = null
 }
 
 /** Requests are keyed by subject scope exactly like MediaCacheService keys by contentId. */
@@ -114,6 +131,14 @@ class OfflinePackageBridgeService(
     private val combinedUsedBytes: () -> Long = { -1L },
     /** F5 remediation (H3): device free-storage floor (StatFs in production). */
     private val availableDiskBytes: () -> Long = { Long.MAX_VALUE },
+    /**
+     * Offline completion follow-up (Owner decision 11): the connectivity probe —
+     * a false answer fails a NEW package download fast with `denied_offline`
+     * instead of a doomed network attempt (the media cache surface uses the same
+     * seam). Default true keeps legacy tests and the offline-start honest-open
+     * paths intact.
+     */
+    private val networkAvailable: () -> Boolean = { true },
     /** F5 remediation (C1): the shared cross-store reservation ledger. */
     private val sharedQuota: SharedQuotaLedger? = null,
     /**
@@ -230,6 +255,12 @@ class OfflinePackageBridgeService(
 
         // Fail-closed feature gate first: a disabled runtime denies regardless of session.
         val facade = runtime() ?: return DENIED_DISABLED
+        // Offline completion follow-up (Owner decision 11): an offline device must
+        // NOT pretend a server download started — the honest fast-fail answers
+        // `denied_offline` exactly like the media cache surface, instead of waiting
+        // for a doomed HTTP connect timeout. A USABLE stored package already
+        // answered `ready` on the store fast path above (it stays openable offline).
+        if (!networkAvailable()) return DENIED_OFFLINE
         val session = resolveSession(request.accessToken) ?: return DENIED_NATIVE_SESSION
 
         val state = PackageDownloadState(key)
@@ -237,6 +268,44 @@ class OfflinePackageBridgeService(
         val fromWebSession = sessionProvider() == null
         executor.execute { runDownload(facade, session, state, fromWebSession) }
         return QUEUED
+    }
+
+    /**
+     * Offline completion follow-up (Owner decisions 3 + 11) — the READ-ONLY status
+     * of one request scope: the same vocabulary as [downloadOfflinePackage], but
+     * answering NEVER starts, restarts or queues anything. The web CTA polls this
+     * to render its truthful inline states; unlike downloadOfflinePackage a
+     * terminal failure row stays observable here until the student's next
+     * download attempt clears it.
+     *
+     * Resolution order:
+     *  1. non-READY in-memory request state (queued / downloading(:<pct>) /
+     *     denied_auth / error:<code>);
+     *  2. the newest matching encrypted-store record determines the current
+     *     request-scope status; only ACTIVE and unexpired permits `ready`;
+     *  3. otherwise `absent`. In-memory READY is only a download-history fact,
+     *     never a substitute for the store's current server-confirmed verdict.
+     */
+    override fun offlinePackageRequestStatus(requestJson: String?): String {
+        val request = parseDownloadRequest(requestJson) ?: return INVALID_ARGS
+        val key = PackageDownloadKey(request.subjectId, request.examId)
+        states[key]?.let { if (it.phase != PackageDownloadState.Phase.READY) return stateCode(it) }
+        val subject = request.subjectId ?: return ABSENT // exam-only scopes cannot match a manifest
+        val user = resolveSession(request.accessToken)?.studentId ?: lastWebStudentId ?: return ABSENT
+        val now = clock()
+        val stored = runCatching { packageStore.listAll(user, installationId()) }.getOrNull() ?: return ABSENT
+        val latest = stored.asSequence()
+            .filter { subject in it.envelope.manifest.allowedSubjects }
+            .maxWithOrNull(
+                compareBy<StoredOfflinePackage> { it.envelope.manifest.issuedAt }
+                    .thenBy { it.envelope.manifest.packageId.toString() }
+            ) ?: return ABSENT
+        return when {
+            latest.lastConfirmedStatus == RevocationStatus.REVOKED -> REVOKED
+            latest.lastConfirmedStatus != RevocationStatus.ACTIVE -> ABSENT
+            !latest.envelope.manifest.expiresAt.isAfter(now) -> ABSENT
+            else -> READY
+        }
     }
 
     override fun offlinePackageStatus(packageId: String?): String {
@@ -426,8 +495,10 @@ class OfflinePackageBridgeService(
             }
         }
         try {
-            val packageId = facade.download(session, state.key.subjectId, state.key.examId)
-                ?: return fail(state, ERROR_DOWNLOAD_FAILED)
+            val packageId = facade.downloadWithProgress(session, state.key.subjectId, state.key.examId) { percent ->
+                // Only truthful 0..99 stream progress — 100 arrives with READY below.
+                state.percent = percent.coerceIn(0, 99)
+            } ?: return fail(state, ERROR_DOWNLOAD_FAILED)
             // F7: a session death during the facade download must not publish READY,
             // rebind the dead web session, or keep the envelope that just landed —
             // the coordinator persisted it inside the facade, so the envelope is
@@ -447,7 +518,16 @@ class OfflinePackageBridgeService(
             }
             state.packageId = packageId
             packageIdToKey[packageId] = state.key
+            state.percent = null
             state.phase = PackageDownloadState.Phase.READY
+            // Offline completion follow-up (Owner decision 6 — replacement-on-success):
+            // the fresh package is downloaded, server-confirmed and VERIFIED, so it
+            // supersedes every older stored package covering the same subjects —
+            // the panel no longer lists a stale duplicate for the subject. A record
+            // still holding UNSYNCED answers is NEVER deleted here (Owner decision 9:
+            // unsent answers are only destroyed behind the student's explicit
+            // confirmation) — its row simply stays until it syncs or is removed.
+            runCatching { invalidateSupersededPackages(packageId, session) }
             if (fromWebSession) {
                 lastWebStudentId = session.studentId
                 onWebStudentBound(session.studentId)
@@ -470,6 +550,32 @@ class OfflinePackageBridgeService(
     private fun fail(state: PackageDownloadState, errorCode: String) {
         state.phase = PackageDownloadState.Phase.ERROR
         state.errorCode = errorCode
+        state.percent = null
+    }
+
+    /**
+     * Owner decision 6 — invalidates every OLDER stored package whose subject
+     * scope overlaps the fresh verified package's (same student + installation),
+     * EXCEPT records holding unsynced answers (Owner decision 9 keeps them until
+     * the student explicitly confirms their destructive removal). Runs only on
+     * the success path, so the current usable package was retained the whole way
+     * through the new one's download + verification.
+     */
+    private fun invalidateSupersededPackages(newPackageId: UUID, session: OfflineSession) {
+        val fresh = packageStore.load(newPackageId, session.studentId, session.installationId) ?: return
+        val freshSubjects = fresh.envelope.manifest.allowedSubjects.toSet()
+        if (freshSubjects.isEmpty()) return
+        packageStore.listAll(session.studentId, session.installationId).forEach { stored ->
+            val id = stored.envelope.manifest.packageId
+            if (id == newPackageId) return@forEach
+            val overlaps = stored.envelope.manifest.allowedSubjects.any { it in freshSubjects }
+            if (!overlaps) return@forEach
+            val pending = runCatching { packageStore.pendingAnswers(id, session.studentId, session.installationId) }
+                .getOrDefault(emptyList())
+            if (pending.isNotEmpty()) return@forEach
+            runCatching { packageStore.invalidate(id, session.studentId, session.installationId) }
+            packageIdToKey.remove(id)?.let { key -> states.remove(key) }
+        }
     }
 
     // =====================================================================
@@ -590,7 +696,7 @@ class OfflinePackageBridgeService(
 
     private fun stateCode(state: PackageDownloadState): String = when (state.phase) {
         PackageDownloadState.Phase.QUEUED -> QUEUED
-        PackageDownloadState.Phase.DOWNLOADING -> DOWNLOADING
+        PackageDownloadState.Phase.DOWNLOADING -> state.percent?.let { "$DOWNLOADING:$it" } ?: DOWNLOADING
         PackageDownloadState.Phase.READY -> READY
         PackageDownloadState.Phase.DENIED_AUTH -> DENIED_AUTH
         PackageDownloadState.Phase.ERROR -> "$ERROR:${state.errorCode ?: "unknown"}"
@@ -613,8 +719,10 @@ class OfflinePackageBridgeService(
         const val DENIED_NATIVE_SESSION = "denied_native_session" // no native session AND no usable web token
         const val DENIED_DISABLED = "denied_disabled"           // BuildConfig offline trusted client is OFF (fail closed)
         const val DENIED_AUTH = "denied_auth"                   // server answered 401/403 for the resolved session
+        /** Offline completion follow-up (Owner decision 11): no connectivity — a server download cannot start. */
+        const val DENIED_OFFLINE = "denied_offline"             // the honest fast-fail before any network attempt
         const val QUEUED = "queued"                             // download enqueued on the executor
-        const val DOWNLOADING = "downloading"                   // already in flight for this subject scope
+        const val DOWNLOADING = "downloading"                   // already in flight for this subject scope ("downloading:<pct>" when the stream reports one)
         const val READY = "ready"                               // stored, server-confirmed ACTIVE, expiry in the future
         const val ERROR = "error"                               // terminal engine failure ("error:<code>")
 

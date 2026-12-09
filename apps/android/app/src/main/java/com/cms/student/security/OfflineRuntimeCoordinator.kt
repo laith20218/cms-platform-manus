@@ -64,11 +64,21 @@ class OfflineRuntimeCoordinator(
      * must then still carry a non-empty subject scope (fail-closed), while the
      * per-subject membership check only applies when the caller KNEW a subject.
      */
-    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? {
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID? = null): UUID? =
+        download(session, subjectId, examId) { }
+
+    /**
+     * Offline completion follow-up — the progress-aware download: [onProgress]
+     * receives the truthful integer percent (0..100) while the envelope streams
+     * in, when the server reports a Content-Length. The percent is ONLY progress
+     * reporting — verification, status confirmation and persistence semantics
+     * are identical to the progressless path.
+     */
+    fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? {
         val activeVerifier = enabledVerifierOrNull() ?: return null
         val entitlement = packageClient.issueEntitlement(session)
         val request = OfflinePackageRequest(subjectId, examId, UUID.randomUUID().toString())
-        val envelope = packageClient.download(session, entitlement, request, publicKeyProvider())
+        val envelope = packageClient.downloadWithProgress(session, entitlement, request, publicKeyProvider(), onProgress)
         // F12: the download interactions above just re-anchored the trusted
         // clock (production wires the anchor into every HTTPS response) — an
         // uncertain clock here fails the download closed.

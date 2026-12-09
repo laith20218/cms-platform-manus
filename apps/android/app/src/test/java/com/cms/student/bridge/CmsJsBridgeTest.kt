@@ -87,6 +87,10 @@ class CmsJsBridgeTest {
             packageCalls.add("download:$requestJson")
             return OfflinePackageBridgeService.QUEUED
         }
+        override fun offlinePackageRequestStatus(requestJson: String?): String {
+            packageCalls.add("requestStatus:$requestJson")
+            return OfflinePackageBridgeService.ABSENT
+        }
         override fun offlinePackageStatus(packageId: String?): String {
             packageCalls.add("status:$packageId")
             return OfflinePackageBridgeService.READY
@@ -265,7 +269,7 @@ class CmsJsBridgeTest {
     }
 
     @Test
-    fun `the js surface is exactly the twenty seven approved methods`() {
+    fun `the js surface is exactly the twenty eight approved methods`() {
         val jsMethodNames = CmsJsBridge::class.java.methods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }
             .map { it.name }
@@ -282,7 +286,10 @@ class CmsJsBridgeTest {
                 "removeOfflineCourseEpisode", "openOfflineCourseEpisode",
                 // Offline follow-up (reqs. 17 + 25): the admin-revocation notices
                 // (safe rows only) + the truthful shared storage summary (numbers only).
-                "listOfflineAdminRevocations", "getOfflineStorageSummary"
+                "listOfflineAdminRevocations", "getOfflineStorageSummary",
+                // Offline completion follow-up (Owner decisions 3 + 11): the READ-ONLY
+                // request-scope status — safe status codes only, never starts a download.
+                "offlinePackageRequestStatus"
             ),
             jsMethodNames
         )
@@ -455,6 +462,7 @@ class CmsJsBridgeTest {
         val throwingPackages = object : OfflinePackageBridgeSurface {
             override fun listOfflinePackages(): String = error("boom")
             override fun downloadOfflinePackage(requestJson: String?): String = error("boom")
+            override fun offlinePackageRequestStatus(requestJson: String?): String = error("boom")
             override fun offlinePackageStatus(packageId: String?): String = error("boom")
             override fun removeOfflinePackage(packageId: String?): String = error("boom")
             override fun removeOfflinePackageConfirmed(packageId: String?): String = error("boom")

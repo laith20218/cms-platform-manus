@@ -32,6 +32,7 @@ import com.cms.student.shell.ShellUrlPolicy
  * window.CmsNative.listOfflinePackages()   // W2: JSON array of safe package rows (no paths/tokens)
  * window.CmsNative.downloadOfflinePackage(requestJson) // W2: start a question-package download
  * window.CmsNative.offlinePackageStatus(packageId)      // W2: queued|downloading|ready|revoked|denied_auth|error:*|absent
+ * window.CmsNative.offlinePackageRequestStatus(requestJson) // Offline completion: READ-ONLY scope status (downloading:<pct> rides the media-cache shape); never starts a download
  * window.CmsNative.removeOfflinePackage(packageId)      // W2: delete one stored package (confirm_required when unsynced answers exist)
  * window.CmsNative.removeOfflinePackageConfirmed(packageId) // W2 revocation-confirm: the explicit post-warning deletion
  * window.CmsNative.openOfflineExam(packageId)           // W3: launch the hardened offline exam webview
@@ -40,7 +41,7 @@ import com.cms.student.shell.ShellUrlPolicy
  * window.CmsNative.ensureCourseEpisodeLocal(episodeJson) // W5b-i: start a chunked hosted-episode download
  * window.CmsNative.courseEpisodeStatus(episodeId)        // W5b-i: absent|queued|downloading|ready|denied_auth|error:*
  * window.CmsNative.removeOfflineCourseEpisode(episodeId) // W5b-i: delete one downloaded episode (chunks + meta)
- * window.CmsNative.openOfflineCourseEpisode(episodeId)   // W5b-i: "error:playback_pending" until Wave 5b-ii
+ * window.CmsNative.openOfflineCourseEpisode(episodeId)   // W5b-ii: launch the chunked offline player for a downloaded episode
  * ```
  *
  * Origin guard (mandatory): every method body resolves the WebView's current URL via
@@ -100,8 +101,8 @@ import com.cms.student.shell.ShellUrlPolicy
  * anything (the answers are status strings, not data), and cannot choose an
  * arbitrary URL (the native side derives the frozen API route from the
  * UUID-validated episode id). Deletion is self-inflicted nuisance, same as
- * the packages surface. `openOfflineCourseEpisode` answers the honest interim
- * `error:playback_pending` — no viewer launches this wave.
+ * the packages surface. `openOfflineCourseEpisode` launches the chunked
+ * offline player (Wave 5b-ii) — it answers `opening` on success.
  *
  * Forbidden and absent: token accessors (getAccessToken/getRefreshToken), password
  * APIs, raw filesystem paths, arbitrary URL fetch (the native side derives the
@@ -301,6 +302,20 @@ class CmsJsBridge(
         } else OfflinePackageBridgeService.ABSENT
 
     /**
+     * Offline completion follow-up (Owner decisions 3 + 11) — the READ-ONLY status
+     * of one request scope (subjectId/examId request JSON): the web CTA polls it
+     * for its truthful inline states. Answering never starts or restarts a
+     * download; `downloading:<pct>` rides the same shape the media cache surface
+     * already uses. Non-allowlisted origins get the safe `absent`.
+     */
+    @JavascriptInterface
+    fun offlinePackageRequestStatus(requestJson: String?): String =
+        if (isOriginAllowed()) {
+            if (requestJson.isNullOrBlank() || requestJson.length > MAX_PACKAGE_REQUEST_JSON_CHARS) OfflinePackageBridgeService.INVALID_ARGS
+            else guarded({ packageApi.offlinePackageRequestStatus(requestJson) }, OfflinePackageBridgeService.ABSENT)
+        } else OfflinePackageBridgeService.ABSENT
+
+    /**
      * Deletes one stored package (encrypted store invalidation). W2
      * (revocation-confirm): answers `confirm_required` — deleting NOTHING — while
      * the record holds unsynced answers; only [removeOfflinePackageConfirmed]
@@ -387,8 +402,8 @@ class CmsJsBridge(
         } else OfflineCourseBridgeService.ABSENT
 
     /**
-     * Opens one downloaded episode — the honest interim Wave 5b-i answer is
-     * `error:playback_pending` (chunked playback lands in Wave 5b-ii).
+     * Opens one downloaded episode: launches the chunked offline player
+     * (OfflineCoursePlayerActivity, Wave 5b-ii) for a stored, unexpired episode.
      */
     @JavascriptInterface
     fun openOfflineCourseEpisode(episodeId: String?): String =

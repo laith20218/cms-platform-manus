@@ -155,6 +155,21 @@ class HttpsOfflinePackageClient(
         entitlementToken: String,
         request: OfflinePackageRequest,
         devicePublicKeySpkiBase64: String
+    ): OfflinePackageEnvelope = downloadWithProgress(session, entitlementToken, request, devicePublicKeySpkiBase64) { }
+
+    /**
+     * Offline completion follow-up — the envelope download reports a truthful
+     * percent when the server sends Content-Length: the response body is read in
+     * bounded chunks (never a whole-package buffer) and the callback receives the
+     * integer percent of the reported length. Without Content-Length the callback
+     * simply never fires — the caller keeps its honest indeterminate state.
+     */
+    override fun downloadWithProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        request: OfflinePackageRequest,
+        devicePublicKeySpkiBase64: String,
+        onProgress: (Int) -> Unit
     ): OfflinePackageEnvelope {
         require(entitlementToken.isNotBlank()) { "Entitlement token is required" }
         require(devicePublicKeySpkiBase64.isNotBlank()) { "Android package public key is required" }
@@ -173,7 +188,8 @@ class HttpsOfflinePackageClient(
                 "X-Entitlement" to entitlementToken,
                 "X-Idempotency-Key" to request.idempotencyKey,
                 "X-Offline-Package-Public-Key" to devicePublicKeySpkiBase64
-            )
+            ),
+            onProgress = onProgress
         )
         return parseEnvelope(response)
     }
@@ -264,7 +280,8 @@ class HttpsOfflinePackageClient(
         relativePath: String,
         session: OfflineSession,
         body: String?,
-        extraHeaders: Map<String, String>
+        extraHeaders: Map<String, String>,
+        onProgress: ((Int) -> Unit)? = null
     ): JsonObject {
         if (session.accessToken.isBlank() || session.installationId.isBlank()) {
             throw OfflineTransportException(message = "Authenticated installation session is required")
@@ -301,7 +318,7 @@ class HttpsOfflinePackageClient(
             }
             val contentType = connection.contentType.orEmpty().lowercase()
             if (!contentType.startsWith("application/json")) throw OfflineTransportException(code, "Offline endpoint returned an unexpected content type")
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val text = readBody(connection, onProgress)
             val parsed = JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw OfflineTransportException(code, "Offline endpoint returned an invalid JSON object")
             anchorFromServerResponse(connection)
@@ -313,6 +330,43 @@ class HttpsOfflinePackageClient(
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * Offline completion follow-up — bounded-chunk body read. A null callback keeps
+     * the simple readText path; a progress callback reads 64 KiB chunks and, when
+     * the server sent Content-Length, reports the integer percent (monotonic —
+     * only forward moves reach the callback).
+     */
+    private fun readBody(connection: HttpsURLConnection, onProgress: ((Int) -> Unit)?): String {
+        val stream = connection.inputStream
+        if (onProgress == null) {
+            return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
+        val total = connection.contentLengthLong
+        if (total <= 0L) {
+            // No Content-Length: an honest indeterminate download — the callback
+            // never fires with a made-up percent.
+            return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
+        val buffer = ByteArray(64 * 1024)
+        val payload = java.io.ByteArrayOutputStream()
+        var read = 0L
+        var lastPercent = -1
+        stream.use { input ->
+            while (true) {
+                val chunk = input.read(buffer)
+                if (chunk < 0) break
+                payload.write(buffer, 0, chunk)
+                read += chunk
+                val percent = ((read * 100) / total).toInt().coerceIn(0, 100)
+                if (percent > lastPercent) {
+                    lastPercent = percent
+                    onProgress(percent)
+                }
+            }
+        }
+        return payload.toString("UTF-8")
     }
 
     /**

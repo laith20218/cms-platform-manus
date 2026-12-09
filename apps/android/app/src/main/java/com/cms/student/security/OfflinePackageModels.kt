@@ -428,6 +428,22 @@ interface IOfflinePackageClient {
 
     @Throws(OfflineTransportException::class)
     fun download(session: OfflineSession, entitlementToken: String, request: OfflinePackageRequest, devicePublicKeySpkiBase64: String): OfflinePackageEnvelope
+
+    /**
+     * Offline completion follow-up — the PROGRESS-aware download: same contract as
+     * [download], plus a percent callback (0..100) fed from the response's
+     * Content-Length when the server reports one. Implementations that predate the
+     * surface keep the abstract [download] path (the default ignores progress) —
+     * additive, so every existing fake keeps compiling and honest.
+     */
+    @Throws(OfflineTransportException::class)
+    fun downloadWithProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        request: OfflinePackageRequest,
+        devicePublicKeySpkiBase64: String,
+        onProgress: (Int) -> Unit
+    ): OfflinePackageEnvelope = download(session, entitlementToken, request, devicePublicKeySpkiBase64)
 }
 
 class OfflineTransportException(val statusCode: Int? = null, message: String, cause: Throwable? = null) : Exception(message, cause)

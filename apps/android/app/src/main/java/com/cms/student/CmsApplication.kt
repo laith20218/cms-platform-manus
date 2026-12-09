@@ -266,7 +266,10 @@ class CmsApplication : Application() {
     /** Per-type offline byte totals for the truthful storage summary surface. */
     fun offlineStorageSummary(): StorageSummary = StorageSummary(
         mediaBytes = runCatching { mediaCache().catalogEntries().sumOf { it.bytes } }.getOrDefault(0L),
-        episodeBytes = runCatching { courseChunkStore.listMetas().sumOf { it.totalBytes } }.getOrDefault(0L),
+        // Offline completion follow-up: episodes account by the SAME REAL
+        // directory bytes the 10 GiB budget enforces (the previous meta-total
+        // sum could drift from the enforced figure — never fake a summary).
+        episodeBytes = courseChunkStoreDirectoryBytes(),
         packageBytes = runCatching { offlinePackageStore.totalBytes() }.getOrDefault(0L),
         capBytes = com.cms.student.media.CachePolicy.MAX_CACHE_BYTES
     )
@@ -451,6 +454,13 @@ class CmsApplication : Application() {
         ) { activeSessionForMedia() }
     }
 
+    /**
+     * Offline completion follow-up: the SHARED connectivity probe — the media
+     * cache and the package-bridge service consume the same ConnectivityManager
+     * read (`denied_offline` semantics stay identical across surfaces).
+     */
+    private val networkAvailability by lazy { ConnectivityNetworkAvailability(this) }
+
     private val mediaCacheService: MediaCacheService by lazy {
         MediaCacheService(
             index = CacheIndex(EncryptedMediaCachePersistence(this)),
@@ -460,7 +470,7 @@ class CmsApplication : Application() {
             progressBus = mediaProgressBus,
             executor = mediaExecutor,
             opener = NativeMediaOpener(this),
-            networkAvailability = ConnectivityNetworkAvailability(this),
+            networkAvailability = networkAvailability,
             clock = Instant::now,
             sessionProvider = ::activeSessionForMedia,
             sessionRefresher = ::rotateNativeSessionForMedia,
@@ -727,8 +737,16 @@ class CmsApplication : Application() {
             // Null runtime (BuildConfig OFF) → the whole packages surface fails closed.
             runtime = {
                 runtime?.let { coordinator ->
-                    AuthenticatedOfflineRuntimeFacade { session, subjectId, examId ->
-                        coordinator.download(session, subjectId, examId)
+                    // Offline completion follow-up: the facade overrides the
+                    // progress-aware acquisition so the bridge state streams the
+                    // coordinator's truthful percent (no fake numbers — no
+                    // Content-Length means no percent callbacks at all).
+                    object : AuthenticatedOfflineRuntimeFacade {
+                        override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? =
+                            coordinator.download(session, subjectId, examId)
+
+                        override fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? =
+                            coordinator.download(session, subjectId, examId, onProgress)
                     }
                 }
             },
@@ -785,6 +803,11 @@ class CmsApplication : Application() {
             // revocation notices (package + pending answers already deleted).
             adminRevocationNotices = { recentAdminRevocations() },
             availableDiskBytes = { availableDeviceStorageBytes() },
+            // Offline completion follow-up (Owner decision 11): the same
+            // connectivity probe the media cache uses — offline devices fail NEW
+            // package downloads fast with `denied_offline` instead of a doomed
+            // network attempt.
+            networkAvailable = { networkAvailability() },
             sharedQuota = offlineSharedQuotaLedger
         )
     }
