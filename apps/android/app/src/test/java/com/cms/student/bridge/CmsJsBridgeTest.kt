@@ -148,6 +148,7 @@ class CmsJsBridgeTest {
         courseApi: OfflineCourseBridgeSurface = fakeCourseApi,
         tokenSeal: TokenSeal = fakeSeal,
         webSessionEnd: WebSessionEndApi = fakeWebSessionEnd,
+        studentIdentityPublisher: (String?) -> Boolean = { false },
         currentUrl: () -> String?
     ): CmsJsBridge =
         CmsJsBridge(
@@ -159,7 +160,8 @@ class CmsJsBridgeTest {
             packageApi = packageApi,
             courseApi = courseApi,
             tokenSeal = tokenSeal,
-            webSessionEnd = webSessionEnd
+            webSessionEnd = webSessionEnd,
+            studentIdentityPublisher = studentIdentityPublisher
         )
 
     @Test
@@ -269,7 +271,7 @@ class CmsJsBridgeTest {
     }
 
     @Test
-    fun `the js surface is exactly the twenty eight approved methods`() {
+    fun `the js surface is exactly the twenty nine approved methods`() {
         val jsMethodNames = CmsJsBridge::class.java.methods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }
             .map { it.name }
@@ -289,7 +291,10 @@ class CmsJsBridgeTest {
                 "listOfflineAdminRevocations", "getOfflineStorageSummary",
                 // Offline completion follow-up (Owner decisions 3 + 11): the READ-ONLY
                 // request-scope status — safe status codes only, never starts a download.
-                "offlinePackageRequestStatus"
+                "offlinePackageRequestStatus",
+                // Offline completion follow-up (Owner decision 10): the page's
+                // name/number publish for the NATIVE watermark (display-only).
+                "publishStudentIdentity"
             ),
             jsMethodNames
         )
@@ -546,5 +551,39 @@ class CmsJsBridgeTest {
     fun `a throwing web session end seam degrades to the error code instead of surfacing to js`() {
         val bridge = bridge(webSessionEnd = WebSessionEndApi { error("boom") }) { "https://app.cms.example.com/" }
         assertEquals(OfflinePackageBridgeService.ERROR, bridge.notifyWebSessionEnded())
+    }
+
+    // ===== Offline completion follow-up (Owner decision 10) — the identity publish =====
+
+    @Test
+    fun `the identity publish reaches the publisher only on the allowlisted origin`() {
+        var published: String? = null
+        val bridge = bridge(studentIdentityPublisher = { json ->
+            published = json
+            true
+        }) { "https://app.cms.example.com/dashboard" }
+        assertEquals("published", bridge.publishStudentIdentity("""{"fullName":"طالب","studentNumber":"2026"}"""))
+        assertEquals("""{"fullName":"طالب","studentNumber":"2026"}""", published)
+
+        // A foreign origin never reaches the publisher — no identity stamp.
+        val foreign = bridge(studentIdentityPublisher = { json ->
+            published = json
+            true
+        }) { "https://evil.example.com/dashboard" }
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, foreign.publishStudentIdentity("""{"fullName":"طالب"}"""))
+    }
+
+    @Test
+    fun `the identity publish fails closed on oversized blank and rejected payloads`() {
+        val bridge = bridge(studentIdentityPublisher = { true }) { "https://app.cms.example.com/" }
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.publishStudentIdentity(null))
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, bridge.publishStudentIdentity("  "))
+        assertEquals(
+            OfflinePackageBridgeService.INVALID_ARGS,
+            bridge.publishStudentIdentity("""{"fullName":"${"x".repeat(4000)}"}""")
+        )
+        // The publisher's own rejection (fail-closed parse downstream) answers invalid_args.
+        val rejecting = bridge(studentIdentityPublisher = { false }) { "https://app.cms.example.com/" }
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, rejecting.publishStudentIdentity("""{"fullName":"طالب"}"""))
     }
 }

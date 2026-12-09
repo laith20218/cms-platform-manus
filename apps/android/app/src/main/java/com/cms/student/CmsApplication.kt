@@ -206,6 +206,9 @@ class CmsApplication : Application() {
         lastWebStudentId = null
         offlineCourseBridgeService.reset()
         runCatching { courseChunkStore.deleteAll() }
+        // Offline completion follow-up (Owner decision 10): the watermark identity
+        // belongs to the logged-out student — never inheritable by the next account.
+        runCatching { studentIdentityStore.clear() }
     }
 
     /**
@@ -355,6 +358,69 @@ class CmsApplication : Application() {
 
     /** The shared encrypted package store (subject resolution in the exam runner). */
     fun offlinePackageStoreForExams(): IOfflinePackageStore = offlinePackageStore
+
+    // =====================================================================
+    // Offline completion follow-up — published student identity + wipe impact
+    // =====================================================================
+
+    /** The encrypted name/student-number store the watermark renders (Owner decision 10). */
+    private val studentIdentityStore by lazy { com.cms.student.session.StudentIdentityStore(this) }
+
+    /**
+     * The web page's identity publish for the native WATERMARK. Display-only
+     * data, validated fail-closed (malformed/oversized → false, nothing stored).
+     */
+    fun publishStudentIdentity(rawJson: String?): Boolean {
+        val identity = com.cms.student.bridge.OfflineOpenDecisions.StudentIdentity.fromJson(rawJson) ?: return false
+        studentIdentityStore.save(identity)
+        return true
+    }
+
+    /** The published identity (null → the native surfaces render no watermark). */
+    fun nativeStudentIdentity(): com.cms.student.bridge.OfflineOpenDecisions.StudentIdentity? = studentIdentityStore.load()
+
+    /**
+     * Owner decision 9 — the counted offline losses a native logout would cause,
+     * feeding the mandatory confirmation dialog. Pure counts, no store reads on
+     * the UI thread beyond the bounded listings below.
+     */
+    fun offlineWipeImpact(): com.cms.student.bridge.OfflineOpenDecisions.WipeImpactCounts {
+        val session = offlineExamSession()
+        val packages = session?.let {
+            runCatching { offlinePackageStore.listAll(it.studentId, it.installationId) }.getOrDefault(emptyList())
+        } ?: emptyList()
+        val pendingAnswers = packages.sumOf { stored ->
+            runCatching { offlinePackageStore.pendingAnswers(stored.envelope.manifest.packageId, session!!.studentId, session.installationId) }
+                .getOrDefault(emptyList()).size
+        }
+        return com.cms.student.bridge.OfflineOpenDecisions.WipeImpactCounts(
+            savedPackages = packages.size,
+            pendingAnswers = pendingAnswers,
+            cachedFiles = runCatching { mediaCache().catalogEntries().size }.getOrDefault(0),
+            downloadedEpisodes = runCatching { courseChunkStore.listMetas().size }.getOrDefault(0)
+        )
+    }
+
+    /**
+     * Offline completion follow-up (Owner decision 12): the pure open decision for
+     * a stored package — the exam WEBVIEW fallback button and the offline catalog
+     * render exactly what this returns (open the NATIVE player / honest refusal).
+     */
+    fun storedPackageOpenDecision(packageId: UUID): com.cms.student.bridge.OfflineOpenDecisions.StoredPackageOpenFallback? {
+        val session = offlineExamSession() ?: return null
+        val stored = runCatching { offlinePackageStore.load(packageId, session.studentId, session.installationId) }.getOrNull()
+            ?: return com.cms.student.bridge.OfflineOpenDecisions.StoredPackageOpenFallback.Refused(
+                com.cms.student.bridge.OfflineOpenDecisions.StoredPackageOpenFallback.Reason.NO_SUBJECT_SCOPE
+            )
+        val now = trustedClock().now() ?: return null // uncertain clock → no verdict, never a guess
+        return com.cms.student.bridge.OfflineOpenDecisions.openFallback(
+            packageId,
+            stored.lastConfirmedStatus,
+            stored.envelope.manifest.expiresAt,
+            stored.envelope.manifest.allowedSubjects,
+            now
+        )
+    }
 
     /**
      * F3 — the stored manifest's contentVersion for the CURRENT native session, or
@@ -787,6 +853,9 @@ class CmsApplication : Application() {
                 mediaCacheService.wipe()
                 offlineCourseBridgeService.reset()
                 runCatching { courseChunkStore.deleteAll() }
+                // Phase P full wipe (web session ended, no native session survived):
+                // the web student's identity publish dies with its session too.
+                runCatching { studentIdentityStore.clear() }
             },
             // F5 remediation (audit H3/C1): package downloads join the 10 GiB
             // combined budget — disk-floor + combined-usage pre-gate, the shared

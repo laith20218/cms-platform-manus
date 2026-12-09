@@ -10,7 +10,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.cms.student.CmsApplication
 import com.cms.student.R
+import com.cms.student.shell.WatermarkOverlay
 
 /**
  * In-app reader for cached text/HTML library files.
@@ -60,6 +62,10 @@ class TextReaderActivity : MediaViewerActivity() {
             runOnUiThread { render(text) }
         }
         setContentView(rootLayout)
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the protected content (absent when the
+        // page never published an identity).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
     }
 
     private fun render(text: String) {

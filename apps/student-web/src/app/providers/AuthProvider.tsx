@@ -18,6 +18,9 @@ import { isSessionEndingFailure } from '@/utils/api-error';
 // fresh login re-attempts first-visit downloads.
 import { countPendingOfflineAnswers } from '@/features/offline/offlineLogoutGuard';
 import { clearAutoPackageMarkers } from '@/features/offline/useAutoSubjectPackage';
+// Offline completion follow-up (Owner decision 10): publish the logged-in
+// student's name + number to the shell for the NATIVE watermark overlay.
+import { nativePublishStudentIdentity } from '@/utils/native-bridge';
 import { CenteredDialog } from '@/components/ui/Overlays';
 import { AuthContext, type User } from './auth-context';
 
@@ -32,6 +35,14 @@ const RETRY_BASE_DELAY_MS = 2000;
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Offline completion follow-up (Owner decision 10): whenever an
+  // authenticated user is present (instant hydration, login, or /me verify),
+  // publish the watermark identity to the shell. Feature-detected and
+  // fail-closed — older shells no-op, and the publish never blocks the UI.
+  useEffect(() => {
+    if (user) nativePublishStudentIdentity(user);
+  }, [user]);
 
   useEffect(() => {
     // Task 2 (Night) + Wave A hardening — «تذكّرني» restore:

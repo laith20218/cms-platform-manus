@@ -89,6 +89,11 @@ class ShellActivity : AppCompatActivity() {
                 // access-only 24-hour native session before the media download.
                 ensureNativeSession = { webToken ->
                     (application as CmsApplication).exchangeNativeSession(webToken)
+                },
+                // Offline completion follow-up (Owner decision 10): the page's
+                // name/student-number publish for the native watermark overlay.
+                studentIdentityPublisher = { identityJson ->
+                    (application as CmsApplication).publishStudentIdentity(identityJson)
                 }
             )
         )

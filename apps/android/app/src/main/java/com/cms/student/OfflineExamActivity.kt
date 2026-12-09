@@ -25,6 +25,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.text.HtmlCompat
 import com.cms.student.bridge.OrderingArrangement
+import com.cms.student.shell.WatermarkOverlay
 import com.cms.student.security.OfflineAnswerPair
 import com.cms.student.security.OfflineMatchingItem
 import com.cms.student.security.OfflineQuestion
@@ -155,6 +156,10 @@ class OfflineExamActivity : AppCompatActivity() {
         }
         content.addView(status)
         setContentView(ScrollView(this).apply { addView(content) })
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the exam content — the native twin of the
+        // web page's useWatermark overlay (absent when nothing was published).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
     }
 
     private fun restoreCapturedState(savedInstanceState: Bundle?) {

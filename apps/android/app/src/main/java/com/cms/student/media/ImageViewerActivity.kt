@@ -10,7 +10,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.cms.student.CmsApplication
 import com.cms.student.R
+import com.cms.student.shell.WatermarkOverlay
 
 /**
  * In-app image viewer for a cached, encrypted image: decode from decrypted bytes
@@ -70,6 +72,10 @@ class ImageViewerActivity : MediaViewerActivity() {
         controls.addView(zoomOut)
         rootLayout.addView(controls)
         setContentView(rootLayout)
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the protected content (absent when the
+        // page never published an identity).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
 
         onBackground {
             val bytes = store.readBytes(id) ?: run {
