@@ -434,7 +434,7 @@ public class OfflineHandlers :
 
         var manifest = JsonSerializer.Deserialize<OfflinePackageManifest>(package.ManifestJson)
             ?? throw new ForbiddenException("manifest الحزمة غير صالح");
-        if (manifest.UserId != req.StudentId || manifest.AllowedSubjects.Count == 0)
+        if (manifest.UserId != req.StudentId || manifest.AllowedSubjects is null || manifest.AllowedSubjects.Count == 0)
         {
             await _audit.LogSecurityEventAsync(req.StudentId, null, SecurityEventType.OfflineSyncRejected, SecuritySeverity.Warning, "Offline sync rejected by manifest validation", ct: ct);
             throw new ForbiddenException("manifest الحزمة لا يطابق الطالب أو لا يملك نطاق محتوى");
@@ -940,6 +940,7 @@ public class OfflineHandlers :
             .Where(package => package.Manifest is not null
                 && package.Manifest.UserId == req.StudentId
                 && package.Manifest.ExpiresAt > now
+                && package.Manifest.AllowedSubjects is not null
                 && package.Manifest.AllowedSubjects.Count > 0)
             .Select(package => new { package.Record, Manifest = package.Manifest! })
             .ToList();
