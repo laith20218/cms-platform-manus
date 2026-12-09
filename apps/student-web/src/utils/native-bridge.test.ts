@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getNativeAppVersion,
   getNativeInstallationId,
@@ -7,6 +7,7 @@ import {
   isSealedValue,
   isTokenSealAvailable,
   nativeNotifyWebSessionEnded,
+  nativePublishStudentIdentity,
   sealForLocalPersistence,
   unsealForLocalPersistence,
 } from './native-bridge';
@@ -228,5 +229,56 @@ describe('native web-session-end notification (Phase P)', () => {
       notifyWebSessionEnded: () => { throw new Error('bridge unavailable'); },
     });
     expect(nativeNotifyWebSessionEnded()).toBeNull();
+  });
+});
+
+describe('native student identity publish (offline completion, Owner decision 10)', () => {
+  it('is an honest no-op outside the shell and on older shells', () => {
+    removeNativeBridge();
+    expect(nativePublishStudentIdentity({ fullName: 'طالب' })).toBe(false);
+
+    installNativeBridge({}); // no publishStudentIdentity method
+    expect(nativePublishStudentIdentity({ fullName: 'طالب', studentNumber: '2026' })).toBe(false);
+  });
+
+  it('serializes the name and number and surfaces the published verdict', () => {
+    const spy = vi.fn<(identityJson: string) => string>(() => 'published');
+    installNativeBridge({ publishStudentIdentity: spy });
+    expect(nativePublishStudentIdentity({ fullName: ' طالب التجربة ', studentNumber: ' 2026123 ' })).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(spy.mock.calls[0][0] as string)).toEqual({
+      fullName: 'طالب التجربة',
+      studentNumber: '2026123',
+    });
+  });
+
+  it('omits a blank student number and fails closed on a blank name or a rejected publish', () => {
+    const spy = vi.fn<(identityJson: string) => string>(() => 'published');
+    installNativeBridge({ publishStudentIdentity: spy });
+    expect(nativePublishStudentIdentity({ fullName: 'طالب' })).toBe(true);
+    expect(JSON.parse(spy.mock.calls[0][0] as string)).toEqual({ fullName: 'طالب' });
+
+    expect(nativePublishStudentIdentity({ fullName: '   ' })).toBe(false);
+    expect(nativePublishStudentIdentity({ fullName: '' })).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1); // the blank-name attempts never reached the bridge
+
+    installNativeBridge({ publishStudentIdentity: () => 'invalid_args' });
+    expect(nativePublishStudentIdentity({ fullName: 'طالب' })).toBe(false);
+  });
+
+  it('caps the published fields and never throws through to React', () => {
+    const spy = vi.fn<(identityJson: string) => string>(() => 'published');
+    installNativeBridge({ publishStudentIdentity: spy });
+    expect(nativePublishStudentIdentity({ fullName: 'x'.repeat(400), studentNumber: 'y'.repeat(400) })).toBe(true);
+    const payload = JSON.parse(spy.mock.calls[0][0] as string) as { fullName: string; studentNumber: string };
+    expect(payload.fullName.length).toBe(256);
+    expect(payload.studentNumber.length).toBe(256);
+
+    installNativeBridge({
+      publishStudentIdentity: () => {
+        throw new Error('bridge exploded');
+      },
+    });
+    expect(nativePublishStudentIdentity({ fullName: 'طالب' })).toBe(false);
   });
 });

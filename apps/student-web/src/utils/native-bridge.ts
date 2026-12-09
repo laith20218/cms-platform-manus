@@ -35,6 +35,12 @@ export interface CmsNativeBridge {
   unsealForLocalPersistence?(sealed: string): string;
   /** Phase P (containment): present only in shells that ship the wipe notification. */
   notifyWebSessionEnded?(): string;
+  /**
+   * Offline completion follow-up (Owner decision 10): present only in shells that
+   * ship the native watermark. The page publishes its student name + number for
+   * the NATIVE overlay (display-only, fail-closed, never returned to JS).
+   */
+  publishStudentIdentity?(identityJson: string): string;
 }
 
 const NATIVE_BRIDGE_NAME = 'CmsNative';
@@ -46,6 +52,8 @@ const REQUIRED_METHODS: Array<keyof CmsNativeBridge> = [
 ];
 /** Sanity cap so a broken/hostile injection can never smuggle a huge value into headers. */
 const MAX_INSTALLATION_ID_LENGTH = 64;
+/** Bound for the published watermark identity payload (name + student number). */
+const MAX_STUDENT_IDENTITY_JSON_LENGTH = 2 * 1024;
 /**
  * Envelope prefix the native seal puts on every sealed blob. Values without it
  * are legacy raw tokens (written before the seal shipped) and must pass through.
@@ -194,5 +202,29 @@ export function nativeNotifyWebSessionEnded(): string | null {
     return trimmed.length > 0 ? trimmed : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Offline completion follow-up (Owner decision 10) — publishes the student's
+ * name + institutional number for the NATIVE watermark overlay (the native twin
+ * of this app's useWatermark). Feature-detected per call: older shells expose no
+ * method and the publish is an honest no-op. Display-only data — never a token,
+ * never returned to JavaScript.
+ */
+export function nativePublishStudentIdentity(user: { fullName: string; studentNumber?: string | null }): boolean {
+  const bridge = readNativeBridge();
+  if (!bridge || typeof bridge.publishStudentIdentity !== 'function') return false;
+  const fullName = user.fullName?.trim();
+  if (!fullName) return false;
+  const payload: Record<string, string> = { fullName: fullName.slice(0, 256) };
+  const studentNumber = user.studentNumber?.trim();
+  if (studentNumber) payload.studentNumber = studentNumber.slice(0, 256);
+  try {
+    const json = JSON.stringify(payload);
+    if (json.length > MAX_STUDENT_IDENTITY_JSON_LENGTH) return false;
+    return bridge.publishStudentIdentity(json) === 'published';
+  } catch {
+    return false;
   }
 }

@@ -16,10 +16,12 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.cms.student.bridge.OfflineExamBridge
 import com.cms.student.bridge.OfflineExamSessionRunner
+import com.cms.student.bridge.OfflineOpenDecisions
 import com.cms.student.security.OfflineSyncDisposition
 import com.cms.student.security.OfflineSyncOutcome
 import com.cms.student.shell.ShellError
 import com.cms.student.shell.ShellUrlPolicy
+import com.cms.student.shell.WatermarkOverlay
 import com.cms.student.shell.WebViewHost
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -50,6 +52,7 @@ class OfflineExamWebActivity : AppCompatActivity() {
     private lateinit var errorTitle: TextView
     private lateinit var errorMessage: TextView
     private lateinit var retryButton: Button
+    private lateinit var offlineExamButton: Button
     private lateinit var host: WebViewHost
     private lateinit var packageId: UUID
 
@@ -59,6 +62,10 @@ class OfflineExamWebActivity : AppCompatActivity() {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         packageId = intent.getStringExtra(EXTRA_PACKAGE_ID)?.let(UUID::fromString) ?: run { finish(); return }
         buildContentView()
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the native surface, exactly like the web
+        // page's own useWatermark overlay (absent when the page never published).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
 
         // An unusable base URL yields a block-everything policy; the exam route
         // load then shows the honest configuration error instead of loading.
@@ -139,6 +146,22 @@ class OfflineExamWebActivity : AppCompatActivity() {
             loadExamRoute(urlPolicy)
         }
 
+        // Offline completion follow-up (Owner decision 12): when the exam route
+        // cannot load (no connectivity) the SAVED package still opens — the native
+        // fallback exam player renders the verified, decrypted package entirely
+        // offline. The button appears only for a stored, unexpired, non-revoked
+        // record; refusals stay on the honest network error screen.
+        offlineExamButton.setOnClickListener {
+            val decision = (application as CmsApplication).storedPackageOpenDecision(packageId)
+            if (decision is OfflineOpenDecisions.StoredPackageOpenFallback.OpenOffline) {
+                runCatching {
+                    startActivity(OfflineExamActivity.intent(this, decision.packageId, decision.subjectId))
+                }
+            } else {
+                offlineExamButton.visibility = View.GONE
+            }
+        }
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!host.goBack()) finish()
@@ -178,6 +201,10 @@ class OfflineExamWebActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 24)
         }
         retryButton = Button(this).apply { setText(R.string.shell_retry) }
+        offlineExamButton = Button(this).apply {
+            setText(R.string.offline_exam_open_native_fallback)
+            visibility = View.GONE
+        }
         errorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -186,6 +213,7 @@ class OfflineExamWebActivity : AppCompatActivity() {
             addView(errorTitle)
             addView(errorMessage)
             addView(retryButton)
+            addView(offlineExamButton)
         }
         val root = FrameLayout(this)
         root.addView(
@@ -221,6 +249,13 @@ class OfflineExamWebActivity : AppCompatActivity() {
                 errorMessage.setText(R.string.shell_error_network_message)
             }
         }
+        // Offline completion follow-up: the network error is the ONLY state where a
+        // stored package may still open — surface the native fallback button when
+        // the pure open decision allows it (config errors never offer it).
+        offlineExamButton.visibility = if (
+            error == ShellError.Network &&
+            (application as CmsApplication).storedPackageOpenDecision(packageId) is OfflineOpenDecisions.StoredPackageOpenFallback.OpenOffline
+        ) View.VISIBLE else View.GONE
         errorOverlay.visibility = View.VISIBLE
     }
 

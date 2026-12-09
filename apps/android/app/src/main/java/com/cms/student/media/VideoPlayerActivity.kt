@@ -6,7 +6,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import com.cms.student.CmsApplication
 import com.cms.student.R
+import com.cms.student.shell.WatermarkOverlay
 import java.io.File
 
 /**
@@ -61,6 +63,10 @@ class VideoPlayerActivity : MediaViewerActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
         setContentView(rootLayout)
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the protected content (absent when the
+        // page never published an identity).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
 
         onBackground { prepare(id, store, view) }
     }

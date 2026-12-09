@@ -103,4 +103,22 @@
     <string name="course_playback_audio_fallback">Offline audio file</string>
     <string name="course_playback_audio_note">Playback runs from the local encrypted copy — stop the player when you are done.</string>
     <string name="course_playback_overlay">Offline playback</string>
+
+    <!-- Offline completion follow-up (Owner decisions 9, 10, 12) — the native
+         offline-open completion, the watermark identity, the logout wipe guard
+         and the three-group offline catalog. -->
+    <string name="offline_exam_open_native_fallback">Start the exam offline (from the saved copy)</string>
+    <string name="logout_wipe_title">Sign out and delete saved content?</string>
+    <string name="logout_wipe_confirm">Sign out and delete content</string>
+    <string name="logout_wipe_cancel">Cancel</string>
+    <string name="offline_catalog_tab_files">Files</string>
+    <string name="offline_catalog_tab_packages">Question packages</string>
+    <string name="offline_catalog_tab_courses">Courses</string>
+    <string name="offline_catalog_package_row_title">Saved question package</string>
+    <string name="offline_catalog_episode_row_title">Saved course episode</string>
+    <string name="offline_catalog_package_expired">This package has expired — reconnect and re-download it from the subject page.</string>
+    <string name="offline_catalog_package_revoked">This package was revoked and cannot be used.</string>
+    <string name="offline_catalog_package_unavailable">Could not open this package offline.</string>
+    <string name="offline_catalog_episode_stale">The saved copy has expired — re-download the episode when you are online.</string>
+    <string name="offline_catalog_episode_unavailable">Could not open this episode offline.</string>
 </resources>

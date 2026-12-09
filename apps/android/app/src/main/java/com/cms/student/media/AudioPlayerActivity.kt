@@ -11,7 +11,9 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import com.cms.student.CmsApplication
 import com.cms.student.R
+import com.cms.student.shell.WatermarkOverlay
 import java.io.File
 import java.util.Locale
 
@@ -90,6 +92,10 @@ class AudioPlayerActivity : MediaViewerActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
         setContentView(rootLayout)
+        // Offline completion follow-up (Owner decision 10): the published
+        // name/number watermark over the protected content (absent when the
+        // page never published an identity).
+        WatermarkOverlay.attach(this, (application as CmsApplication).nativeStudentIdentity())
 
         playPause.setOnClickListener { togglePlayPause(playPause) }
 

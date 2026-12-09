@@ -7,7 +7,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.cms.student.bridge.OfflineOpenDecisions
 import com.cms.student.security.OfflineTransportException
 import com.cms.student.session.NativeSessionManager
 import java.util.UUID
@@ -124,9 +126,12 @@ class MainActivity : AppCompatActivity() {
         val logout = Button(this).apply {
             text = getString(R.string.logout)
             setOnClickListener {
-                application.clearAuthenticatedStudent()
-                showLogin()
-                status.text = getString(R.string.logged_out)
+                // Offline completion follow-up (Owner decision 9): the native logout
+                // wipes this installation's offline content (packages, answers,
+                // cached files, episodes) — the student must be warned FIRST and
+                // confirm explicitly, exactly like the web logout guard. Cancel
+                // keeps everything; only the destructive confirmation proceeds.
+                confirmLogoutWipe(application)
             }
         }
         form.addView(logout)
@@ -180,5 +185,35 @@ class MainActivity : AppCompatActivity() {
         form.addView(subject)
         form.addView(exam)
         form.addView(download)
+    }
+
+    /**
+     * Owner decision 9 — the destructive confirmation before the native logout
+     * wipe. Nothing is lost when the dialog is dismissed; the confirmed wipe runs
+     * the exact path the direct logout used ([CmsApplication.clearAuthenticatedStudent]).
+     */
+    private fun confirmLogoutWipe(application: CmsApplication) {
+        val counts = application.offlineWipeImpact()
+        if (!counts.needsConfirmation) {
+            performLogout(application)
+            return
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.logout_wipe_title))
+            .setMessage(OfflineOpenDecisions.logoutWipeMessage(counts))
+            .setPositiveButton(getString(R.string.logout_wipe_confirm)) { dialog, _ ->
+                dialog.dismiss()
+                performLogout(application)
+            }
+            .setNegativeButton(getString(R.string.logout_wipe_cancel), null)
+            .setCancelable(true)
+            .create()
+        dialog.show()
+    }
+
+    private fun performLogout(application: CmsApplication) {
+        application.clearAuthenticatedStudent()
+        showLogin()
+        status.text = getString(R.string.logged_out)
     }
 }

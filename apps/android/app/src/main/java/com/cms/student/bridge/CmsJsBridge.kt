@@ -37,6 +37,7 @@ import com.cms.student.shell.ShellUrlPolicy
  * window.CmsNative.removeOfflinePackageConfirmed(packageId) // W2 revocation-confirm: the explicit post-warning deletion
  * window.CmsNative.openOfflineExam(packageId)           // W3: launch the hardened offline exam webview
  * window.CmsNative.notifyWebSessionEnded()              // Phase P: the page reports its session ended -> "wiped"|"kept_native_session"
+ * window.CmsNative.publishStudentIdentity(identityJson)  // Offline completion: the page's name/number for the NATIVE watermark (display-only, fail-closed)
  * window.CmsNative.listOfflineCourseEpisodes()          // W5b-i: JSON array of safe episode rows (no paths/tokens/bytes)
  * window.CmsNative.ensureCourseEpisodeLocal(episodeJson) // W5b-i: start a chunked hosted-episode download
  * window.CmsNative.courseEpisodeStatus(episodeId)        // W5b-i: absent|queued|downloading|ready|denied_auth|error:*
@@ -132,7 +133,13 @@ class CmsJsBridge(
      * native session before the media download proceeds. Never returns token
      * material to JavaScript.
      */
-    private val ensureNativeSession: (webAccessToken: String) -> Unit = {}
+    private val ensureNativeSession: (webAccessToken: String) -> Unit = {},
+    /**
+     * Offline completion follow-up (Owner decision 10): the page publishes its
+     * student name + number for the NATIVE watermark overlay. Display-only data
+     * (validated, fail-closed); never returns anything to JavaScript.
+     */
+    private val studentIdentityPublisher: (identityJson: String?) -> Boolean = { false }
 ) {
 
     /**
@@ -365,6 +372,23 @@ class CmsJsBridge(
         if (isOriginAllowed()) guarded({ webSessionEnd.onWebSessionEnded() }, OfflinePackageBridgeService.ERROR)
         else CacheStatus.DENIED_ORIGIN
 
+    /**
+     * Offline completion follow-up (Owner decision 10) — the page publishes its
+     * student name + institutional number for the NATIVE watermark overlay
+     * (the native twin of student-web's useWatermark). Display-only data:
+     * bounded, validated fail-closed, never returned to JavaScript. Answers
+     * `published` / `invalid_args`; a non-allowlisted origin answers `invalid_args`
+     * (the seam is never invoked — a foreign page cannot stamp an identity).
+     */
+    @JavascriptInterface
+    fun publishStudentIdentity(identityJson: String?): String =
+        if (!isOriginAllowed()) OfflinePackageBridgeService.INVALID_ARGS
+        else if (identityJson.isNullOrBlank() || identityJson.length > MAX_STUDENT_IDENTITY_JSON_CHARS) OfflinePackageBridgeService.INVALID_ARGS
+        else guarded(
+            { if (studentIdentityPublisher(identityJson)) IDENTITY_PUBLISHED else OfflinePackageBridgeService.INVALID_ARGS },
+            OfflinePackageBridgeService.INVALID_ARGS
+        )
+
     // ===== Wave 5b-i — hosted course-episode chunked AV surface =====
 
     /** Safe episode rows only: episodeId/courseId?/title?/type/bytes/downloadedAt/lastAccessAt. */
@@ -451,6 +475,16 @@ class CmsJsBridge(
          * (episode/course/subject UUIDs + title; the service enforces the same cap).
          */
         const val MAX_EPISODE_REQUEST_JSON_CHARS = 8 * 1024
+
+        /**
+         * Offline completion follow-up (Owner decision 10) — the publish payload
+         * bound for `publishStudentIdentity` (a full name + student number fits
+         * comfortably; the store re-validates the field lengths fail-closed).
+         */
+        const val MAX_STUDENT_IDENTITY_JSON_CHARS = 2 * 1024
+
+        /** Offline completion follow-up: the successful `publishStudentIdentity` answer. */
+        const val IDENTITY_PUBLISHED = "published"
 
         /**
          * Seal input bounds. A token pair JSON is a few KiB (two JWTs); 16 KiB of
