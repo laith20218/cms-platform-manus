@@ -1145,9 +1145,10 @@ class OfflinePackageCompletionTest {
         pkgId: UUID,
         subjects: List<UUID> = listOf(subjectId),
         status: RevocationStatus = RevocationStatus.ACTIVE,
+        issuedAt: Instant = now.minusSeconds(600),
         expiresAt: Instant = now.plusSeconds(3600),
         answers: List<OfflineAnswer> = emptyList()
-    ): StoredOfflinePackage = StoredOfflinePackage(1, envelope(pkgId, subjects = subjects, expiresAt = expiresAt), status, now, answers)
+    ): StoredOfflinePackage = StoredOfflinePackage(1, envelope(pkgId, subjects = subjects, issuedAt = issuedAt, expiresAt = expiresAt), status, now, answers)
 
     private fun pendingAnswerFor(pkgId: UUID): OfflineAnswer = OfflineAnswer(
         localAttemptId = UUID.randomUUID(), packageId = pkgId, questionId = UUID.randomUUID(),
@@ -1304,6 +1305,42 @@ class OfflinePackageCompletionTest {
         val store = CompletionFakeStore(listOf(stored(newPackageId, status = RevocationStatus.REVOKED)))
         val service = service(store = store)
         assertEquals(OfflinePackageBridgeService.REVOKED, service.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status does not treat unknown or expired records as usable`() {
+        val unknown = stored(newPackageId, status = RevocationStatus.UNKNOWN)
+        val service = service(store = CompletionFakeStore(listOf(unknown)))
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageRequestStatus(request()))
+
+        val expired = stored(newPackageId, expiresAt = now)
+        val expiredService = service(store = CompletionFakeStore(listOf(expired)))
+        assertEquals(OfflinePackageBridgeService.ABSENT, expiredService.offlinePackageRequestStatus(request()))
+    }
+
+    @Test
+    fun `request status stored verdict overrides stale in-memory ready and newest overlap wins`() {
+        val unknown = stored(oldPackageId, status = RevocationStatus.UNKNOWN)
+        val service = service(
+            runtime = {
+                object : AuthenticatedOfflineRuntimeFacade {
+                    override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? = newPackageId
+                }
+            },
+            store = CompletionFakeStore(listOf(unknown))
+        )
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePackage(request()))
+        // The synchronous fake runtime publishes an in-memory READY state; the
+        // persisted UNKNOWN verdict still means there is no usable package.
+        assertEquals(OfflinePackageBridgeService.ABSENT, service.offlinePackageRequestStatus(request()))
+
+        val active = stored(newPackageId, issuedAt = now.minusSeconds(120))
+        val olderRevoked = stored(oldPackageId, status = RevocationStatus.REVOKED, issuedAt = now.minusSeconds(600))
+        val overlapService = service(store = CompletionFakeStore(listOf(olderRevoked, active)))
+        assertEquals(OfflinePackageBridgeService.READY, overlapService.offlinePackageRequestStatus(request()))
+        val newerRevoked = stored(oldPackageId, status = RevocationStatus.REVOKED, issuedAt = now.minusSeconds(60))
+        val reversedOverlapService = service(store = CompletionFakeStore(listOf(active, newerRevoked)))
+        assertEquals(OfflinePackageBridgeService.REVOKED, reversedOverlapService.offlinePackageRequestStatus(request()))
     }
 
     @Test
