@@ -67,12 +67,23 @@ public sealed class OfflinePackageLifecycleService : IOfflinePackageLifecycleSer
         return envelope;
     }
 
-    public async Task RevokeAsync(Guid studentId, Guid packageId, string reason, CancellationToken ct = default)
+    /// <summary>
+    /// Marks the owner-bound package REVOKED with the CANONICAL ledger semantics the
+    /// production call sites use: Status = "revoked" (never "revoked:&lt;reason&gt;" — a
+    /// concatenated status is invisible to every <c>Status == "revoked"</c> consumer),
+    /// RevokedAt set, and RevokedBy carrying the revocation SOURCE (student/admin) so
+    /// the status surface can distinguish an ordinary student revocation from the
+    /// administrator exception that authorizes immediate client-side lock+delete.
+    /// The reason is recorded on the key-release log only. Idempotent: an unknown or
+    /// foreign-owner package is a no-op, exactly like the production paths.
+    /// </summary>
+    public async Task RevokeAsync(Guid studentId, Guid packageId, string reason, string revokedBy = CMS.Domain.Entities.OfflinePackageRevocation.Student, CancellationToken ct = default)
     {
         var record = await _db.OfflinePackageRecords.SingleOrDefaultAsync(x => x.Id == packageId && x.StudentId == studentId, ct);
         if (record is null) return;
-        record.Status = "revoked:" + (string.IsNullOrWhiteSpace(reason) ? "manual" : reason[..Math.Min(reason.Length, 64)]);
+        record.Status = "revoked";
         record.RevokedAt = DateTime.UtcNow;
+        record.RevokedBy = string.IsNullOrWhiteSpace(revokedBy) ? CMS.Domain.Entities.OfflinePackageRevocation.Student : revokedBy;
         await _db.OfflineKeyReleaseLogs.AddAsync(new OfflineKeyReleaseLog
         {
             PackageId = record.Id, StudentId = studentId, InstallationId = record.InstallationId,

@@ -37,7 +37,7 @@ public sealed class OfflinePackageLifecycleServiceTests
     }
 
     [Fact]
-    public async Task RevokeAsync_IsOwnerBoundAndMarksRecordRevoked()
+    public async Task RevokeAsync_IsOwnerBoundAndMarksRecordRevokedWithCanonicalStatus()
     {
         await using var db = new ApplicationDbContext(new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<ApplicationDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -48,7 +48,28 @@ public sealed class OfflinePackageLifecycleServiceTests
         await service.RevokeAsync(Guid.NewGuid(), package.Manifest.PackageId, "wrong-owner");
         db.OfflinePackageRecords.Single().Status.Should().Be("active");
         await service.RevokeAsync(studentId, package.Manifest.PackageId, "logout");
-        db.OfflinePackageRecords.Single().Status.Should().StartWith("revoked:");
+        // Canonical ledger semantics — identical to the production call sites: the
+        // status is EXACTLY "revoked" (a concatenated "revoked:<reason>" would be
+        // invisible to every Status == "revoked" consumer) and RevokedBy carries
+        // the revocation source (student by default, admin for the lock+delete exception).
+        db.OfflinePackageRecords.Single().Status.Should().Be("revoked");
+        db.OfflinePackageRecords.Single().RevokedAt.Should().NotBeNull();
+        db.OfflinePackageRecords.Single().RevokedBy.Should().Be(CMS.Domain.Entities.OfflinePackageRevocation.Student);
+    }
+
+    [Fact]
+    public async Task RevokeAsync_RecordsTheAdministrativeSourceForTheLockAndDeleteException()
+    {
+        await using var db = new ApplicationDbContext(new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var service = new OfflinePackageLifecycleService(db, Crypto());
+        var studentId = Guid.NewGuid();
+        var package = await service.IssueAsync(studentId, "device-a", 1, "request-3", new[] { Guid.NewGuid() }, DateTime.UtcNow.AddHours(1), new byte[] { 1 });
+
+        await service.RevokeAsync(studentId, package.Manifest.PackageId, "policy", CMS.Domain.Entities.OfflinePackageRevocation.Admin);
+
+        db.OfflinePackageRecords.Single().Status.Should().Be("revoked");
+        db.OfflinePackageRecords.Single().RevokedBy.Should().Be(CMS.Domain.Entities.OfflinePackageRevocation.Admin);
         db.OfflinePackageRecords.Single().RevokedAt.Should().NotBeNull();
     }
 }
