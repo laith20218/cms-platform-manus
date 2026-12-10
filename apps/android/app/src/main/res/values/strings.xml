@@ -194,4 +194,28 @@
     <string name="batch_state_downloading_fmt">جارٍ التنزيل — %1$s%%</string>
     <string name="batch_state_absent">لم يُنزَّل بعد</string>
     <string name="batch_state_failed">فشل</string>
+    <!-- Offline practice player (contentVersion 3, offline question-bank learning) -->
+    <string name="practice_confirm_answer">تأكيد الإجابة</string>
+    <string name="practice_correct">إجابة صحيحة</string>
+    <string name="practice_incorrect">إجابة خاطئة — راجع الشرح أدناه</string>
+    <string name="practice_essay_recorded">سُجلت إجابتك المقالية — قارنها بالإجابة النموذجية</string>
+    <string name="practice_essay_model_answer_fmt">الإجابة النموذجية: %1$s</string>
+    <string name="practice_explanation_fmt">الشرح: %1$s</string>
+    <string name="practice_reference_fmt">المرجع: %1$s</string>
+    <string name="practice_retry_question">إعادة المحاولة على هذا السؤال</string>
+    <string name="practice_previous_question">السؤال السابق</string>
+    <string name="practice_next_question">السؤال التالي</string>
+    <string name="practice_progress_fmt">مجاب: %1$d من %2$d</string>
+    <string name="practice_unsupported_question">لا يمكن تصحيح هذا السؤال دون اتصال — مفتاح التصحيح غير متوفر في الحزمة</string>
+    <string name="practice_answer_incomplete">أكمل الإجابة أولاً</string>
+    <string name="practice_syncing">تتم مزامنة سجل التدريب…</string>
+    <string name="practice_sync_nothing_pending">لا توجد إجابات جديدة للمزامنة</string>
+    <string name="practice_sync_accepted_fmt">تمت مزامنة %1$d إجابة في سجل التدريب</string>
+    <string name="practice_sync_rejected_fmt">تمت مزامنة %1$d إجابة، ورُفضت %2$d (ستُعاد المحاولة تلقائياً)</string>
+    <string name="practice_start_button">بدء التدريب</string>
+    <string name="practice_download_subject">تنزيل حزمة تدريب لهذه المادة</string>
+    <string name="practice_legacy_package_notice">حزمة قديمة (امتحان) — لا تدعم التدريب التفاعلي. نزّل حزمة التدريب الجديدة للمادة</string>
+    <string name="practice_downloading">تتم مزامنة حزمة تدريب «%1$s»…</string>
+    <string name="practice_downloading_pct">تنزيل حزمة تدريب «%1$s»: %2$d%%</string>
+    <string name="practice_downloaded">تم تنزيل حزمة التدريب — افتح تبويب حزم الأسئلة</string>
 </resources>

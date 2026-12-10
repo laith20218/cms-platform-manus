@@ -144,8 +144,63 @@ data class OfflineQuestion(
     val explanationHtml: String? = null,
     val matching: OfflineMatchingPayload? = null,
     val images: List<OfflineQuestionImage>? = null,
-    val omittedImageCount: Int = 0
+    val omittedImageCount: Int = 0,
+    /**
+     * contentVersion 3 (offline PRACTICE, Owner decision 2026-12): the question's
+     * academic lecture reference (the categorized-lens parity) and the offline
+     * ANSWER KEY — present ONLY in practice packages, NULL in every v2 exam
+     * package. Gson/Unsafe: absent-from-JSON means NULL, never the Kotlin
+     * default — consume with `?:` everywhere.
+     */
+    val lectureId: UUID? = null,
+    val lectureTitle: String? = null,
+    val answerKey: OfflineAnswerKeyWire? = null
 )
+
+/**
+ * contentVersion 3 — the offline PRACTICE answer key of ONE question. EXACTLY
+ * ONE payload populated per question type (the API's BuildAnswerKey contract):
+ * Mcq/TrueFalse → correctOptionId; MultipleSelect/Clinical/ImageBased/
+ * Interactive → correctOptionIds (SET); Ordering → correctOrderOptionIds
+ * (SEQUENCE); Matching → correctPairs; Essay → essayModelAnswer (never a
+ * local grade). Present only in practice packages — the v2 exam surface
+ * never carried keys (grading stayed server-side at sync).
+ */
+data class OfflineAnswerKeyWire(
+    val correctOptionId: UUID? = null,
+    val correctOptionIds: List<UUID>? = null,
+    val correctOrderOptionIds: List<UUID>? = null,
+    val correctPairs: List<OfflineAnswerPair>? = null,
+    val essayModelAnswer: String? = null
+) {
+    fun hasPayload(): Boolean =
+        correctOptionId != null ||
+            !correctOptionIds.isNullOrEmpty() ||
+            !correctOrderOptionIds.isNullOrEmpty() ||
+            !correctPairs.isNullOrEmpty() ||
+            !essayModelAnswer.isNullOrBlank()
+}
+
+/**
+ * contentVersion 3 — the typed PRACTICE payload envelope (NEVER a bare array
+ * like v2): `{"kind":"practice","schemaVersion":3,…,"questions":[…]}`. The
+ * coordinator discriminates by manifest.contentVersion; the questions carry
+ * the v2 student surface + lecture parity + the answer key.
+ */
+data class OfflinePracticeEnvelopeWire(
+    val kind: String? = null,
+    val schemaVersion: Int = 0,
+    val subjectId: UUID? = null,
+    val anchorExamModelId: UUID? = null,
+    val questions: List<OfflineQuestion>? = null
+) {
+    companion object {
+        const val KIND_PRACTICE = "practice"
+        const val SCHEMA_VERSION = 3
+    }
+
+    val isPractice: Boolean get() = kind == KIND_PRACTICE
+}
 
 /** One prompt→target pair of a Matching (وصل) offline answer (the F4 structured capture payload). */
 data class OfflineAnswerPair(val promptId: UUID, val targetId: UUID)
@@ -414,6 +469,27 @@ object OfflineAnswerListOps {
     }
 }
 
+/**
+ * Offline practice-history sync result (contentVersion 3 / Owner decision
+ * 2026-12): the honest aggregate + per-answer acknowledgments in submission
+ * order — the client maps verdicts back to its pending answers by position.
+ * `isCorrect` is the SERVER's authoritative re-grade (null = essay,
+ * recorded ungraded).
+ */
+data class OfflinePracticeSyncResult(
+    val totalSubmitted: Int,
+    val accepted: Int,
+    val rejected: Int,
+    val results: List<OfflinePracticeAnswerAck>
+)
+
+data class OfflinePracticeAnswerAck(
+    val questionId: UUID,
+    val accepted: Boolean,
+    val isCorrect: Boolean?,
+    val reason: String?
+)
+
 enum class OfflineSyncDisposition { SYNCED, AUTH_REJECTED, FORBIDDEN, CONFLICT, RATE_LIMITED, RETRYABLE_FAILURE, NETWORK_FAILURE, NO_PENDING_ANSWERS }
 data class OfflineSyncOutcome(val disposition: OfflineSyncDisposition, val result: OfflineSyncResult? = null)
 
@@ -444,6 +520,32 @@ interface IOfflinePackageClient {
         devicePublicKeySpkiBase64: String,
         onProgress: (Int) -> Unit
     ): OfflinePackageEnvelope = download(session, entitlementToken, request, devicePublicKeySpkiBase64)
+
+    /**
+     * contentVersion 3 (2026-12) — the offline PRACTICE package download
+     * (subject-only). Implementations that predate the practice surface keep
+     * the abstract download path (the default fails closed) — additive, so
+     * every existing fake keeps compiling and honest.
+     */
+    @Throws(OfflineTransportException::class)
+    fun downloadPracticeWithProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        subjectId: UUID,
+        devicePublicKeySpkiBase64: String,
+        onProgress: (Int) -> Unit
+    ): OfflinePackageEnvelope = throw OfflineTransportException(message = "Practice packages are not supported by this client")
+
+    /**
+     * Offline practice-history sync (never the legacy offline/sync path — the
+     * practice contract isolates records from every official exam surface).
+     */
+    @Throws(OfflineTransportException::class)
+    fun syncPractice(
+        session: OfflineSession,
+        packageId: UUID,
+        answers: List<OfflineAnswer>
+    ): OfflinePracticeSyncResult = throw OfflineTransportException(message = "Practice sync is not supported by this client")
 }
 
 class OfflineTransportException(val statusCode: Int? = null, message: String, cause: Throwable? = null) : Exception(message, cause)
