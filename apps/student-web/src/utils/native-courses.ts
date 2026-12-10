@@ -17,6 +17,7 @@
 
 import { hasNativeShell } from './native-bridge';
 import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
+import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 
 /** Typed shape of the course-episode surface — mirrors the future Kotlin @JavascriptInterface methods. */
 interface CmsNativeCourseBridge {
@@ -85,10 +86,43 @@ function readCourseBridge(): CmsNativeCourseBridge | null {
   return candidate as unknown as CmsNativeCourseBridge;
 }
 
-/** True only inside the shell AND when the bridge carries the course-episode surface (Wave 5+ builds). */
+/** True only inside the shell AND when a usable course-episode surface
+ *  exists — the NEW APK's secure channel (courses.* allowlisted) or the OLD
+ *  production shells' legacy injected interface. */
 export function isNativeCoursesSurfaceActive(): boolean {
+  if (hasSecureNativeBridge()) return true;
   if (!hasNativeShell()) return false;
   return readCourseBridge() !== null;
+}
+
+// ---------------------------------------------------------------------------
+// SECURE BRIDGE MIGRATION (2026-12) — the dual transport (same routing as
+// native-packages.ts / native-cache.ts): secure channel first, legacy sync
+// surface second for OLD production shells, honest null outside the shell.
+// ---------------------------------------------------------------------------
+
+/** Dual transport for one courses capability round-trip. */
+async function courseTransport(
+  cap: string,
+  args: Record<string, unknown>,
+  legacy: () => string | null
+): Promise<string | null> {
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(cap, args);
+      return typeof result === 'string' && result.length > 0 ? result : null;
+    } catch {
+      return null; // timeout / native rejection — fail closed
+    }
+  }
+  const bridge = readCourseBridge();
+  if (!bridge) return null;
+  try {
+    const code = legacy();
+    return typeof code === 'string' && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Validates one opaque id: non-blank, trimmed, length-capped. */
@@ -107,54 +141,60 @@ function validOptionalText(value: unknown, max: number): string | undefined {
   return text;
 }
 
+/** Parses + validates the episode rows (shared by BOTH transports). */
+function parseEpisodeRows(raw: string): NativeOfflineCourseEpisodeRow[] | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return null;
+  const rows: NativeOfflineCourseEpisodeRow[] = [];
+  for (const entry of parsed) {
+    if (rows.length >= MAX_EPISODE_ROWS) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const episodeId = validId(row.episodeId);
+    if (!episodeId) continue; // malformed row — dropped, fail closed
+    rows.push({
+      episodeId,
+      courseId: validId(row.courseId) ?? undefined,
+      title: validOptionalText(row.title, MAX_EPISODE_TITLE_LENGTH),
+      type: EPISODE_TYPES.includes(row.type as NativeOfflineCourseEpisodeRow['type'])
+        ? (row.type as NativeOfflineCourseEpisodeRow['type'])
+        : undefined,
+      bytes: typeof row.bytes === 'number' && Number.isFinite(row.bytes) && row.bytes > 0 ? row.bytes : undefined,
+      status: validOptionalText(row.status, 64),
+      downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
+      lastAccessAt: typeof row.lastAccessAt === 'string' ? row.lastAccessAt : undefined,
+    });
+  }
+  return rows;
+}
+
 /**
  * Lists every downloaded course episode (safe metadata rows). Returns null
  * outside the shell, on bridge errors, or on a malformed payload — callers
  * fall back to the honest unavailable/empty states.
  */
-export function nativeListOfflineCourseEpisodes(): NativeOfflineCourseEpisodeRow[] | null {
+export async function nativeListOfflineCourseEpisodes(): Promise<NativeOfflineCourseEpisodeRow[] | null> {
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(SecureCapabilities.COURSES_LIST, {});
+      if (typeof result !== 'string' || result.length === 0) return null;
+      return parseEpisodeRows(result);
+    } catch {
+      return null;
+    }
+  }
   const bridge = readCourseBridge();
   if (!bridge) return null;
   try {
-    const raw = bridge.listOfflineCourseEpisodes();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    const rows: NativeOfflineCourseEpisodeRow[] = [];
-    for (const entry of parsed) {
-      if (rows.length >= MAX_EPISODE_ROWS) break;
-      if (!entry || typeof entry !== 'object') continue;
-      const row = entry as Record<string, unknown>;
-      const episodeId = validId(row.episodeId);
-      if (!episodeId) continue; // malformed row — dropped, fail closed
-      rows.push({
-        episodeId,
-        courseId: validId(row.courseId) ?? undefined,
-        title: validOptionalText(row.title, MAX_EPISODE_TITLE_LENGTH),
-        type: EPISODE_TYPES.includes(row.type as NativeOfflineCourseEpisodeRow['type'])
-          ? (row.type as NativeOfflineCourseEpisodeRow['type'])
-          : undefined,
-        bytes: typeof row.bytes === 'number' && Number.isFinite(row.bytes) && row.bytes > 0 ? row.bytes : undefined,
-        status: validOptionalText(row.status, 64),
-        downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
-        lastAccessAt: typeof row.lastAccessAt === 'string' ? row.lastAccessAt : undefined,
-      });
-    }
-    return rows;
+    return parseEpisodeRows(bridge.listOfflineCourseEpisodes());
   } catch {
     return null;
   }
 }
 
-/**
- * Starts an async hosted-episode download. Serializes the episode JSON itself
- * ({episodeId, courseId?, subjectId?, title?, assetType?}) and returns the
- * native status code, or null outside the shell / on a call failure / on an
- * invalid episode id.
- */
-export function nativeEnsureCourseEpisodeLocal(input: NativeCourseEpisodeDownloadInput): string | null {
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
+/** Serializes the episode download request (shared by BOTH transports). */
+function serializeEpisodeRequest(input: NativeCourseEpisodeDownloadInput): Record<string, string> | null {
   const episodeId = input.episodeId?.trim();
   if (!episodeId || episodeId.length > MAX_EPISODE_ID_LENGTH) return null;
   const request: Record<string, string> = { episodeId };
@@ -166,54 +206,57 @@ export function nativeEnsureCourseEpisodeLocal(input: NativeCourseEpisodeDownloa
   if (title) request.title = title.slice(0, MAX_EPISODE_TITLE_LENGTH);
   const assetType = input.assetType?.trim();
   if (assetType) request.assetType = assetType;
-  try {
-    const code = bridge.ensureCourseEpisodeLocal(JSON.stringify(request));
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return request;
+}
+
+/**
+ * Starts an async hosted-episode download. Serializes the episode JSON itself
+ * ({episodeId, courseId?, subjectId?, title?, assetType?}) and returns the
+ * native status code, or null outside the shell / on a call failure / on an
+ * invalid episode id.
+ */
+export async function nativeEnsureCourseEpisodeLocal(input: NativeCourseEpisodeDownloadInput): Promise<string | null> {
+  const request = serializeEpisodeRequest(input);
+  if (!request) return null;
+  const episodeJson = JSON.stringify(request);
+  return courseTransport(SecureCapabilities.COURSES_ENSURE, { episodeJson }, () => {
+    const bridge = readCourseBridge();
+    if (!bridge) return null;
+    return bridge.ensureCourseEpisodeLocal(episodeJson);
+  });
 }
 
 /** Reads courseEpisodeStatus(episodeId); null outside the shell / on failure. */
-export function nativeCourseEpisodeStatus(episodeId: string): string | null {
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
+export async function nativeCourseEpisodeStatus(episodeId: string): Promise<string | null> {
   const id = episodeId.trim();
   if (!id || id.length > MAX_EPISODE_ID_LENGTH) return null;
-  try {
-    const code = bridge.courseEpisodeStatus(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return courseTransport(SecureCapabilities.COURSES_STATUS, { episodeId: id }, () => {
+    const bridge = readCourseBridge();
+    if (!bridge) return null;
+    return bridge.courseEpisodeStatus(id);
+  });
 }
 
 /** Deletes one downloaded episode; returns the native code or null outside the shell. */
-export function nativeRemoveOfflineCourseEpisode(episodeId: string): string | null {
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
+export async function nativeRemoveOfflineCourseEpisode(episodeId: string): Promise<string | null> {
   const id = episodeId.trim();
   if (!id || id.length > MAX_EPISODE_ID_LENGTH) return null;
-  try {
-    const code = bridge.removeOfflineCourseEpisode(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return courseTransport(SecureCapabilities.COURSES_REMOVE, { episodeId: id }, () => {
+    const bridge = readCourseBridge();
+    if (!bridge) return null;
+    return bridge.removeOfflineCourseEpisode(id);
+  });
 }
 
 /** Opens one downloaded episode in the native player; native code or null. */
-export function nativeOpenOfflineCourseEpisode(episodeId: string): string | null {
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
+export async function nativeOpenOfflineCourseEpisode(episodeId: string): Promise<string | null> {
   const id = episodeId.trim();
   if (!id || id.length > MAX_EPISODE_ID_LENGTH) return null;
-  try {
-    const code = bridge.openOfflineCourseEpisode(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return courseTransport(SecureCapabilities.COURSES_OPEN, { episodeId: id }, () => {
+    const bridge = readCourseBridge();
+    if (!bridge) return null;
+    return bridge.openOfflineCourseEpisode(id);
+  });
 }
 
 /** Arabic denial/error messages — same code map as packages, texts tailored to course episodes. */

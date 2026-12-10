@@ -24,6 +24,7 @@
 
 import { hasNativeShell } from './native-bridge';
 import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
+import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 
 /** Typed shape of the packages surface — mirrors the Kotlin @JavascriptInterface methods. */
 interface CmsNativePackageBridge {
@@ -121,11 +122,15 @@ function readPackageBridge(): CmsNativePackageBridge | null {
 }
 
 /**
- * True only inside the shell AND when the bridge carries the full packages
- * surface (Wave 2+ builds). Older shells degrade to the honest
- * "update the app" state via this check.
+ * True only inside the shell AND when a usable packages surface exists. The
+ * NEW APK's secure channel serves the whole allowlisted capability set
+ * (native-secure-bridge.ts), so its presence activates this surface directly;
+ * OLD production shells activate through the legacy injected interface below;
+ * everything else (plain browser, WebView provider without WebMessageListener)
+ * degrades to the honest "update the app" state via this check.
  */
 export function isNativePackagesSurfaceActive(): boolean {
+  if (hasSecureNativeBridge()) return true;
   if (!hasNativeShell()) return false;
   return readPackageBridge() !== null;
 }
@@ -152,63 +157,98 @@ function validCount(value: unknown): number | undefined {
   return Math.floor(value);
 }
 
-/**
- * Lists every downloaded offline package (safe metadata rows). Returns null
- * outside the shell, on bridge errors, or on a malformed payload — callers
- * fall back to the honest unavailable/empty states, never a fake list.
- */
-export function nativeListOfflinePackages(): NativeOfflinePackageRow[] | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
-  try {
-    const raw = bridge.listOfflinePackages();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    const rows: NativeOfflinePackageRow[] = [];
-    for (const entry of parsed) {
-      if (rows.length >= MAX_PACKAGE_ROWS) break;
-      if (!entry || typeof entry !== 'object') continue;
-      const row = entry as Record<string, unknown>;
-      const packageId = validId(row.packageId);
-      if (!packageId) continue; // malformed row — dropped, fail closed
-      if (typeof row.expiresAt !== 'string' || Number.isNaN(new Date(row.expiresAt).getTime())) continue;
-      if (!PACKAGE_STATUSES.includes(row.status as NativeOfflinePackageRow['status'])) continue;
-      const subjectIds = Array.isArray(row.subjectIds)
-        ? row.subjectIds.map(validId).filter((id): id is string => id !== null)
-        : [];
-      rows.push({
-        packageId,
-        subjectIds,
-        title: validOptionalText(row.title, MAX_PACKAGE_TITLE_LENGTH),
-        status: row.status as NativeOfflinePackageRow['status'],
-        expiresAt: row.expiresAt,
-        questionCount: validCount(row.questionCount),
-        pendingAnswerCount: validCount(row.pendingAnswerCount),
-        downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
-        // W3: bounded optional count — undefined when the native row omits it or
-        // sends junk (never coerced to 0; the panel only warns on a real > 0).
-        omittedImageCount: validCount(row.omittedImageCount),
-      });
+// ---------------------------------------------------------------------------
+// SECURE BRIDGE MIGRATION (2026-12) — the dual transport.
+//
+// The NEW APK exposes the packages surface ONLY through the async secure
+// channel (no injected interface exists at all); OLD production shells keep
+// the legacy synchronous methods. Every round-trip helper below routes through
+// this ONE dispatcher: secure channel first, legacy sync second, honest null
+// outside the shell. The per-call JSON parsing/validation is shared between
+// both transports (the raw string contract is identical).
+// ---------------------------------------------------------------------------
+
+/** The legacy sync call, pre-checked against the bridge presence. */
+type LegacyCall = () => string | null;
+
+/** Dual transport for one capability: secure (async) → legacy (sync) → null. */
+async function transport(cap: string, args: Record<string, unknown>, legacy: LegacyCall): Promise<string | null> {
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(cap, args);
+      return typeof result === 'string' && result.length > 0 ? result : null;
+    } catch {
+      return null; // timeout / native rejection / malformed reply — fail closed
     }
-    return rows;
+  }
+  if (!readPackageBridge()) return null;
+  try {
+    const code = legacy();
+    return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {
     return null;
   }
 }
 
+/** Parses + validates the safe package rows (shared by BOTH transports). */
+function parsePackageRows(raw: string): NativeOfflinePackageRow[] | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return null;
+  const rows: NativeOfflinePackageRow[] = [];
+  for (const entry of parsed) {
+    if (rows.length >= MAX_PACKAGE_ROWS) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const packageId = validId(row.packageId);
+    if (!packageId) continue; // malformed row — dropped, fail closed
+    if (typeof row.expiresAt !== 'string' || Number.isNaN(new Date(row.expiresAt).getTime())) continue;
+    if (!PACKAGE_STATUSES.includes(row.status as NativeOfflinePackageRow['status'])) continue;
+    const subjectIds = Array.isArray(row.subjectIds)
+      ? row.subjectIds.map(validId).filter((id): id is string => id !== null)
+      : [];
+    rows.push({
+      packageId,
+      subjectIds,
+      title: validOptionalText(row.title, MAX_PACKAGE_TITLE_LENGTH),
+      status: row.status as NativeOfflinePackageRow['status'],
+      expiresAt: row.expiresAt,
+      questionCount: validCount(row.questionCount),
+      pendingAnswerCount: validCount(row.pendingAnswerCount),
+      downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
+      // W3: bounded optional count — undefined when the native row omits it or
+      // sends junk (never coerced to 0; the panel only warns on a real > 0).
+      omittedImageCount: validCount(row.omittedImageCount),
+    });
+  }
+  return rows;
+}
+
 /**
- * Starts an async package download. Serializes the request JSON itself and
- * returns the native status code ("started" | "queued" | "ready" | deny codes…),
- * or null outside the shell / on a call failure / without any scope id.
+ * Lists every downloaded offline package (safe metadata rows). Returns null
+ * outside the shell, on bridge errors, or on a malformed payload — callers
+ * fall back to the honest unavailable/empty states, never a fake list.
  */
-export function nativeDownloadOfflinePackage(input: NativeOfflinePackageDownloadInput): string | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
+export async function nativeListOfflinePackages(): Promise<NativeOfflinePackageRow[] | null> {
+  const raw = await transport(SecureCapabilities.PACKAGES_LIST, {}, () => {
+    const bridge = readPackageBridge();
+    if (!bridge) return null;
+    return bridge.listOfflinePackages();
+  });
+  if (raw === null) return null;
+  try {
+    return parsePackageRows(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Serializes the download request scope (shared by BOTH transports):
+ *  at least one scope id is required — a scopeless request is our own bug,
+ *  fail closed instead of bothering the native side. */
+function serializePackageRequest(input: NativeOfflinePackageDownloadInput): Record<string, string> | null {
   const subjectId = input.subjectId?.trim();
   const examId = input.examId?.trim();
-  // At least one scope id is required — a scopeless request is our own bug,
-  // fail closed instead of bothering the native side.
   if (!subjectId && !examId) return null;
   const request: Record<string, string> = {};
   if (subjectId) request.subjectId = subjectId;
@@ -217,26 +257,33 @@ export function nativeDownloadOfflinePackage(input: NativeOfflinePackageDownload
   if (accessToken) request.accessToken = accessToken;
   const title = input.title?.trim();
   if (title) request.title = title.slice(0, MAX_PACKAGE_TITLE_LENGTH);
-  try {
-    const code = bridge.downloadOfflinePackage(JSON.stringify(request));
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return request;
+}
+
+/**
+ * Starts an async package download. Serializes the request JSON itself and
+ * returns the native status code ("started" | "queued" | "ready" | deny codes…),
+ * or null outside the shell / on a call failure / without any scope id.
+ */
+export async function nativeDownloadOfflinePackage(input: NativeOfflinePackageDownloadInput): Promise<string | null> {
+  const request = serializePackageRequest(input);
+  if (!request) return null;
+  return transport(SecureCapabilities.PACKAGES_DOWNLOAD, { requestJson: JSON.stringify(request) }, () => {
+    const bridge = readPackageBridge();
+    if (!bridge) return null;
+    return bridge.downloadOfflinePackage(JSON.stringify(request));
+  });
 }
 
 /** Reads offlinePackageStatus(packageId): "absent | queued | downloading | ready | deny codes…". */
-export function nativeOfflinePackageStatus(packageId: string): string | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
+export async function nativeOfflinePackageStatus(packageId: string): Promise<string | null> {
   const id = packageId.trim();
   if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
-  try {
-    const code = bridge.offlinePackageStatus(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return transport(SecureCapabilities.PACKAGES_STATUS, { packageId: id }, () => {
+    const bridge = readPackageBridge();
+    if (!bridge) return null;
+    return bridge.offlinePackageStatus(id);
+  });
 }
 
 /** Result of the read-only request-status surface. 'unsupported' marks shells
@@ -255,6 +302,7 @@ export type NativePackageRequestStatus =
 
 /** True when the shell carries the read-only request-status surface. */
 export function isNativePackageRequestStatusActive(): boolean {
+  if (hasSecureNativeBridge()) return true; // packages.requestStatus is allowlisted
   if (!isNativePackagesSurfaceActive()) return false;
   const bridge = readPackageBridge();
   return typeof bridge?.offlinePackageRequestStatus === 'function';
@@ -275,19 +323,22 @@ export function nativePackagePercent(status: string): number | null {
  * 'unsupported' outside the shell / when the shell predates the method, the
  * verbatim status code otherwise (downloading:<pct> included).
  */
-export function nativeOfflinePackageRequestStatus(input: NativeOfflinePackageDownloadInput): NativePackageRequestStatus {
+export async function nativeOfflinePackageRequestStatus(input: NativeOfflinePackageDownloadInput): Promise<NativePackageRequestStatus> {
+  const request = serializePackageRequest(input);
+  if (!request) return 'unsupported';
+  const requestJson = JSON.stringify(request);
+  if (hasSecureNativeBridge()) {
+    try {
+      const code = await callSecureNative(SecureCapabilities.PACKAGES_REQUEST_STATUS, { requestJson });
+      return typeof code === 'string' && code.length > 0 ? code : 'absent';
+    } catch {
+      return 'unsupported';
+    }
+  }
   const bridge = readPackageBridge();
   if (!bridge || typeof bridge.offlinePackageRequestStatus !== 'function') return 'unsupported';
-  const subjectId = input.subjectId?.trim();
-  const examId = input.examId?.trim();
-  if (!subjectId && !examId) return 'unsupported';
-  const request: Record<string, string> = {};
-  if (subjectId) request.subjectId = subjectId;
-  if (examId) request.examId = examId;
-  const accessToken = input.accessToken?.trim();
-  if (accessToken) request.accessToken = accessToken;
   try {
-    const code = bridge.offlinePackageRequestStatus(JSON.stringify(request));
+    const code = bridge.offlinePackageRequestStatus(requestJson);
     return typeof code === 'string' && code.length > 0 ? code : 'absent';
   } catch {
     return 'unsupported';
@@ -301,33 +352,39 @@ export function nativeOfflinePackageRequestStatus(input: NativeOfflinePackageDow
  * swallowed into a generic error) so the UI can present the destructive
  * warning and only then call [nativeRemoveOfflinePackageConfirmed].
  */
-export function nativeRemoveOfflinePackage(packageId: string): string | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
+export async function nativeRemoveOfflinePackage(packageId: string): Promise<string | null> {
   const id = packageId.trim();
   if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
-  try {
-    const code = bridge.removeOfflinePackage(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return transport(SecureCapabilities.PACKAGES_REMOVE, { packageId: id }, () => {
+    const bridge = readPackageBridge();
+    if (!bridge) return null;
+    return bridge.removeOfflinePackage(id);
+  });
 }
 
 /**
  * W2 (revocation-confirm) — the EXPLICIT post-warning deletion: the student saw
  * the destructive dialog («حذف الحزمة والإجابات؟») and pressed the destructive
- * button. Calls the confirmed bridge method when the shell carries it; an older
+ * button. Calls the confirmed capability when the shell carries it; an older
  * bridge (pre-W2, plain unconditional remove) gets the plain call instead — the
  * student DID just confirm, and on the old semantics that remove is the only
- * deletion path there is. On a NEW bridge without the method (should not happen)
- * the fallback plain remove answers 'confirm_required' and nothing is deleted.
+ * deletion path there is. On a NEW bridge without the capability (should not
+ * happen) the fallback plain remove answers 'confirm_required' and nothing is
+ * deleted.
  */
-export function nativeRemoveOfflinePackageConfirmed(packageId: string): string | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
+export async function nativeRemoveOfflinePackageConfirmed(packageId: string): Promise<string | null> {
   const id = packageId.trim();
   if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
+  if (hasSecureNativeBridge()) {
+    try {
+      const code = await callSecureNative(SecureCapabilities.PACKAGES_REMOVE_CONFIRMED, { packageId: id });
+      return typeof code === 'string' && code.length > 0 ? code : null;
+    } catch {
+      return null;
+    }
+  }
+  const bridge = readPackageBridge();
+  if (!bridge) return null;
   try {
     const code = typeof bridge.removeOfflinePackageConfirmed === 'function'
       ? bridge.removeOfflinePackageConfirmed(id)
@@ -339,17 +396,14 @@ export function nativeRemoveOfflinePackageConfirmed(packageId: string): string |
 }
 
 /** Opens the offline exam player for a downloaded package; native code or null. */
-export function nativeOpenOfflineExam(packageId: string): string | null {
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
+export async function nativeOpenOfflineExam(packageId: string): Promise<string | null> {
   const id = packageId.trim();
   if (!id || id.length > MAX_PACKAGE_ID_LENGTH) return null;
-  try {
-    const code = bridge.openOfflineExam(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return transport(SecureCapabilities.PACKAGES_OPEN, { packageId: id }, () => {
+    const bridge = readPackageBridge();
+    if (!bridge) return null;
+    return bridge.openOfflineExam(id);
+  });
 }
 
 /** Arabic-first denial/error messages for every deny code the bridge can return. */
@@ -365,6 +419,7 @@ export interface NativeAdminRevocationNotice {
 
 /** True when the shell exposes the admin-revocation notices surface. */
 export function isNativeAdminRevocationNoticesActive(): boolean {
+  if (hasSecureNativeBridge()) return true; // packages.revocations is allowlisted
   if (!hasNativeShell()) return false;
   const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'];
   if (!candidate || typeof candidate !== 'object') return false;
@@ -377,12 +432,27 @@ export function isNativeAdminRevocationNoticesActive(): boolean {
  * panel renders these as the clear removal message. Returns null outside the
  * shell / on errors / when the payload is malformed.
  */
-export function nativeAdminRevocationNotices(): NativeAdminRevocationNotice[] | null {
+export async function nativeAdminRevocationNotices(): Promise<NativeAdminRevocationNotice[] | null> {
   if (!isNativeAdminRevocationNoticesActive()) return null;
-  const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'] as CmsNativePackageBridge;
+  let raw: string | null = null;
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(SecureCapabilities.PACKAGES_REVOCATIONS, {});
+      raw = typeof result === 'string' && result.length > 0 ? result : null;
+    } catch {
+      raw = null;
+    }
+  } else {
+    const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'] as CmsNativePackageBridge;
+    try {
+      const result = candidate.listOfflineAdminRevocations!();
+      raw = typeof result === 'string' && result.length > 0 ? result : null;
+    } catch {
+      raw = null;
+    }
+  }
+  if (raw === null) return null;
   try {
-    const raw = candidate.listOfflineAdminRevocations!();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
     const notices: NativeAdminRevocationNotice[] = [];

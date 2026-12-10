@@ -10,6 +10,7 @@
  */
 
 import { hasNativeShell } from './native-bridge';
+import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 // Offline follow-up (reqs. 13 + 22): the page's own web access token rides the
 // ensureLocal hints so the shell can EXCHANGE it (once, server-side) for the
 // access-only 24-hour native session when none is bound. The token never comes
@@ -86,11 +87,14 @@ function readCacheBridge(): CmsNativeCacheBridge | null {
 }
 
 /**
- * True only inside the shell AND when the bridge carries the Batch-4 cache surface.
- * Older shell builds (Batch 3) expose only the four identity methods — they
- * degrade to the plain web path via this check.
+ * True only inside the shell AND when a usable media-cache surface exists.
+ * The NEW APK's secure channel carries the full allowlisted capability set
+ * (cache.* in native-secure-bridge.ts), so its presence activates directly;
+ * OLD production shells activate through the legacy injected interface; plain
+ * browsers and Batch-3-era shells degrade to the plain web path.
  */
 export function isNativeMediaCacheActive(): boolean {
+  if (hasSecureNativeBridge()) return true;
   if (!hasNativeShell()) return false;
   return readCacheBridge() !== null;
 }
@@ -138,22 +142,58 @@ export interface NativeCacheHints {
   subjectId?: string;
 }
 
+// ---------------------------------------------------------------------------
+// SECURE BRIDGE MIGRATION (2026-12) — the dual transport (same routing as
+// native-packages.ts): secure channel first, legacy sync surface second for
+// OLD production shells, honest null outside the shell. The status-string
+// contract is identical across both transports.
+// ---------------------------------------------------------------------------
+
+/** Dual transport for one cache capability round-trip. */
+async function cacheTransport(
+  cap: string,
+  args: Record<string, unknown>,
+  legacy: () => string | null
+): Promise<string | null> {
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(cap, args);
+      return typeof result === 'string' && result.length > 0 ? result : null;
+    } catch {
+      return null; // timeout / native rejection — fail closed
+    }
+  }
+  const bridge = readCacheBridge();
+  if (!bridge) return null;
+  try {
+    const code = legacy();
+    return typeof code === 'string' && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Calls ensureLocal(contentId, type, hints) and returns the native status code
  * ("started" | "ready" | "downloading" | deny codes…), or null outside the shell.
  */
-export function nativeEnsureLocal(contentId: string, type: NativeCacheType, hints?: NativeCacheHints): string | null {
-  const bridge = readCacheBridge();
-  if (!bridge) return null;
+export async function nativeEnsureLocal(contentId: string, type: NativeCacheType, hints?: NativeCacheHints): Promise<string | null> {
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
+  // Offline follow-up (reqs. 13 + 22): attach the page's web access token so the
+  // shell can exchange it for the access-only native session when none is bound.
+  // Never on the bridge answers — web→native only.
+  const webAccessToken = readSession()?.accessToken ?? undefined;
+  const merged = webAccessToken ? { ...(hints ?? {}), webAccessToken } : hints;
+  const hintsJson = merged && (merged.title || merged.subjectId || webAccessToken) ? JSON.stringify(merged) : undefined;
+  if (hasSecureNativeBridge()) {
+    const args: Record<string, unknown> = { contentId: id, type };
+    if (hintsJson) args.hintsJson = hintsJson;
+    return cacheTransport(SecureCapabilities.CACHE_ENSURE, args, () => null);
+  }
+  const bridge = readCacheBridge();
+  if (!bridge) return null;
   try {
-    // Offline follow-up (reqs. 13 + 22): attach the page's web access token so the
-    // shell can exchange it for the access-only native session when none is bound.
-    // Never on the bridge answers — web→native only.
-    const webAccessToken = readSession()?.accessToken ?? undefined;
-    const merged = webAccessToken ? { ...(hints ?? {}), webAccessToken } : hints;
-    const hintsJson = merged && (merged.title || merged.subjectId || webAccessToken) ? JSON.stringify(merged) : undefined;
     const code = bridge.ensureLocal(id, type, hintsJson);
     return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {
@@ -162,31 +202,25 @@ export function nativeEnsureLocal(contentId: string, type: NativeCacheType, hint
 }
 
 /** Calls openLocal(contentId); returns the native code or null outside the shell. */
-export function nativeOpenLocal(contentId: string): string | null {
-  const bridge = readCacheBridge();
-  if (!bridge) return null;
+export async function nativeOpenLocal(contentId: string): Promise<string | null> {
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
-  try {
-    const code = bridge.openLocal(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return cacheTransport(SecureCapabilities.CACHE_OPEN, { contentId: id }, () => {
+    const bridge = readCacheBridge();
+    if (!bridge) return null;
+    return bridge.openLocal(id);
+  });
 }
 
 /** Reads cacheStatus(contentId): "queued | downloading:<pct> | ready | …". */
-export function nativeCacheStatus(contentId: string): string | null {
-  const bridge = readCacheBridge();
-  if (!bridge) return null;
+export async function nativeCacheStatus(contentId: string): Promise<string | null> {
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
-  try {
-    const code = bridge.cacheStatus(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return cacheTransport(SecureCapabilities.CACHE_STATUS, { contentId: id }, () => {
+    const bridge = readCacheBridge();
+    if (!bridge) return null;
+    return bridge.cacheStatus(id);
+  });
 }
 
 /** Extracts the integer percent out of a "downloading:<pct>" status. */
@@ -216,6 +250,7 @@ export const UNCACHEABLE_OFFLINE_NOTE =
 
 /** True when the shell can enumerate + delete cached objects (Batch-4 catalog). */
 export function isNativeCatalogActive(): boolean {
+  if (hasSecureNativeBridge()) return true; // cache.list / cache.remove allowlisted
   if (!hasNativeShell()) return false;
   return readCatalogBridge() !== null;
 }
@@ -232,23 +267,16 @@ export interface NativeStorageSummary {
 
 /** True when the shell exposes the truthful storage-summary surface. */
 export function isNativeStorageSummaryActive(): boolean {
+  if (hasSecureNativeBridge()) return true; // packages.storageSummary allowlisted
   if (!hasNativeShell()) return false;
   const candidate = (globalThis as unknown as Record<string, unknown>)[NATIVE_BRIDGE_NAME];
   if (!candidate || typeof candidate !== 'object') return false;
   return typeof (candidate as Record<string, unknown>).getOfflineStorageSummary === 'function';
 }
 
-/**
- * Reads the truthful shared-storage summary (media / episode / package bytes +
- * the 10 GiB cap). Returns null outside the shell, on bridge errors, or when
- * the payload is malformed — callers fall back to the honest media-only meter.
- */
-export function nativeStorageSummary(): NativeStorageSummary | null {
-  if (!isNativeStorageSummaryActive()) return null;
-  const candidate = (globalThis as unknown as Record<string, unknown>)[NATIVE_BRIDGE_NAME] as CmsNativeStorageSummaryBridge;
+/** Parses + validates the summary payload (shared by BOTH transports). */
+function parseStorageSummary(raw: string): NativeStorageSummary | null {
   try {
-    const raw = candidate.getOfflineStorageSummary();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
     const row = parsed as Record<string, unknown>;
@@ -264,21 +292,68 @@ export function nativeStorageSummary(): NativeStorageSummary | null {
 }
 
 /**
+ * Reads the truthful shared-storage summary (media / episode / package bytes +
+ * the 10 GiB cap). Returns null outside the shell, on bridge errors, or when
+ * the payload is malformed — callers fall back to the honest media-only meter.
+ */
+export async function nativeStorageSummary(): Promise<NativeStorageSummary | null> {
+  if (!isNativeStorageSummaryActive()) return null;
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(SecureCapabilities.PACKAGES_STORAGE_SUMMARY, {});
+      if (typeof result !== 'string' || result.length === 0) return null;
+      return parseStorageSummary(result);
+    } catch {
+      return null;
+    }
+  }
+  const candidate = (globalThis as unknown as Record<string, unknown>)[NATIVE_BRIDGE_NAME] as CmsNativeStorageSummaryBridge;
+  try {
+    const raw = candidate.getOfflineStorageSummary();
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    return parseStorageSummary(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Cancels one in-flight library-file download. Returns the native code
  * ("canceled" | "not_downloading" | "absent"), or null outside the shell /
  * when the shell predates the cancel surface.
  */
-export function nativeCancelDownload(contentId: string): string | null {
-  const bridge = readCacheBridge();
-  if (!bridge || typeof bridge.cancelDownload !== 'function') return null;
+export async function nativeCancelDownload(contentId: string): Promise<string | null> {
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
-  try {
-    const code = bridge.cancelDownload(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
+  return cacheTransport(SecureCapabilities.CACHE_CANCEL, { contentId: id }, () => {
+    const bridge = readCacheBridge();
+    if (!bridge || typeof bridge.cancelDownload !== 'function') return null;
+    return bridge.cancelDownload(id);
+  });
+}
+
+/** Parses + validates the cached-object rows (shared by BOTH transports). */
+function parseCachedRows(raw: string): NativeCachedItem[] | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return null;
+  const rows: NativeCachedItem[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const contentId = typeof row.contentId === 'string' ? row.contentId.trim() : '';
+    const type = typeof row.type === 'string' ? row.type.trim() : '';
+    if (!contentId || contentId.length > MAX_CONTENT_ID_LENGTH || !type) continue;
+    rows.push({
+      contentId,
+      type,
+      title: typeof row.title === 'string' ? row.title : undefined,
+      bytes: typeof row.bytes === 'number' ? row.bytes : undefined,
+      createdAt: typeof row.createdAt === 'string' ? row.createdAt : undefined,
+      lastAccessAt: typeof row.lastAccessAt === 'string' ? row.lastAccessAt : undefined,
+    });
   }
+  return rows;
 }
 
 /**
@@ -286,48 +361,34 @@ export function nativeCancelDownload(contentId: string): string | null {
  * shell, on bridge errors, or on a malformed payload — callers fall back to
  * the honest browser empty state.
  */
-export function nativeListCached(): NativeCachedItem[] | null {
+export async function nativeListCached(): Promise<NativeCachedItem[] | null> {
+  if (hasSecureNativeBridge()) {
+    try {
+      const result = await callSecureNative(SecureCapabilities.CACHE_LIST, {});
+      if (typeof result !== 'string' || result.length === 0) return null;
+      return parseCachedRows(result);
+    } catch {
+      return null;
+    }
+  }
   const bridge = readCatalogBridge();
   if (!bridge) return null;
   try {
-    const raw = bridge.listCached();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    const rows: NativeCachedItem[] = [];
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object') continue;
-      const row = entry as Record<string, unknown>;
-      const contentId = typeof row.contentId === 'string' ? row.contentId.trim() : '';
-      const type = typeof row.type === 'string' ? row.type.trim() : '';
-      if (!contentId || contentId.length > MAX_CONTENT_ID_LENGTH || !type) continue;
-      rows.push({
-        contentId,
-        type,
-        title: typeof row.title === 'string' ? row.title : undefined,
-        bytes: typeof row.bytes === 'number' ? row.bytes : undefined,
-        createdAt: typeof row.createdAt === 'string' ? row.createdAt : undefined,
-        lastAccessAt: typeof row.lastAccessAt === 'string' ? row.lastAccessAt : undefined,
-      });
-    }
-    return rows;
+    return parseCachedRows(bridge.listCached());
   } catch {
     return null;
   }
 }
 
 /** Deletes one cached object; returns the native code or null outside the shell. */
-export function nativeRemoveCached(contentId: string): string | null {
-  const bridge = readCatalogBridge();
-  if (!bridge) return null;
+export async function nativeRemoveCached(contentId: string): Promise<string | null> {
   const id = contentId.trim();
   if (!id || id.length > MAX_CONTENT_ID_LENGTH) return null;
-  try {
-    const code = bridge.removeCached(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return cacheTransport(SecureCapabilities.CACHE_REMOVE, { contentId: id }, () => {
+    const bridge = readCatalogBridge();
+    if (!bridge) return null;
+    return bridge.removeCached(id);
+  });
 }
 
 /**
@@ -403,7 +464,7 @@ export async function waitForNativeCacheReady(contentId: string, options: WaitOp
 
   for (;;) {
     if (options.shouldStop?.()) return 'absent';
-    const status = nativeCacheStatus(contentId);
+    const status = await nativeCacheStatus(contentId);
     if (status !== null) {
       const percent = nativeCachePercent(status);
       if (percent !== null) options.onProgress?.(percent);
