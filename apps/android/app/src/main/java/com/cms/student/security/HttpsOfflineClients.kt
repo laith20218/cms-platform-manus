@@ -194,6 +194,80 @@ class HttpsOfflinePackageClient(
         return parseEnvelope(response)
     }
 
+    /**
+     * Offline question-bank — adds one QUESTION favorite server-side
+     * (POST favorites, body `{questionId}`). Requires the signed-entitlement
+     * header pair (X-Entitlement + X-Installation-Id, validated against the
+     * student). Idempotent by contract: 201 (new) or 200 (already present)
+     * both answer true; a transport/4xx/5xx failure answers false and the
+     * caller keeps its local desired-op queued (honest retry).
+     */
+    fun addQuestionFavorite(session: OfflineSession, entitlementToken: String, questionId: java.util.UUID): Boolean =
+        favoriteRequest(session, entitlementToken, "POST", "favorites", questionId)
+
+    /**
+     * Offline question-bank — removes one QUESTION favorite server-side
+     * (DELETE favorites/questions/{id}). Idempotent by contract (204 both when
+     * present and when already gone). Same honest-failure semantics as
+     * [addQuestionFavorite].
+     */
+    fun removeQuestionFavorite(session: OfflineSession, entitlementToken: String, questionId: java.util.UUID): Boolean =
+        favoriteRequest(session, entitlementToken, "DELETE", "favorites/questions/$questionId", questionId)
+
+    /**
+     * Shared transport for the two favorites ops. Unlike [request] this path
+     * TOLERATES an empty 204 response (the DELETE contract) and never tries
+     * to parse a JSON body — only the status decides. 2xx = confirmed;
+     * anything else keeps the caller's queued op untouched.
+     */
+    private fun favoriteRequest(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        questionId: java.util.UUID
+    ): Boolean {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) {
+            return false
+        }
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Favorites transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (method == "POST") {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use {
+                    it.write(gson.toJson(JsonObject().apply { addProperty("questionId", questionId.toString()) }))
+                }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code !in 200..299) return false
+            // F12 — a confirmed favorites call is a successful server response:
+            // re-anchor the trusted clock.
+            anchorFromServerResponse(connection)
+            return true
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Favorites HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {
         // W1a — the body rides through the pure builder so the wire shape has
         // exactly one implementation (and its C1 regression test pins it).

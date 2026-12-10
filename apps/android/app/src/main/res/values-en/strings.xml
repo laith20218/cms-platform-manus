@@ -121,4 +121,34 @@
     <string name="offline_catalog_package_unavailable">Could not open this package offline.</string>
     <string name="offline_catalog_episode_stale">The saved copy has expired — re-download the episode when you are online.</string>
     <string name="offline_catalog_episode_unavailable">Could not open this episode offline.</string>
+
+    <!-- Offline question-bank (native review over saved, verified packages). -->
+    <string name="bank_title">Question bank</string>
+    <string name="bank_sync_answers">Sync answers</string>
+    <string name="bank_sync_with_count_fmt">Sync answers (%1$d awaiting sync)</string>
+    <string name="bank_search_hint">Search the package questions…</string>
+    <string name="bank_empty_filter">No questions match the current filters.</string>
+    <string name="bank_filter_years">Year</string>
+    <string name="bank_filter_types">Question type</string>
+    <string name="bank_filter_difficulty">Difficulty</string>
+    <string name="bank_filter_tags">Classification</string>
+    <string name="bank_filter_all">All</string>
+    <string name="bank_filter_all_tags">All classifications</string>
+    <string name="bank_year_fmt">Year round %1$d</string>
+    <string name="bank_state_accepted">The server accepted your answer</string>
+    <string name="bank_state_pending_sync">Saved locally — awaiting sync</string>
+    <string name="bank_state_empty">Not answered yet</string>
+    <string name="bank_state_favorite_local">Favorite — saved locally</string>
+    <string name="bank_state_favorite_synced">Favorite — synced</string>
+    <string name="bank_question_unavailable">This question is not available in the package.</string>
+    <string name="bank_save_essay">Save draft</string>
+    <string name="bank_favorite_add">Add to favorites</string>
+    <string name="bank_favorite_remove">Remove from favorites</string>
+    <string name="bank_favorite_pending">Favorite — awaiting sync</string>
+    <string name="bank_explanation_show">Show the explanation</string>
+    <string name="bank_explanation_locked">The explanation unlocks after your answer syncs and the server accepts it</string>
+    <string name="bank_explanation_shown">The explanation is shown above</string>
+    <string name="bank_explanation_none">No explanation is available for this question.</string>
+    <string name="bank_explanation_reference_fmt">Reference: %1$s</string>
+    <string name="bank_catalog_action">Question bank</string>
 </resources>
