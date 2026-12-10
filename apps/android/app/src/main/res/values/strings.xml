@@ -121,4 +121,22 @@
     <string name="offline_catalog_package_unavailable">تعذّر فتح هذه الحزمة دون اتصال.</string>
     <string name="offline_catalog_episode_stale">انتهت صلاحية النسخة المحفوظة — أعد تحميل الحلقة عند توفر الاتصال.</string>
     <string name="offline_catalog_episode_unavailable">تعذّر فتح هذه الحلقة دون اتصال.</string>
+    <!-- Offline audio players: the shared native control surface (parity with the web player). -->
+    <string name="audio_play">تشغيل</string>
+    <string name="audio_pause">إيقاف مؤقت</string>
+    <string name="audio_back_15">−15 ثانية</string>
+    <string name="audio_forward_15">+15 ثانية</string>
+    <string name="audio_rate">سرعة التشغيل</string>
+    <string name="audio_set_point_a">نقطة A</string>
+    <string name="audio_set_point_b">نقطة B</string>
+    <string name="audio_clear_repeat">محو التكرار</string>
+    <string name="audio_repeat_needs_b_after_a">التكرار مفعّل — يجب أن تكون النقطة B بعد A</string>
+    <string name="audio_repeat_a_set_fmt">التكرار مفعّل — A عند %1$s؛ اضبط B بعدها</string>
+    <string name="audio_repeat_active_fmt">التكرار مفعّل: A عند %1$s / B عند %2$s</string>
+    <string name="audio_bookmark_add">إضافة علامة مرجعية هنا</string>
+    <string name="audio_bookmark_count_fmt">علامات مرجعية: %1$d</string>
+    <string name="audio_bookmark_row_local_fmt">%1$s — %2$s (محفوظة محلياً)</string>
+    <string name="audio_bookmark_row_synced_fmt">%1$s — %2$s (متزامنة)</string>
+    <string name="audio_bookmark_go">انتقال</string>
+    <string name="audio_bookmark_remove">حذف</string>
 </resources>

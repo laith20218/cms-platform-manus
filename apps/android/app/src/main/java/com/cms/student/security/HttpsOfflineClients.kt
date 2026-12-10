@@ -194,6 +194,116 @@ class HttpsOfflinePackageClient(
         return parseEnvelope(response)
     }
 
+    /**
+     * Offline audio players — the server's saved listening position for one
+     * media asset (GET media/{assetType}/{assetId}/progress). Requires the
+     * signed-entitlement header pair; 204 (no progress yet) answers null.
+     * Offline/transport failures answer null — the local saved position stays
+     * authoritative.
+     */
+    fun mediaServerPosition(session: OfflineSession, entitlementToken: String, assetType: String, assetId: java.util.UUID): Int? {
+        val response = mediaRequestOrNull(session, entitlementToken, "GET", "media/$assetType/$assetId/progress", null)
+            ?: return null
+        return response.get("lastPositionSeconds")?.takeUnless { it.isJsonNull }?.asInt
+    }
+
+    /**
+     * Offline audio players — pushes the saved listening position
+     * (POST media/{assetType}/{assetId}/progress, body
+     * `{ positionSeconds, durationSeconds }`). Honest failure: false keeps
+     * the LOCAL position authoritative; the next online pass retries.
+     */
+    fun mediaSaveProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        assetType: String,
+        assetId: java.util.UUID,
+        positionSeconds: Int,
+        durationSeconds: Int
+    ): Boolean {
+        val body = JsonObject().apply {
+            addProperty("positionSeconds", positionSeconds.coerceAtLeast(0))
+            if (durationSeconds > 0) addProperty("durationSeconds", durationSeconds)
+        }
+        return mediaRequestOrNull(session, entitlementToken, "POST", "media/$assetType/$assetId/progress", gson.toJson(body)) != null
+    }
+
+    /**
+     * Offline audio players — pushes ONE local bookmark
+     * (POST media/{assetType}/{assetId}/bookmarks, body
+     * `{ startSeconds, endSeconds, label }`). True only on the server's 2xx
+     * — the caller flips its synced flag EXACTLY then (never before).
+     */
+    fun mediaCreateBookmark(
+        session: OfflineSession,
+        entitlementToken: String,
+        assetType: String,
+        assetId: java.util.UUID,
+        startSeconds: Int,
+        endSeconds: Int,
+        label: String
+    ): Boolean {
+        val body = JsonObject().apply {
+            addProperty("startSeconds", startSeconds.coerceAtLeast(0))
+            addProperty("endSeconds", endSeconds.coerceAtLeast(startSeconds.coerceAtLeast(0)))
+            addProperty("label", label)
+        }
+        return mediaRequestOrNull(session, entitlementToken, "POST", "media/$assetType/$assetId/bookmarks", gson.toJson(body)) != null
+    }
+
+    /**
+     * Shared transport for the media progress/bookmarks calls. Unlike
+     * [request] this path TOLERATES an empty 204 (the GET-progress contract)
+     * and returns null for it; any non-2xx also answers null (honest failure,
+     * the caller keeps its local state).
+     */
+    private fun mediaRequestOrNull(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        body: String?
+    ): JsonObject? {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) return null
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Media playback transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body) }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code == 204) return null
+            if (code !in 200..299) return null
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            anchorFromServerResponse(connection)
+            if (text.isBlank()) return null
+            return runCatching {
+                JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            }.getOrNull()
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Media playback HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {
         // W1a — the body rides through the pure builder so the wire shape has
         // exactly one implementation (and its C1 regression test pins it).
