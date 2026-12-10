@@ -126,21 +126,25 @@ class AudioControlSurface(
     }
 
     private fun restoreSavedState() {
-        executor.execute {
-            val saved = store.load(assetKey)
-            // LOCAL first — instant and offline-safe; the student's saved
-            // position applies before anything network touches the surface.
-            uiHandler.post { applyRestoredState(saved) }
-            // Online merge (best-effort, silent): when the server's saved
-            // position is AHEAD of the local one, resume from the further
-            // point — the same intent the web player's server restore has.
-            remote.fetchServerPosition(assetKey) { serverPosition ->
-                if (serverPosition != null && serverPosition > saved.positionSeconds) {
-                    executor.execute {
-                        val merged = store.mutate(assetKey) { state ->
-                            PlaybackOps.mergeRestorePosition(state, serverPosition)
+        runCatching {
+            executor.execute {
+                val saved = store.load(assetKey)
+                // LOCAL first — instant and offline-safe; the student's saved
+                // position applies before anything network touches the surface.
+                uiHandler.post { applyRestoredState(saved) }
+                // Online merge (best-effort, silent): when the server's saved
+                // position is AHEAD of the local one, resume from the further
+                // point — the same intent the web player's server restore has.
+                remote.fetchServerPosition(assetKey) { serverPosition ->
+                    if (serverPosition != null && serverPosition > saved.positionSeconds) {
+                        runCatching {
+                            executor.execute {
+                                val merged = store.mutate(assetKey) { state ->
+                                    PlaybackOps.mergeRestorePosition(state, serverPosition)
+                                }
+                                uiHandler.post { applyRestoredState(merged) }
+                            }
                         }
-                        uiHandler.post { applyRestoredState(merged) }
                     }
                 }
             }
@@ -401,21 +405,27 @@ class AudioControlSurface(
     // Bookmarks (local-first, honest sync flags)
     // =====================================================================
 
+    /** Adds one bookmark: deduplicated on the SAME whole-second position... A
+     * rejected submission (process teardown) is dropped — nothing was claimed. */
     private fun addBookmark() {
         val seconds = engine.currentPositionMillis() / 1000
-        executor.execute {
-            val next = store.mutate(assetKey) { state ->
-                PlaybackOps.addBookmark(state, seconds, PlaybackOps.formatClock(seconds), System.currentTimeMillis())
+        runCatching {
+            executor.execute {
+                val next = store.mutate(assetKey) { state ->
+                    PlaybackOps.addBookmark(state, seconds, PlaybackOps.formatClock(seconds), System.currentTimeMillis())
+                }
+                uiHandler.post { renderBookmarks(next) }
+                pushUnsyncedBookmarks(next)
             }
-            uiHandler.post { renderBookmarks(next) }
-            pushUnsyncedBookmarks(next)
         }
     }
 
     private fun removeBookmark(createdAtMillis: Long) {
-        executor.execute {
-            val next = store.mutate(assetKey) { state -> PlaybackOps.removeBookmark(state, createdAtMillis) }
-            uiHandler.post { renderBookmarks(next) }
+        runCatching {
+            executor.execute {
+                val next = store.mutate(assetKey) { state -> PlaybackOps.removeBookmark(state, createdAtMillis) }
+                uiHandler.post { renderBookmarks(next) }
+            }
         }
     }
 
@@ -468,16 +478,19 @@ class AudioControlSurface(
         }
     }
 
-    /** Best-effort push of the UNSYNCED bookmarks — flags flip only on confirm. */
+    /** Best-effort push of the UNSYNCED bookmarks — flags flip only on confirm.
+     *  A rejected submission is dropped — nothing was claimed. */
     private fun pushUnsyncedBookmarks(state: PlaybackAssetState) {
         PlaybackOps.unsyncedBookmarks(state).forEach { bookmark ->
             remote.pushBookmark(assetKey, bookmark) { confirmed ->
                 if (!confirmed) return@pushBookmark
-                executor.execute {
-                    val next = store.mutate(assetKey) { current ->
-                        PlaybackOps.markBookmarkSynced(current, bookmark.createdAtMillis)
+                runCatching {
+                    executor.execute {
+                        val next = store.mutate(assetKey) { current ->
+                            PlaybackOps.markBookmarkSynced(current, bookmark.createdAtMillis)
+                        }
+                        uiHandler.post { renderBookmarks(next) }
                     }
-                    uiHandler.post { renderBookmarks(next) }
                 }
             }
         }
@@ -507,17 +520,19 @@ class AudioControlSurface(
         val a = loopASeconds
         val b = loopBSeconds
         val rate = PlaybackOps.RATES.getOrNull(rateSpinner()?.selectedItemPosition ?: 0) ?: 1.0f
-        executor.execute {
-            val next = store.mutate(assetKey) { state ->
-                state.copy(
-                    positionSeconds = PlaybackOps.clampPosition(seconds),
-                    durationSeconds = durationMillis / 1000,
-                    rate = rate,
-                    loopASeconds = a,
-                    loopBSeconds = b
-                )
+        runCatching {
+            executor.execute {
+                val next = store.mutate(assetKey) { state ->
+                    state.copy(
+                        positionSeconds = PlaybackOps.clampPosition(seconds),
+                        durationSeconds = durationMillis / 1000,
+                        rate = rate,
+                        loopASeconds = a,
+                        loopBSeconds = b
+                    )
+                }
+                remote.pushProgress(assetKey, next)
             }
-            remote.pushProgress(assetKey, next)
         }
     }
 

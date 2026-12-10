@@ -55,45 +55,53 @@ class HttpsPlaybackRemoteSync(
 
     override fun fetchServerPosition(assetKey: String, onResult: (Int?) -> Unit) {
         val asset = parse(assetKey) ?: return onResult(null)
-        executor.execute {
-            val position = runCatching {
-                val client = app.offlineApiClient() ?: return@execute onResult(null)
-                val session = app.offlineExamSession() ?: return@execute onResult(null)
-                if (!app.networkOnline()) return@execute onResult(null)
-                val entitlement = entitlementNow() ?: return@execute onResult(null)
-                client.mediaServerPosition(session, entitlement, asset.first, asset.second)
-            }.getOrNull()
-            onResult(position)
+        // runCatching: a rejected submission during process teardown is dropped
+        // — nothing was claimed.
+        runCatching {
+            executor.execute {
+                val position = runCatching {
+                    val client = app.offlineApiClient() ?: return@execute onResult(null)
+                    val session = app.offlineExamSession() ?: return@execute onResult(null)
+                    if (!app.networkOnline()) return@execute onResult(null)
+                    val entitlement = entitlementNow() ?: return@execute onResult(null)
+                    client.mediaServerPosition(session, entitlement, asset.first, asset.second)
+                }.getOrNull()
+                onResult(position)
+            }
         }
     }
 
     override fun pushProgress(assetKey: String, state: PlaybackAssetState) {
         val asset = parse(assetKey) ?: return
-        executor.execute {
-            runCatching {
-                val client = app.offlineApiClient() ?: return@execute
-                val session = app.offlineExamSession() ?: return@execute
-                if (!app.networkOnline()) return@execute
-                val entitlement = entitlementNow() ?: return@execute
-                client.mediaSaveProgress(session, entitlement, asset.first, asset.second, state.positionSeconds, state.durationSeconds)
+        runCatching {
+            executor.execute {
+                runCatching {
+                    val client = app.offlineApiClient() ?: return@execute
+                    val session = app.offlineExamSession() ?: return@execute
+                    if (!app.networkOnline()) return@execute
+                    val entitlement = entitlementNow() ?: return@execute
+                    client.mediaSaveProgress(session, entitlement, asset.first, asset.second, state.positionSeconds, state.durationSeconds)
+                }
             }
         }
     }
 
     override fun pushBookmark(assetKey: String, bookmark: PlaybackBookmark, onConfirmed: (Boolean) -> Unit) {
         val asset = parse(assetKey) ?: return onConfirmed(false)
-        executor.execute {
-            val confirmed = runCatching {
-                val client = app.offlineApiClient() ?: return@execute onConfirmed(false)
-                val session = app.offlineExamSession() ?: return@execute onConfirmed(false)
-                if (!app.networkOnline()) return@execute onConfirmed(false)
-                val entitlement = entitlementNow() ?: return@execute onConfirmed(false)
-                client.mediaCreateBookmark(
-                    session, entitlement, asset.first, asset.second,
-                    bookmark.startSeconds, bookmark.startSeconds, bookmark.label
-                )
-            }.getOrDefault(false)
-            onConfirmed(confirmed)
+        runCatching {
+            executor.execute {
+                val confirmed = runCatching {
+                    val client = app.offlineApiClient() ?: return@execute onConfirmed(false)
+                    val session = app.offlineExamSession() ?: return@execute onConfirmed(false)
+                    if (!app.networkOnline()) return@execute onConfirmed(false)
+                    val entitlement = entitlementNow() ?: return@execute onConfirmed(false)
+                    client.mediaCreateBookmark(
+                        session, entitlement, asset.first, asset.second,
+                        bookmark.startSeconds, bookmark.startSeconds, bookmark.label
+                    )
+                }.getOrDefault(false)
+                onConfirmed(confirmed)
+            }
         }
     }
 

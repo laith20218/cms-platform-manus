@@ -96,11 +96,14 @@ class AudioPlayerActivity : MediaViewerActivity() {
                     engine = FileAudioEngine(temp, descriptor),
                     assetKey = "library-file:$id",
                     store = app.playbackStateStore(),
-                    executor = workExecutor!!,
+                    // PROCESS-lifetime executor: the last persist/push must never
+                    // race this activity's own workExecutor shutdown (the CI
+                    // API-29 crash taught exactly this).
+                    executor = app.playbackExecutor(),
                     onError = { showFailed() }
                 )
                 controlSurface = surface
-                surface.attach(root, app.playbackRemoteSync(workExecutor!!))
+                surface.attach(root, app.playbackRemoteSync(app.playbackExecutor()))
             }
         }
     }

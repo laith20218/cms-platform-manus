@@ -900,6 +900,17 @@ class CmsApplication : Application() {
         com.cms.student.media.playback.PlaybackStateStore(java.io.File(filesDir, "media-playback-state"))
     }
 
+    /**
+     * The playback WORK executor — a PROCESS-lifetime single thread (not the
+     * owning activity's): a last persistAt/push that races the activity's
+     * onDestroy must never be rejected by a pool that is shutting down (the
+     * API-29 CI failure taught exactly this). Activity-scoped executors keep
+     * only the decrypt/prepare work.
+     */
+    private val playbackWorkExecutor by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
+
+    fun playbackExecutor(): java.util.concurrent.Executor = playbackWorkExecutor
+
     fun playbackStateStore(): com.cms.student.media.playback.PlaybackStateStore = playbackState
 
     fun playbackRemoteSync(executor: java.util.concurrent.Executor): com.cms.student.media.playback.HttpsPlaybackRemoteSync =

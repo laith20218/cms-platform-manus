@@ -16,8 +16,6 @@ import com.cms.student.media.ChunkedMediaDataSource
 import com.cms.student.media.playback.AudioControlSurface
 import com.cms.student.media.playback.DataSourceAudioEngine
 import com.cms.student.shell.WatermarkOverlay
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 /**
  * F1 (recon fix, 2026-12) — in-app ONLY player for chunked offline course
@@ -43,7 +41,6 @@ import java.util.concurrent.Executors
 class OfflineCoursePlayerActivity : AppCompatActivity() {
 
     private var controlSurface: AudioControlSurface? = null
-    private var workExecutor: ExecutorService? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,7 +66,6 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
             showDeniedMessage(getString(R.string.course_playback_unavailable))
             return
         }
-        workExecutor = Executors.newSingleThreadExecutor()
         if (meta.type == "audio") {
             renderAudioPlayer(app, meta, dataSource)
         } else {
@@ -119,11 +115,13 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
             engine = DataSourceAudioEngine(dataSource),
             assetKey = "course-episode:${meta.episodeId}",
             store = app.playbackStateStore(),
-            executor = workExecutor!!,
+            // PROCESS-lifetime executor: the last persist/push must never race
+            // an activity-scoped pool's shutdown (see the CI API-29 fix).
+            executor = app.playbackExecutor(),
             onError = { showDeniedMessage(getString(R.string.course_playback_error)) }
         )
         controlSurface = surface
-        surface.attach(root, app.playbackRemoteSync(workExecutor!!))
+        surface.attach(root, app.playbackRemoteSync(app.playbackExecutor()))
     }
 
     /** Video surface: [android.widget.SurfaceView] + [android.widget.MediaController], fed by the data source. */
@@ -237,8 +235,6 @@ class OfflineCoursePlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         controlSurface?.onDestroy()
         controlSurface = null
-        workExecutor?.shutdownNow()
-        workExecutor = null
         videoPlayer?.runCatching { stop() }
         videoPlayer?.runCatching { release() }
         videoPlayer = null
