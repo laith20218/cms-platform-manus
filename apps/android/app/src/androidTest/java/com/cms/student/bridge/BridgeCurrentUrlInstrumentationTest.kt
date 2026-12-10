@@ -91,9 +91,11 @@ class BridgeCurrentUrlInstrumentationTest {
                     onPageUrlChanged = { holder.update(it) }
                 )
                 host.attach()
-                // The PRODUCTION bridge wiring: currentUrl reads the holder
-                // (never webView.url). Fake seams mirror CmsJsBridgeTest.
-                host.attachJsBridge(
+                // The PRODUCTION wiring (2026-12 secure bridge): the holder feeds
+                // the capability backend's per-call origin guard (defense in depth
+                // under the WebMessageListener origin rules); the transport is the
+                // secure message channel — window.CmsNative no longer exists.
+                host.attachSecureBridge(
                     CmsJsBridge(
                         urlPolicy = urlPolicy,
                         currentUrl = { holder.current() },
@@ -133,73 +135,100 @@ class BridgeCurrentUrlInstrumentationTest {
                         webSessionEnd = object : WebSessionEndApi {
                             override fun onWebSessionEnded(): String = "wiped"
                         }
-                    )
+                    ),
+                    android.net.Uri.parse("https://app.cms.example.com")
                 )
-                webView.loadUrl("data:text/html,<html><body>probe</body></html>")
+                // The probe page rides the REAL allowlisted origin (a bare page —
+                // NO inline script; the probe installs through evaluateJavascript
+                // AFTER the load, immune to HTML escaping and load-order races).
+                webView.loadDataWithBaseURL(allowedUrl, BARE_PROBE_PAGE, "text/html", "utf-8", null)
             }
             // Give the probe page time to load: the HOST's own onPageStarted
             // callback publishes the data: url into the holder (thread-safe read
             // from THIS thread; the WebView object is never touched here).
             assertTrue("onPageStarted never reached the holder", awaitHolderValue(holder))
 
-            // Simulate the allowlisted main frame: onPageStarted carried the
-            // data: probe URL; a real allowed navigation would have published
-            // the student-web origin into the holder.
-            scenario.onActivity { holder.update(allowedUrl) }
-            assertTrue(evaluateJavascriptWithRetry(webViewRef, scenario) { value ->
-                // The interface dispatch happened on the JavaBridge thread.
-                javaScriptAnswers[0].set(value)
-            })
-            assertTrue("hasNativeShell() never returned", awaitValue(javaScriptAnswers[0]))
-            assertEquals("true", javaScriptAnswers[0].get())
+            // The probe page must actually load before anything else.
+            assertTrue("bare probe page never loaded", awaitPageLoaded(webViewRef.get()!!))
 
-            // Teardown semantics: the owning screen cleared the holder — the
-            // SAME page call must now answer false, never an exception.
+            // The allowlisted main frame: the secure channel answered the
+            // shell.info request (the reply proxy path) — the backend's
+            // origin guard read the holder (allowlisted) and reported the shell.
+            scenario.onActivity { holder.update(allowedUrl) }
+            assertTrue("shell.info reply never arrived", awaitSecureReply(webViewRef.get()!!, expectHasShell = true))
+
+            // Teardown semantics: the owning screen cleared the holder — a NEW
+            // page request must answer hasNativeShell:false through the same
+            // secure channel, never an exception.
             scenario.onActivity { holder.clear() }
-            assertTrue(evaluateJavascriptWithRetry(webViewRef, scenario) { value -> javaScriptAnswers[1].set(value) })
-            assertTrue("second hasNativeShell() never returned", awaitValue(javaScriptAnswers[1]))
-            assertEquals("false", javaScriptAnswers[1].get())
+            assertTrue("second reply never arrived", awaitSecureReply(webViewRef.get()!!, expectHasShell = false))
 
             scenario.onActivity { webViewRef.get()?.destroy() }
         }
     }
 
-    private val javaScriptAnswers = arrayOf(
-        AtomicReference<String?>(),
-        AtomicReference<String?>()
-    )
+    companion object {
+        private const val BARE_PROBE_PAGE =
+            "<html><head><title>secure-holder-probe</title></head><body>probe</body></html>"
 
-    /** Sentinel: the evaluateJavascript callback has not answered yet. */
-    private val ANSWER_PENDING = "__pending__"
+        /** The secure-channel probe (installed AFTER load through evaluateJavascript). */
+        private const val PROBE_INSTALLER = """
+            (function() {
+              var state = { answered: 0, hasShell: null };
+              window.__secure = state;
+              if (typeof cmsNativeSecure === 'object' && cmsNativeSecure !== null) {
+                cmsNativeSecure.onmessage = function(e) {
+                  try {
+                    var env = JSON.parse(e.data);
+                    state.hasShell = (env.ok === true && env.result && env.result.indexOf('"hasNativeShell":true') >= 0);
+                    state.answered = 1;
+                  } catch (err) { state.answered = -1; }
+                };
+                cmsNativeSecure.postMessage('{"v":1,"id":"holderprobe1","cap":"shell.info","args":{}}');
+              } else {
+                state.hasShell = false;
+                state.answered = 1;
+              }
+            })();
+        """
+    }
 
-    /**
-     * Schedules `window.CmsNative.hasNativeShell()` on the UI thread and retries
-     * briefly while the probe page is still loading (evaluateJavascript answers
-     * only once a page exists). The holder update for the ALLOWED-origin
-     * simulation happens on the same UI-thread hop, exactly where a real
-     * onPageStarted would have written it.
-     */
-    private fun evaluateJavascriptWithRetry(
-        webViewRef: AtomicReference<WebView?>,
-        scenario: ActivityScenario<MainActivity>,
-        onAnswer: (String?) -> Unit
-    ): Boolean {
-        var attempts = 0
-        val answered = AtomicReference<String?>(ANSWER_PENDING)
-        while (attempts < 20) {
-            attempts++
-            scenario.onActivity {
-                webViewRef.get()?.evaluateJavascript("window.CmsNative.hasNativeShell()") { value ->
-                    answered.compareAndSet(ANSWER_PENDING, value)
-                    onAnswer(value)
+    /** Loads the bare probe page and waits for its title (the load-order race killer). */
+    private fun awaitPageLoaded(webView: WebView, timeoutSeconds: Long = 25): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        while (System.nanoTime() < deadline) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val title = AtomicReference<String?>()
+            webView.post {
+                webView.evaluateJavascript("document.title") { value ->
+                    title.set(value)
+                    latch.countDown()
                 }
             }
-            // Wait on the TEST thread only; the UI thread stays pumpable.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (System.nanoTime() < deadline && answered.get() == ANSWER_PENDING) {
-                Thread.sleep(50)
+            latch.await(3, TimeUnit.SECONDS)
+            if (title.get()?.replace("\"", "") == "secure-holder-probe") return true
+            Thread.sleep(250)
+        }
+        return false
+    }
+
+    /** Installs the probe and polls for the secure-channel verdict of the shell.info request. */
+    private fun awaitSecureReply(webView: WebView, expectHasShell: Boolean, timeoutSeconds: Long = 25): Boolean {
+        webView.post { webView.evaluateJavascript(PROBE_INSTALLER) { } }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        while (System.nanoTime() < deadline) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val result = AtomicReference<String?>()
+            webView.post {
+                webView.evaluateJavascript("JSON.stringify(window.__secure||null)") { value ->
+                    result.set(value)
+                    latch.countDown()
+                }
             }
-            if (answered.get() != ANSWER_PENDING) return true
+            latch.await(3, TimeUnit.SECONDS)
+            val raw = result.get()
+            if (raw != null && raw.contains("\"hasShell\":${expectHasShell}") && raw.contains("\"answered\":1")) return true
+            Thread.sleep(250)
         }
         return false
     }
