@@ -1,6 +1,8 @@
 package com.cms.student.media
 
 import android.webkit.WebView
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cms.student.MainActivity
@@ -74,6 +76,13 @@ class IsolatedHtmlInstrumentationTest {
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
                 webViewRef.set(webView)
+                // CI-emulator fix (2026-12): a DETACHED WebView's Chromium
+                // renderer never schedules evaluateJavascript callbacks on the
+                // headless images ("the isolated lesson never ran its scripts")
+                // — attach it to the activity's content view (1×1), the
+                // production-like view-hierarchy lifecycle.
+                activity.findViewById<ViewGroup>(android.R.id.content)
+                    .addView(webView, FrameLayout.LayoutParams(1, 1))
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -133,7 +142,11 @@ class IsolatedHtmlInstrumentationTest {
                 blockedRequests.get() >= 1
             )
 
-            scenario.onActivity { webViewRef.get()?.destroy() }
+            scenario.onActivity {
+                val web = webViewRef.get()
+                (web?.parent as? ViewGroup)?.removeView(web)
+                web?.destroy()
+            }
         }
     }
 
