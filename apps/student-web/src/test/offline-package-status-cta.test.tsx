@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 
 /**
  * Offline completion follow-up (Owner decision 3) — the SUBJECT-page package CTA
@@ -105,35 +105,35 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('nativeOfflinePackageRequestStatus (read-only scope status)', () => {
-  it('answers "unsupported" in a plain browser and on shells without the method', () => {
+  it('answers "unsupported" in a plain browser and on shells without the method', async () => {
     removeBridge();
     expect(isNativePackageRequestStatusActive()).toBe(false);
-    expect(nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
+    expect(await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
 
     installFullBridge({}); // full core surface, no offlinePackageRequestStatus
     expect(isNativePackageRequestStatusActive()).toBe(false);
-    expect(nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
+    expect(await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
   });
 
-  it('serializes the scope request and returns the verbatim native code', () => {
+  it('serializes the scope request and returns the verbatim native code', async () => {
     const spy = vi.fn<(requestJson: string) => string>(() => 'downloading:42');
     installFullBridge({ offlinePackageRequestStatus: spy });
     expect(isNativePackageRequestStatusActive()).toBe(true);
-    const code = nativeOfflinePackageRequestStatus({ subjectId: SUB_ID, accessToken: 'tok-abc' });
+    const code = await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID, accessToken: 'tok-abc' });
     expect(code).toBe('downloading:42');
     expect(spy).toHaveBeenCalledTimes(1);
     const payload = JSON.parse(spy.mock.calls[0][0] as string) as Record<string, string>;
     expect(payload).toEqual({ subjectId: SUB_ID, accessToken: 'tok-abc' });
   });
 
-  it('fails closed to "unsupported" on a throwing bridge and without any scope id', () => {
+  it('fails closed to "unsupported" on a throwing bridge and without any scope id', async () => {
     installFullBridge({ offlinePackageRequestStatus: () => { throw new Error('bridge exploded'); } });
-    expect(nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
+    expect(await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
     installFullBridge({ offlinePackageRequestStatus: () => 'ready' });
-    expect(nativeOfflinePackageRequestStatus({})).toBe('unsupported');
+    expect(await nativeOfflinePackageRequestStatus({})).toBe('unsupported');
   });
 
-  it('parses the shared "downloading:<pct>" shape (and rejects junk)', () => {
+  it('parses the shared "downloading:<pct>" shape (and rejects junk)', async () => {
     expect(nativePackagePercent('downloading:42')).toBe(42);
     expect(nativePackagePercent('downloading:0')).toBe(0);
     expect(nativePackagePercent('downloading')).toBeNull();
@@ -147,21 +147,23 @@ describe('nativeOfflinePackageRequestStatus (read-only scope status)', () => {
 // ---------------------------------------------------------------------------
 
 describe('SubjectPackageCta (inline states at the point of intent)', () => {
-  it('absent: offers the download action and never claims a download started', () => {
+  it('absent: offers the download action and never claims a download started', async () => {
     const requestStatus = vi.fn(() => 'absent');
     installFullBridge({ offlinePackageRequestStatus: requestStatus });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     expect(screen.getByTestId('subject-offline-package-absent')).toBeTruthy();
     expect(screen.queryByTestId('subject-offline-package-needs-connection')).toBeNull();
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
-    expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
   });
 
-  it('absent + offline: shows the honest connection-required note instead of pretending', () => {
+  it('absent + offline: shows the honest connection-required note instead of pretending', async () => {
     const onlineSpy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     try {
       installFullBridge({ offlinePackageRequestStatus: () => 'absent' });
       renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
       expect(screen.getByTestId('subject-offline-package-absent')).toBeTruthy();
       expect(screen.getByTestId('subject-offline-package-needs-connection').textContent)
         .toContain('يتطلب اتصالاً بالإنترنت');
@@ -170,24 +172,26 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
     }
   });
 
-  it('downloading: shows live progress with the reported percent and no download button', () => {
+  it('downloading: shows live progress with the reported percent and no download button', async () => {
     installFullBridge({ offlinePackageRequestStatus: () => 'downloading:63' });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     const progress = screen.getByTestId('subject-offline-package-progress');
     expect(progress.textContent).toContain('جارٍ تنزيل حزمة الأسئلة');
     expect(progress.textContent).toContain('63%');
     expect(screen.queryByTestId('subject-offline-download-cta')).toBeNull();
   });
 
-  it('downloading without a percent stays honestly indeterminate', () => {
+  it('downloading without a percent stays honestly indeterminate', async () => {
     installFullBridge({ offlinePackageRequestStatus: () => 'downloading' });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     const progress = screen.getByTestId('subject-offline-package-progress');
     expect(progress.textContent).toContain('جارٍ تنزيل حزمة الأسئلة');
     expect(progress.textContent).not.toContain('%');
   });
 
-  it('saved: offers OPEN OFFLINE instead of a duplicate download', () => {
+  it('saved: offers OPEN OFFLINE instead of a duplicate download', async () => {
     const downloadSpy = vi.fn(() => 'started');
     const openSpy = vi.fn(() => 'opening');
     installFullBridge({
@@ -205,6 +209,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     expect(screen.getByTestId('subject-offline-package-saved')).toBeTruthy();
     fireEvent.click(screen.getByTestId('subject-offline-open-cta'));
     expect(openSpy).toHaveBeenCalledWith(PKG_ID);
@@ -213,7 +218,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
     expect(screen.getByTestId('subject-offline-package-saved').textContent).toContain('120');
   });
 
-  it('saved + omitted images: renders the incomplete-package warning chip', () => {
+  it('saved + omitted images: renders the incomplete-package warning chip', async () => {
     installFullBridge({
       offlinePackageRequestStatus: () => 'ready',
       listOfflinePackages: () => JSON.stringify([{
@@ -225,11 +230,12 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     const chip = screen.getByTestId('subject-offline-package-incomplete');
     expect(chip.textContent).toContain('4');
   });
 
-  it('expired: honest outdated state with the re-download action', () => {
+  it('expired: honest outdated state with the re-download action', async () => {
     const downloadSpy = vi.fn(() => 'started');
     installFullBridge({
       downloadOfflinePackage: downloadSpy,
@@ -242,12 +248,13 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     expect(screen.getByTestId('subject-offline-package-expired')).toBeTruthy();
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('revoked: names the revocation and offers a fresh package download', () => {
+  it('revoked: names the revocation and offers a fresh package download', async () => {
     installFullBridge({
       offlinePackageRequestStatus: () => 'revoked',
       listOfflinePackages: () => JSON.stringify([{
@@ -258,31 +265,34 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     expect(screen.getByTestId('subject-offline-package-revoked').textContent)
       .toContain('أُلغيت هذه الحزمة');
   });
 
-  it('error:network: honest connection failure message + retry action', () => {
+  it('error:network: honest connection failure message + retry action', async () => {
     const downloadSpy = vi.fn(() => 'started');
     installFullBridge({
       downloadOfflinePackage: downloadSpy,
       offlinePackageRequestStatus: () => 'error:network',
     });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     const box = screen.getByTestId('subject-offline-package-error');
     expect(box.textContent).toContain('تحقّق من اتصالك بالإنترنت');
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('older shell (no request-status surface): falls back to the toast-only contract', () => {
+  it('older shell (no request-status surface): falls back to the toast-only contract', async () => {
     const downloadSpy = vi.fn(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy, offlinePackageRequestStatus: undefined });
     renderSubjectCta();
+    await act(async () => {}); // flush the async bridge round-trip before asserting state
     // The fallback keeps the plain download button; clicking keeps the toast flow.
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
-    expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
   });
 });
 
@@ -292,7 +302,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
 // ---------------------------------------------------------------------------
 
 describe('native cache MIME resolution for the summary family + hook stability', () => {
-  it('maps real MIME types onto native cache types (mirroring the viewer)', () => {
+  it('maps real MIME types onto native cache types (mirroring the viewer)', async () => {
     expect(nativeCacheTypeForMime('application/pdf')).toBe('pdf');
     expect(nativeCacheTypeForMime('text/html')).toBe('html');
     expect(nativeCacheTypeForMime('text/plain')).toBe('txt');
@@ -304,7 +314,7 @@ describe('native cache MIME resolution for the summary family + hook stability',
     expect(nativeCacheTypeForMime('')).toBeNull();
   });
 
-  it('flags exactly the summary family as needing the file-detail MIME', () => {
+  it('flags exactly the summary family as needing the file-detail MIME', async () => {
     expect(needsMimeResolutionForNativeCache('Summary')).toBe(true);
     expect(needsMimeResolutionForNativeCache('COMPREHENSIVE')).toBe(true);
     expect(needsMimeResolutionForNativeCache('paragraph')).toBe(true);

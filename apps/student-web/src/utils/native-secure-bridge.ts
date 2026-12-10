@@ -171,3 +171,92 @@ export interface NativeShellInfo {
   appVersion: string;
   installationId: string;
 }
+
+// ---------------------------------------------------------------------------
+// Shell-info warm-up (the identity cache).
+//
+// The rest of the web app reads the installation identity SYNCHRONOUSLY
+// (X-Installation-Id headers built inside the axios interceptor, login bodies).
+// The secure channel is asynchronous, so the identity crosses ONCE at boot:
+// `warmNativeBridge()` (main.tsx, before first render) performs the one
+// `shell.info` round-trip and memoizes the answer; the sync getter then serves
+// every later read from the cache. A wedged bridge never blocks first paint —
+// the warm-up is bounded by [REQUEST_TIMEOUT_MS] and a failure caches null
+// (the browser installation id keeps the app working, honestly degraded).
+// ---------------------------------------------------------------------------
+
+/** The cached shell info — set once by [warmNativeBridge]. */
+let cachedShellInfo: NativeShellInfo | null = null;
+
+/** True once the warm-up round-trip settled (success OR failure). */
+let shellInfoSettled = false;
+
+/** The memoized warm-up promise: exactly ONE round-trip per page load. */
+let warmUpPromise: Promise<NativeShellInfo | null> | null = null;
+
+/** Sync snapshot of the warmed shell info (null before/without the new shell). */
+export function secureShellInfoSnapshot(): NativeShellInfo | null {
+  return cachedShellInfo;
+}
+
+/** True when the shell.info answer already arrived (tests + diagnostics). */
+export function isSecureShellInfoWarm(): boolean {
+  return shellInfoSettled;
+}
+
+/** Parses + validates the native shell.info answer (junk-tolerant, fail-closed). */
+function parseShellInfo(result: string): NativeShellInfo | null {
+  try {
+    const parsed = JSON.parse(result) as Partial<NativeShellInfo> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const platform = typeof parsed.platform === 'string' ? parsed.platform : '';
+    const appVersion = typeof parsed.appVersion === 'string' ? parsed.appVersion : '';
+    const installationId =
+      typeof parsed.installationId === 'string' && parsed.installationId.length > 0 && parsed.installationId.length <= 64
+        ? parsed.installationId
+        : '';
+    return {
+      hasNativeShell: parsed.hasNativeShell === true,
+      platform,
+      appVersion,
+      installationId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The one-shot boot warm-up. Resolves as soon as the shell.info round-trip
+ * settles: the parsed info, or null when the bridge is absent / failed /
+ * answered junk. Never rejects — a failed warm-up is an honest null, and the
+ * callers (main.tsx gate) proceed regardless.
+ */
+export function warmNativeBridge(): Promise<NativeShellInfo | null> {
+  if (warmUpPromise) return warmUpPromise;
+  warmUpPromise = (async () => {
+    if (!hasSecureNativeBridge()) {
+      // Plain browser, old production APK (legacy CmsNative only), or a
+      // WebView provider without WebMessageListener: nothing to warm — the
+      // legacy sync surface below answers identity calls directly.
+      shellInfoSettled = true;
+      return null;
+    }
+    try {
+      const result = await callSecureNative(SecureCapabilities.SHELL_INFO, {});
+      cachedShellInfo = parseShellInfo(result);
+    } catch {
+      cachedShellInfo = null; // timeout / native rejection / malformed reply
+    }
+    shellInfoSettled = true;
+    return cachedShellInfo;
+  })();
+  return warmUpPromise;
+}
+
+/** Test hook: resets the warm-up memo so each test case warms its own shell. */
+export function resetSecureShellInfoForTests(): void {
+  cachedShellInfo = null;
+  shellInfoSettled = false;
+  warmUpPromise = null;
+}

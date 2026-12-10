@@ -405,7 +405,7 @@ export function LibraryHub({
         toast.error('نوع الملف غير مدعوم للعرض دون اتصال.');
         return;
       }
-      const code = nativeEnsureLocal(file.id, type, { title: file.title });
+      const code = await nativeEnsureLocal(file.id, type, { title: file.title });
       if (code == null) return; // bridge unavailable — nothing to do
       if (code === 'ready') {
         toast.success(`«${file.title}» محفوظ مسبقاً في وضع اللاإنترنت.`);
@@ -440,9 +440,10 @@ export function LibraryHub({
     })();
   }, [visibleFiles, selectedIds, bulkQueue, resolveCacheType]);
 
-  /** Per-file offline status for the card badge (ready | downloading | absent). */
-  const fileOfflineStatus = useCallback((fileId: string): string | null => {
-    if (!nativeCacheActive) return null;
+  /** Per-file offline status for the card badge (ready | downloading | absent).
+   *  Async under the secure bridge: the badge hook consumes the promise. */
+  const fileOfflineStatus = useCallback((fileId: string): Promise<string | null> => {
+    if (!nativeCacheActive) return Promise.resolve(null);
     return nativeCacheStatus(fileId);
   }, [nativeCacheActive]);
 
@@ -884,10 +885,12 @@ export function LibraryHub({
                         className="rounded-md p-1 transition-colors text-[var(--c-text-muted)] hover:text-[var(--c-primary-700)]"
                       >
                         {(() => {
-                          const status = fileOfflineStatus(file.id);
-                          if (status === 'ready') return <CheckSquare className="w-4 h-4 text-[var(--c-success-600)]" />;
-                          if (status != null && status.startsWith('downloading')) return <LoaderCircle className="w-4 h-4 animate-spin" />;
-                          return <Download className="w-4 h-4" />;
+                          // Secure-bridge badge: the status crosses asynchronously —
+                          // the icon starts as the download affordance and settles
+                          // to ready/in-flight once the round-trip answers.
+                          return (
+                            <OfflineStatusIcon statusPromise={fileOfflineStatus(file.id)} />
+                          );
                         })()}
                       </button>
                     )}
@@ -976,6 +979,29 @@ export function LibraryHub({
       )}
     </div>
   );
+}
+
+/**
+ * Secure-bridge badge icon — the per-file offline status now crosses the
+ * asynchronous WebMessageListener channel, so the badge resolves the promise
+ * and settles: ready (✓) | downloading (spinner) | else the download
+ * affordance. Legacy-shell/browsers resolve instantly, so nothing visibly
+ * changes there.
+ */
+function OfflineStatusIcon({ statusPromise }: { statusPromise: Promise<string | null> }) {
+  const [status, setStatus] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void statusPromise.then((value) => {
+      if (!cancelled) setStatus(value);
+    }).catch(() => {
+      /* fail closed — the download affordance stays */
+    });
+    return () => { cancelled = true; };
+  }, [statusPromise]);
+  if (status === 'ready') return <CheckSquare className="w-4 h-4 text-[var(--c-success-600)]" />;
+  if (status != null && status.startsWith('downloading')) return <LoaderCircle className="w-4 h-4 animate-spin" />;
+  return <Download className="w-4 h-4" />;
 }
 
 /**

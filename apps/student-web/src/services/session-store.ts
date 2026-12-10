@@ -43,9 +43,13 @@
 import {
   isSealedValue,
   nativeNotifyWebSessionEnded,
+  nativeNotifyWebSessionEndedAsync,
   sealForLocalPersistence,
+  sealForLocalPersistenceAsync,
   unsealForLocalPersistence,
+  unsealForLocalPersistenceAsync,
 } from '@/utils/native-bridge';
+import { hasSecureNativeBridge } from '@/utils/native-secure-bridge';
 
 export const ACCESS_TOKEN_KEY = 'cms-access-token';
 export const REFRESH_TOKEN_KEY = 'cms-refresh-token';
@@ -90,7 +94,13 @@ export function setRememberMe(enabled: boolean): void {
 /** Reads one token key from a store. Sealed (`v1:`) values are unsealed; legacy
  *  raw values pass through so pre-upgrade installs keep their session. A sealed
  *  value that cannot be unsealed (seal gone / tampered) reads as null — fail
- *  closed, the caller treats it as "no session". */
+ *  closed, the caller treats it as "no session".
+ *
+ *  SECURE BRIDGE (2026-12): inside the NEW APK this synchronous unseal is
+ *  impossible (the channel is asynchronous), so sealed durable values are
+ *  unsealed ONCE at boot by [restoreDurableSessionAsync] into the in-memory
+ *  mirror below; [readSession] serves that mirror synchronously afterwards.
+ *  In the OLD shell the legacy sync unseal below keeps working unchanged. */
 function readTokenFrom(storage: Storage, key: string): string | null {
   let raw: string | null;
   try {
@@ -110,15 +120,61 @@ function writeTokenTo(storage: Storage, key: string, token: string): void {
   storage.setItem(key, sealForLocalPersistence(token) ?? token);
 }
 
+// ---------------------------------------------------------------------------
+// SECURE BRIDGE (2026-12) — the durable-session in-memory mirror.
+//
+// Inside the NEW APK the secure channel is asynchronous, so a sealed
+// localStorage value cannot be unsealed synchronously mid-request. The boot
+// gate (main.tsx → restoreDurableSessionAsync) unseals the durable pair ONCE
+// into this mirror; readSession then serves it synchronously. The mirror is
+// consulted ONLY when the secure bridge is present: the new shell is a
+// single WebView tab (no cross-tab durable mutations to miss), while plain
+// browsers and OLD shells keep reading localStorage directly — bit-for-bit
+// today's behavior. The at-rest copy stays sealed ciphertext either way.
+// ---------------------------------------------------------------------------
+
+/** The unsealed durable pair — populated once at boot, maintained on writes. */
+let durableMirror: SessionTokens | null = null;
+
+/** The durable value for one key, ONLY inside the new shell (else null). */
+function durableMirrorValue(key: keyof SessionTokens): string | null {
+  if (!hasSecureNativeBridge()) return null;
+  return durableMirror ? durableMirror[key] : null;
+}
+
+/** Writes the durable (localStorage) pair through the async seal path when the
+ *  new shell is active; the legacy sync writer above serves everything else.
+ *  Best-effort fire-and-forget: a seal failure stores the raw value (the
+ *  documented pre-seal fallback) and NEVER blocks the caller. */
+function persistDurablePairAsync(tokens: SessionTokens): void {
+  void (async () => {
+    try {
+      const sealedAccess = await sealForLocalPersistenceAsync(tokens.accessToken);
+      const sealedRefresh = await sealForLocalPersistenceAsync(tokens.refreshToken);
+      localStorage.setItem(ACCESS_TOKEN_KEY, sealedAccess ?? tokens.accessToken);
+      localStorage.setItem(REFRESH_TOKEN_KEY, sealedRefresh ?? tokens.refreshToken);
+    } catch {
+      /* best-effort: a failed durable write never breaks the running tab */
+    }
+  })();
+}
+
 /** Read the active session. sessionStorage wins when both exist (the active
  *  tab's copy is always the freshest — it is where a non-persistent login
- *  lives and where rotations are mirrored for the current tab). */
+ *  lives and where rotations are mirrored for the current tab). Inside the
+ *  new shell the durable pair arrives through the boot-hydrated mirror. */
 export function readSession(): SessionTokens | null {
   let accessToken: string | null = null;
   let refreshToken: string | null = null;
   try {
-    accessToken = readTokenFrom(sessionStorage, ACCESS_TOKEN_KEY) ?? readTokenFrom(localStorage, ACCESS_TOKEN_KEY);
-    refreshToken = readTokenFrom(sessionStorage, REFRESH_TOKEN_KEY) ?? readTokenFrom(localStorage, REFRESH_TOKEN_KEY);
+    accessToken =
+      readTokenFrom(sessionStorage, ACCESS_TOKEN_KEY) ??
+      durableMirrorValue('accessToken') ??
+      readTokenFrom(localStorage, ACCESS_TOKEN_KEY);
+    refreshToken =
+      readTokenFrom(sessionStorage, REFRESH_TOKEN_KEY) ??
+      durableMirrorValue('refreshToken') ??
+      readTokenFrom(localStorage, REFRESH_TOKEN_KEY);
   } catch {
     return null;
   }
@@ -131,17 +187,28 @@ export function writeSession(tokens: SessionTokens, persistent: boolean): void {
   setRememberMe(persistent);
   try {
     if (persistent) {
-      // D-JS-AUTH: the durable copies are sealed; the tab-scoped mirror stays
-      // raw (fastest path, dies with the tab).
-      writeTokenTo(localStorage, ACCESS_TOKEN_KEY, tokens.accessToken);
-      writeTokenTo(localStorage, REFRESH_TOKEN_KEY, tokens.refreshToken);
-      // Also mirror into sessionStorage: the active tab keeps a fast copy and
-      // a mid-session flag flip can never strand the running tab.
-      sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
-      sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+      if (hasSecureNativeBridge()) {
+        // New shell: the tab-scoped mirror lands synchronously; the durable
+        // sealed pair is written by the async path (best-effort, bounded).
+        sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
+        sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+        durableMirror = { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+        persistDurablePairAsync(tokens);
+      } else {
+        // D-JS-AUTH (legacy shells + browsers): the durable copies are sealed
+        // synchronously; the tab-scoped mirror stays raw (fastest path, dies
+        // with the tab).
+        writeTokenTo(localStorage, ACCESS_TOKEN_KEY, tokens.accessToken);
+        writeTokenTo(localStorage, REFRESH_TOKEN_KEY, tokens.refreshToken);
+        // Also mirror into sessionStorage: the active tab keeps a fast copy and
+        // a mid-session flag flip can never strand the running tab.
+        sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
+        sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+      }
     } else {
       sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.accessToken);
       sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
+      durableMirror = null;
       // A login WITHOUT «تذكّرني» must not resurrect an older remembered copy
       // after this tab closes — drop any stale persistent tokens AND profile
       // cache now (privacy: nothing durable may outlive the tab-scoped login).
@@ -165,9 +232,16 @@ export function writeRotatedTokens(tokens: SessionTokens): void {
       sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refreshToken);
     }
     if (persistent) {
-      // D-JS-AUTH: rotations re-seal the durable copies too.
-      writeTokenTo(localStorage, ACCESS_TOKEN_KEY, tokens.accessToken);
-      writeTokenTo(localStorage, REFRESH_TOKEN_KEY, tokens.refreshToken);
+      if (hasSecureNativeBridge()) {
+        // New shell: rotations re-seal the durable pair through the async path.
+        durableMirror = { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+        persistDurablePairAsync(tokens);
+      } else {
+        // D-JS-AUTH (legacy shells + browsers): rotations re-seal the durable
+        // copies synchronously.
+        writeTokenTo(localStorage, ACCESS_TOKEN_KEY, tokens.accessToken);
+        writeTokenTo(localStorage, REFRESH_TOKEN_KEY, tokens.refreshToken);
+      }
     }
   } catch {
     /* best-effort */
@@ -177,6 +251,7 @@ export function writeRotatedTokens(tokens: SessionTokens): void {
 /** Wipe every trace of the session (both stores + the flag). Idempotent. */
 export function clearSession(): void {
   setRememberMe(false);
+  durableMirror = null;
   try {
     sessionStorage.removeItem(ACCESS_TOKEN_KEY);
     sessionStorage.removeItem(REFRESH_TOKEN_KEY);
@@ -201,6 +276,12 @@ export function clearSession(): void {
 /** Phase P: the wrapped, once-per-clearSession native wipe notification. */
 function notifyNativeSideOfSessionEnd(): void {
   try {
+    if (hasSecureNativeBridge()) {
+      // New shell: the notification crosses the async channel — fire-and-forget
+      // with the same never-throw guarantee.
+      void nativeNotifyWebSessionEndedAsync();
+      return;
+    }
     nativeNotifyWebSessionEnded();
   } catch {
     /* never let the wipe hook break logout */
@@ -251,3 +332,41 @@ export function readRememberedUser(maxAgeMs = REMEMBERED_USER_MAX_AGE_MS): unkno
  *  see SessionService.RotateAsync). Within it the cached profile is rendered
  *  immediately; beyond it only the live /me verdict counts. */
 export const REMEMBERED_USER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// SECURE BRIDGE (2026-12) — the boot gate hydration.
+//
+// main.tsx awaits this ONCE before first render (bounded — a wedged bridge
+// can never hold the login form hostage). Inside the new shell it unseals the
+// durable pair into the in-memory mirror so the very first request already
+// carries the right Authorization header; everywhere else it is a no-op and
+// the synchronous paths above behave exactly as before.
+// ---------------------------------------------------------------------------
+
+/**
+ * Hydrates the durable-session mirror. No-op outside the new shell. Never
+ * throws; a failed/absent unseal leaves the mirror empty (the honest
+ * "no session" state the existing flow already handles).
+ */
+export async function restoreDurableSessionAsync(): Promise<void> {
+  if (!hasSecureNativeBridge()) return;
+  try {
+    const rawAccess = localStorage.getItem(ACCESS_TOKEN_KEY);
+    const rawRefresh = localStorage.getItem(REFRESH_TOKEN_KEY);
+    if (!rawAccess || !rawRefresh) {
+      durableMirror = null;
+      return;
+    }
+    const accessToken = isSealedValue(rawAccess)
+      ? await unsealForLocalPersistenceAsync(rawAccess)
+      : rawAccess;
+    const refreshToken = isSealedValue(rawRefresh)
+      ? await unsealForLocalPersistenceAsync(rawRefresh)
+      : rawRefresh;
+    // Fail closed: a torn/tampered durable pair reads as NO session — never
+    // a half-restored one.
+    durableMirror = accessToken && refreshToken ? { accessToken, refreshToken } : null;
+  } catch {
+    durableMirror = null;
+  }
+}

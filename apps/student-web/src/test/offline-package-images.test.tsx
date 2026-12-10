@@ -88,7 +88,7 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
       listOfflinePackages: () => JSON.stringify([packageRow(INCOMPLETE_PACKAGE_ID, { omittedImageCount: 3 })]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    const rows = nativeListOfflinePackages();
+    const rows = await nativeListOfflinePackages();
     expect(rows).not.toBeNull();
     expect(rows![0]).toMatchObject({ packageId: INCOMPLETE_PACKAGE_ID, omittedImageCount: 3 });
   });
@@ -98,7 +98,7 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
       listOfflinePackages: () => JSON.stringify([packageRow(COMPLETE_PACKAGE_ID, { omittedImageCount: 0 })]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    expect(nativeListOfflinePackages()![0]).toMatchObject({ omittedImageCount: 0 });
+    expect((await nativeListOfflinePackages())![0]).toMatchObject({ omittedImageCount: 0 });
   });
 
   it('leaves the field undefined when the native row omits it (legacy/not-yet-parsed record)', async () => {
@@ -106,7 +106,7 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
       listOfflinePackages: () => JSON.stringify([packageRow(COMPLETE_PACKAGE_ID, {})]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    const rows = nativeListOfflinePackages();
+    const rows = await nativeListOfflinePackages();
     expect(rows).not.toBeNull();
     expect(rows![0].omittedImageCount).toBeUndefined();
   });
@@ -122,7 +122,7 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
         ]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    const rows = nativeListOfflinePackages();
+    const rows = await nativeListOfflinePackages();
     expect(rows).not.toBeNull();
     expect(rows).toHaveLength(4);
     for (const row of rows!) {
@@ -135,7 +135,7 @@ describe('offline packages wrapper — omittedImageCount (W3)', () => {
       listOfflinePackages: () => JSON.stringify([packageRow('pkg-floor-1', { omittedImageCount: 2.5 })]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    expect(nativeListOfflinePackages()![0].omittedImageCount).toBe(2);
+    expect((await nativeListOfflinePackages())![0].omittedImageCount).toBe(2);
   });
 });
 

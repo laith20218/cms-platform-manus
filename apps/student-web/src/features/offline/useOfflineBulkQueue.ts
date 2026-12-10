@@ -99,7 +99,7 @@ export function useOfflineBulkQueue() {
         continue;
       }
 
-      const code = nativeEnsureLocal(item.contentId, cacheTypeForFile(item.type)!, { title: item.title });
+      const code = await nativeEnsureLocal(item.contentId, cacheTypeForFile(item.type)!, { title: item.title });
       if (code == null) {
         failed += 1;
         patch(item.contentId, { status: 'failed', code: 'error', message: 'حدث خطأ أثناء تجهيز الملف دون اتصال.' });
@@ -171,9 +171,9 @@ function waitForItem(
 ): Promise<'ready' | 'canceled' | string> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const tick = () => {
-      if (shouldStop()) { nativeCancelDownload(contentId); resolve('canceled'); return; }
-      const status = nativeCacheStatus(contentId);
+    const tick = async () => {
+      if (shouldStop()) { void nativeCancelDownload(contentId); resolve('canceled'); return; }
+      const status = await nativeCacheStatus(contentId);
       if (status !== null) {
         const percent = nativeCachePercent(status);
         if (percent !== null) onProgress(percent);
@@ -184,8 +184,8 @@ function waitForItem(
         if (status.startsWith('error')) { resolve(status); return; }
       }
       if (Date.now() - startedAt > timeoutMs) { resolve('error:timeout'); return; }
-      setTimeout(tick, 700);
+      setTimeout(() => void tick(), 700);
     };
-    tick();
+    void tick();
   });
 }

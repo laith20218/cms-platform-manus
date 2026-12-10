@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within , act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
@@ -173,9 +173,9 @@ describe('offline packages wrapper (native-packages.ts)', () => {
       nativeDownloadOfflinePackage,
     } = await import('@/utils/native-packages');
     expect(isNativePackagesSurfaceActive()).toBe(false);
-    expect(nativeListOfflinePackages()).toBeNull();
-    expect(nativeRemoveOfflinePackage(PACKAGE_ID)).toBeNull();
-    expect(nativeDownloadOfflinePackage({ subjectId: 'sub-1' })).toBeNull();
+    expect(await nativeListOfflinePackages()).toBeNull();
+    expect(await nativeRemoveOfflinePackage(PACKAGE_ID)).toBeNull();
+    expect(await nativeDownloadOfflinePackage({ subjectId: 'sub-1' })).toBeNull();
   });
 
   it('is active with the full bridge and parses safe metadata rows', async () => {
@@ -196,7 +196,7 @@ describe('offline packages wrapper (native-packages.ts)', () => {
     });
     const { isNativePackagesSurfaceActive, nativeListOfflinePackages } = await import('@/utils/native-packages');
     expect(isNativePackagesSurfaceActive()).toBe(true);
-    const rows = nativeListOfflinePackages();
+    const rows = await nativeListOfflinePackages();
     expect(rows).not.toBeNull();
     expect(rows!).toHaveLength(1);
     // subjectIds are trimmed; every safe field survives.
@@ -225,10 +225,10 @@ describe('offline packages wrapper (native-packages.ts)', () => {
         ]),
     });
     const { nativeListOfflinePackages } = await import('@/utils/native-packages');
-    expect(nativeListOfflinePackages()).toEqual([expect.objectContaining({ packageId: PACKAGE_ID, status: 'revoked' })]);
+    expect(await nativeListOfflinePackages()).toEqual([expect.objectContaining({ packageId: PACKAGE_ID, status: 'revoked' })]);
 
     installFullBridge({ listOfflinePackages: () => '{not-json' });
-    expect((await import('@/utils/native-packages')).nativeListOfflinePackages()).toBeNull();
+    expect(await (await import('@/utils/native-packages')).nativeListOfflinePackages()).toBeNull();
   });
 
   it('treats a throwing packages bridge as absent (never propagates)', async () => {
@@ -242,16 +242,16 @@ describe('offline packages wrapper (native-packages.ts)', () => {
       nativeRemoveOfflinePackage,
       nativeDownloadOfflinePackage,
     } = await import('@/utils/native-packages');
-    expect(nativeListOfflinePackages()).toBeNull();
-    expect(nativeRemoveOfflinePackage(PACKAGE_ID)).toBeNull();
-    expect(nativeDownloadOfflinePackage({ subjectId: 'sub-1' })).toBeNull();
+    expect(await nativeListOfflinePackages()).toBeNull();
+    expect(await nativeRemoveOfflinePackage(PACKAGE_ID)).toBeNull();
+    expect(await nativeDownloadOfflinePackage({ subjectId: 'sub-1' })).toBeNull();
   });
 
   it('removeOfflinePackage passes the trimmed id and returns the native code', async () => {
     const removeSpy = vi.fn(() => 'removed');
     installFullBridge({ removeOfflinePackage: removeSpy });
     const { nativeRemoveOfflinePackage } = await import('@/utils/native-packages');
-    expect(nativeRemoveOfflinePackage(`  ${PACKAGE_ID}  `)).toBe('removed');
+    expect(await nativeRemoveOfflinePackage(`  ${PACKAGE_ID}  `)).toBe('removed');
     expect(removeSpy).toHaveBeenCalledWith(PACKAGE_ID);
   });
 
@@ -259,7 +259,7 @@ describe('offline packages wrapper (native-packages.ts)', () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
     const { nativeDownloadOfflinePackage } = await import('@/utils/native-packages');
-    const code = nativeDownloadOfflinePackage({ subjectId: '  sub-1  ', examId: 'ex-1', accessToken: ' tok ', title: ' حزمة القلب ' });
+    const code = await nativeDownloadOfflinePackage({ subjectId: '  sub-1  ', examId: 'ex-1', accessToken: ' tok ', title: ' حزمة القلب ' });
     expect(code).toBe('started');
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({
@@ -269,7 +269,7 @@ describe('offline packages wrapper (native-packages.ts)', () => {
       title: 'حزمة القلب',
     });
     // No subjectId AND no examId → our own bug, null without a native call.
-    expect(nativeDownloadOfflinePackage({ title: 'x' })).toBeNull();
+    expect(await nativeDownloadOfflinePackage({ title: 'x' })).toBeNull();
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -281,7 +281,7 @@ describe('offline packages wrapper (native-packages.ts)', () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'queued');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
     const { nativeDownloadOfflinePackage } = await import('@/utils/native-packages');
-    const code = nativeDownloadOfflinePackage({ examId: '  exam-only-1  ', accessToken: ' tok ' });
+    const code = await nativeDownloadOfflinePackage({ examId: '  exam-only-1  ', accessToken: ' tok ' });
     expect(code).toBe('queued');
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({
@@ -314,9 +314,9 @@ describe('offline courses wrapper (native-courses.ts)', () => {
       nativeEnsureCourseEpisodeLocal,
     } = await import('@/utils/native-courses');
     expect(isNativeCoursesSurfaceActive()).toBe(false);
-    expect(nativeListOfflineCourseEpisodes()).toBeNull();
-    expect(nativeRemoveOfflineCourseEpisode(EPISODE_ID)).toBeNull();
-    expect(nativeEnsureCourseEpisodeLocal({ episodeId: EPISODE_ID })).toBeNull();
+    expect(await nativeListOfflineCourseEpisodes()).toBeNull();
+    expect(await nativeRemoveOfflineCourseEpisode(EPISODE_ID)).toBeNull();
+    expect(await nativeEnsureCourseEpisodeLocal({ episodeId: EPISODE_ID })).toBeNull();
   });
 
   it('parses safe rows, drops malformed ones, and passes trimmed ids', async () => {
@@ -341,17 +341,17 @@ describe('offline courses wrapper (native-courses.ts)', () => {
     });
     const { isNativeCoursesSurfaceActive, nativeListOfflineCourseEpisodes, nativeRemoveOfflineCourseEpisode } = await import('@/utils/native-courses');
     expect(isNativeCoursesSurfaceActive()).toBe(true);
-    const rows = nativeListOfflineCourseEpisodes();
+    const rows = await nativeListOfflineCourseEpisodes();
     expect(rows).not.toBeNull();
     expect(rows!).toHaveLength(2);
     expect(rows![0]).toMatchObject({ episodeId: EPISODE_ID, courseId: 'c1', title: 'الحلقة الأولى', type: 'video', bytes: 5 * 1024 * 1024 });
     expect(rows![1].type).toBeUndefined();
     expect(rows![1].bytes).toBeUndefined();
-    expect(nativeRemoveOfflineCourseEpisode(`  ${EPISODE_ID}  `)).toBe('removed');
+    expect(await nativeRemoveOfflineCourseEpisode(`  ${EPISODE_ID}  `)).toBe('removed');
     expect(removeSpy).toHaveBeenCalledWith(EPISODE_ID);
 
     installFullBridge({ listOfflineCourseEpisodes: () => '{not-json' });
-    expect((await import('@/utils/native-courses')).nativeListOfflineCourseEpisodes()).toBeNull();
+    expect(await (await import('@/utils/native-courses')).nativeListOfflineCourseEpisodes()).toBeNull();
   });
 
   it('exports the exact YouTube honesty note and tailored deny texts', async () => {
@@ -377,7 +377,7 @@ function renderPanel(subjects: Array<{ id: string; slug: string; nameAr: string;
 }
 
 describe('OfflinePanel hub (three tabs)', () => {
-  it('renders three tabs with media selected by default', () => {
+  it('renders three tabs with media selected by default', async () => {
     installFullBridge();
     renderPanel();
     expect(screen.getByTestId('offline-panel-root').parentElement).toBe(document.body);
@@ -400,7 +400,7 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.getByTestId('offline-panel-uncacheable-note')).toBeInTheDocument();
   });
 
-  it('supports arrow-key tab navigation', () => {
+  it('supports arrow-key tab navigation', async () => {
     installFullBridge();
     renderPanel();
     fireEvent.keyDown(screen.getByTestId('offline-panel-tabs'), { key: 'ArrowRight' });
@@ -408,18 +408,20 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.getByTestId('offline-panel-tab-media')).toHaveAttribute('aria-selected', 'false');
   });
 
-  it('packages tab: honest browser state when no bridge exists at all', () => {
+  it('packages tab: honest browser state when no bridge exists at all', async () => {
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     const state = screen.getByTestId('offline-packages-unavailable');
     expect(state).toBeInTheDocument();
     expect(state).toHaveTextContent('حزم الأسئلة دون اتصال تعمل داخل تطبيق أندرويد فقط.');
   });
 
-  it('packages tab: older shell explains the app update path', () => {
+  it('packages tab: older shell explains the app update path', async () => {
     installOlderShell();
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(screen.getByTestId('offline-packages-unavailable')).toHaveTextContent(
       'حزم الأسئلة دون اتصال تتوفر بعد تحديث التطبيق إلى الإصدار الأحدث.',
     );
@@ -444,6 +446,7 @@ describe('OfflinePanel hub (three tabs)', () => {
     });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     const row = await screen.findByTestId(`offline-package-${PACKAGE_ID}`);
     expect(screen.getByText('حزمة القلب')).toBeInTheDocument();
     expect(within(row).getByText(/40 سؤال/)).toBeInTheDocument();
@@ -452,6 +455,7 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.getByTestId(`offline-package-status-${PACKAGE_ID}`)).toHaveTextContent('صالحة');
 
     fireEvent.click(screen.getByTestId(`offline-package-open-${PACKAGE_ID}`));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(openSpy).toHaveBeenCalledWith(PACKAGE_ID);
   });
 
@@ -473,10 +477,12 @@ describe('OfflinePanel hub (three tabs)', () => {
     });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(await screen.findByTestId(`offline-package-${PACKAGE_ID}`)).toBeInTheDocument();
 
     list = [];
     fireEvent.click(screen.getByTestId(`offline-package-remove-${PACKAGE_ID}`));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(removeSpy).toHaveBeenCalledWith(PACKAGE_ID);
     await waitFor(() => expect(screen.getByTestId('offline-packages-empty')).toBeInTheDocument());
     expect(screen.getByText(/لم تُحمَّل أي حزمة بعد/)).toBeInTheDocument();
@@ -486,14 +492,16 @@ describe('OfflinePanel hub (three tabs)', () => {
     installFullBridge({ listOfflinePackages: () => '[]' });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     await waitFor(() => expect(screen.getByTestId('offline-packages-empty')).toBeInTheDocument());
     expect(screen.getByText(/«تحميل دون اتصال»/)).toBeInTheDocument();
   });
 
-  it('courses tab: honest state on an older shell', () => {
+  it('courses tab: honest state on an older shell', async () => {
     installOlderShell();
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(screen.getByTestId('offline-courses-unavailable')).toHaveTextContent(
       'تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.',
     );
@@ -510,19 +518,23 @@ describe('OfflinePanel hub (three tabs)', () => {
       { id: 'sub-2', slug: 'lectures-only', nameAr: 'محاضرات فقط', contentScopes: ['LecturesText'] },
     ]);
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
 
     const row = await screen.findByTestId('offline-subject-sub-1');
     expect(screen.queryByTestId('offline-subject-sub-2')).not.toBeInTheDocument();
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', title: 'أمراض القلب' });
     expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument();
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(2);
     expect(within(row).getByText(/حدث خطأ أثناء تجهيز الحزمة/)).toBeInTheDocument();
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(3);
   });
 
@@ -534,20 +546,24 @@ describe('OfflinePanel hub (three tabs)', () => {
     });
     renderPanel([{ id: 'sub-1', slug: 'cardiology', nameAr: 'أمراض القلب', contentScopes: ['QuestionsExams'] }]);
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));
+    await act(async () => {}); // flush the async bridge round-trip
     const button = await screen.findByTestId('offline-subject-download-sub-1');
     expect(button).toBeDisabled();
     expect(button).toHaveTextContent('محفوظة');
     expect(downloadSpy).not.toHaveBeenCalled();
   });
 
-  it('links directly to the existing library bulk-add and course episode download flows', () => {
+  it('links directly to the existing library bulk-add and course episode download flows', async () => {
     const navigate = vi.fn();
     installFullBridge();
     renderPanel([], navigate);
     fireEvent.click(screen.getByTestId('offline-browse-library'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(navigate).toHaveBeenCalledWith('/study?tab=library');
     fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     fireEvent.click(screen.getByTestId('offline-browse-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(navigate).toHaveBeenCalledWith('/study?tab=courses');
   });
 
@@ -560,12 +576,14 @@ describe('OfflinePanel hub (three tabs)', () => {
     });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     const row = await screen.findByTestId(`offline-course-episode-${EPISODE_ID}`);
     expect(screen.getByText('حلقة التشريح')).toBeInTheDocument();
     expect(within(row).getByText(/فيديو/)).toBeInTheDocument();
     expect(screen.getByTestId('offline-panel-uncacheable-note')).toBeInTheDocument(); // YouTube note rides the courses tab
 
     fireEvent.click(screen.getByTestId(`offline-course-open-${EPISODE_ID}`));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(openSpy).toHaveBeenCalledWith(EPISODE_ID);
   });
 });
@@ -576,7 +594,7 @@ describe('OfflinePanel hub (three tabs)', () => {
 import { OfflineDownloadCta } from '@/features/offline/OfflineDownloadCta';
 
 describe('OfflineDownloadCta', () => {
-  it('renders NOTHING in a plain browser (zero noise outside the shell)', () => {
+  it('renders NOTHING in a plain browser (zero noise outside the shell)', async () => {
     const { container } = render(
       <>
         <OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />
@@ -588,27 +606,30 @@ describe('OfflineDownloadCta', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('package CTA: honest update toast when the shell lacks the packages surface', () => {
+  it('package CTA: honest update toast when the shell lacks the packages surface', async () => {
     installOlderShell();
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(toastMessageMock).toHaveBeenCalledWith('تحميل الحزم دون اتصال يتوفر بعد تحديث التطبيق.');
   });
 
-  it('episode CTA: honest update toast when the shell lacks the courses surface', () => {
+  it('episode CTA: honest update toast when the shell lacks the courses surface', async () => {
     installOlderShell();
     render(<OfflineDownloadCta kind="episode" episodeId="ep-1" testId="cta-episode" />);
     fireEvent.click(screen.getByTestId('cta-episode'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(toastMessageMock).toHaveBeenCalledWith('تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.');
   });
 
-  it('package CTA: serializes the request (token included) and toasts the started copy', () => {
+  it('package CTA: serializes the request (token included) and toasts the started copy', async () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
     window.localStorage.setItem('cms-access-token', 'tok-abc');
     window.localStorage.setItem('cms-refresh-token', 'tok-ref');
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" examId="ex-1" title="اختبار القلب" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({
       subjectId: 'sub-1',
@@ -619,21 +640,23 @@ describe('OfflineDownloadCta', () => {
     expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
   });
 
-  it('package CTA: deny code surfaces the exact Arabic deny message as an error toast', () => {
+  it('package CTA: deny code surfaces the exact Arabic deny message as an error toast', async () => {
     installFullBridge({ downloadOfflinePackage: () => 'denied_offline' });
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(toastErrorMock).toHaveBeenCalledWith('محتوى غير محمّل. تحقّق من الاتصال بالإنترنت وأضِف حزمة أسئلة المادة إلى وضع اللاإنترنت من صفحة المادة.');
   });
 
-  it('package CTA: ready code means the package was saved earlier', () => {
+  it('package CTA: ready code means the package was saved earlier', async () => {
     installFullBridge({ downloadOfflinePackage: () => 'ready' });
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(toastMessageMock).toHaveBeenCalledWith('الحزمة محفوظة مسبقاً.');
   });
 
-  it('episode CTA: ensure request serialized, started + ready toasts', () => {
+  it('episode CTA: ensure request serialized, started + ready toasts', async () => {
     const ensureSpy = vi.fn<(episodeJson: string) => string>(() => 'ready');
     installFullBridge({ ensureCourseEpisodeLocal: ensureSpy });
     render(
@@ -651,6 +674,7 @@ describe('OfflineDownloadCta', () => {
     const button = screen.getByTestId('cta-episode');
     expect(button).toHaveAttribute('aria-label', 'تحميل الحلقة دون اتصال');
     fireEvent.click(button);
+    await act(async () => {}); // flush the async bridge round-trip
     expect(JSON.parse(ensureSpy.mock.calls[0][0])).toEqual({
       episodeId: 'ep-1',
       courseId: 'c-1',
@@ -694,6 +718,7 @@ describe('ExamPage — «تحميل دون اتصال» CTA', () => {
     const cta = screen.getByTestId('exam-offline-download-cta');
     expect(cta).toHaveTextContent('تحميل دون اتصال');
     fireEvent.click(cta);
+    await act(async () => {}); // flush the async bridge round-trip
     // The exam CTA passes examId only (the session DTO carries no subjectId).
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({ examId: 'ex1', title: 'اختبار القلب' });
     expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
@@ -745,8 +770,10 @@ describe('OfflinePanel course open (W5b-ii)', () => {
     });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     await screen.findByTestId(`offline-course-episode-${EPISODE_ID}`);
     fireEvent.click(screen.getByTestId(`offline-course-open-${EPISODE_ID}`));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(toastErrorMock).toHaveBeenCalledWith('انتهت صلاحية النسخة المحفوظة من هذه الحلقة — اتصل بالإنترنت وأعد تحميلها من صفحة الكورس.');
   });
 
@@ -759,8 +786,10 @@ describe('OfflinePanel course open (W5b-ii)', () => {
     });
     renderPanel();
     fireEvent.click(screen.getByTestId('offline-panel-tab-courses'));
+    await act(async () => {}); // flush the async bridge round-trip
     await screen.findByTestId(`offline-course-episode-${EPISODE_ID}`);
     fireEvent.click(screen.getByTestId(`offline-course-open-${EPISODE_ID}`));
+    await act(async () => {}); // flush the async bridge round-trip
     expect(openSpy).toHaveBeenCalledWith(EPISODE_ID);
     expect(toastErrorMock).not.toHaveBeenCalled();
   });

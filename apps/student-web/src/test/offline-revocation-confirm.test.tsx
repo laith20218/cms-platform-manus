@@ -106,7 +106,7 @@ describe('offline packages wrapper (native-packages.ts) — W2 revocation-confir
   it("surfaces the native 'confirm_required' code verbatim — never a generic error", async () => {
     installFullBridge({ removeOfflinePackage: () => 'confirm_required' });
     const { nativeRemoveOfflinePackage } = await import('@/utils/native-packages');
-    expect(nativeRemoveOfflinePackage(PACKAGE_ID)).toBe('confirm_required');
+    expect(await nativeRemoveOfflinePackage(PACKAGE_ID)).toBe('confirm_required');
   });
 
   it('calls removeOfflinePackageConfirmed with the trimmed id and returns its code', async () => {
@@ -114,7 +114,7 @@ describe('offline packages wrapper (native-packages.ts) — W2 revocation-confir
     const plainSpy = vi.fn(() => 'confirm_required');
     installFullBridge({ removeOfflinePackageConfirmed: confirmedSpy, removeOfflinePackage: plainSpy });
     const { nativeRemoveOfflinePackageConfirmed } = await import('@/utils/native-packages');
-    expect(nativeRemoveOfflinePackageConfirmed(`  ${PACKAGE_ID}  `)).toBe('removed');
+    expect(await nativeRemoveOfflinePackageConfirmed(`  ${PACKAGE_ID}  `)).toBe('removed');
     expect(confirmedSpy).toHaveBeenCalledWith(PACKAGE_ID);
     expect(plainSpy).not.toHaveBeenCalled();
   });
@@ -127,7 +127,7 @@ describe('offline packages wrapper (native-packages.ts) — W2 revocation-confir
     } = await import('@/utils/native-packages');
     // The five core methods are intact: the surface stays active for the panel.
     expect(isNativePackagesSurfaceActive()).toBe(true);
-    expect(nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBe('removed');
+    expect(await nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBe('removed');
   });
 
   it('maps a null/throwing confirmed call to null (never propagates)', async () => {
@@ -136,7 +136,7 @@ describe('offline packages wrapper (native-packages.ts) — W2 revocation-confir
       removeOfflinePackage: () => 'confirm_required',
     });
     const { nativeRemoveOfflinePackageConfirmed } = await import('@/utils/native-packages');
-    expect(nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBeNull();
+    expect(await nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBeNull();
   });
 
   it('carries Arabic deny messages for the new confirm_required and revoked codes', async () => {
