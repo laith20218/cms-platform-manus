@@ -140,8 +140,6 @@ public sealed class FavoritesOfflineSyncHandlers :
         var results = new List<FavoriteListOpAckDto>(req.Ops.Count);
         var conflicts = new List<FavoriteListConflictDto>();
         var dirty = false;
-        // create-list rows created in THIS batch (client GUID → row) — later ops resolve against them.
-        var createdInBatch = new HashSet<Guid>();
 
         foreach (var op in req.Ops)
         {
@@ -179,12 +177,10 @@ public sealed class FavoritesOfflineSyncHandlers :
                             colliding.DeletedBy = null;
                             colliding.Update(name, description, color);
                             dirty = true;
-                            createdInBatch.Add(colliding.Id);
                             results.Add(new FavoriteListOpAckDto(clientOpId, true, colliding.Id, null));
                             break;
                         }
                         // Active duplicate delivery — idempotent ack (never a second list).
-                        createdInBatch.Add(colliding.Id);
                         results.Add(new FavoriteListOpAckDto(clientOpId, true, colliding.Id, null));
                         break;
                     }
@@ -199,7 +195,6 @@ public sealed class FavoritesOfflineSyncHandlers :
                     var list = FavoriteList.CreateWithId(op.ClientListId.Value, req.StudentId, name, description, color);
                     _db.FavoriteLists.Add(list);
                     dirty = true;
-                    createdInBatch.Add(list.Id);
                     results.Add(new FavoriteListOpAckDto(clientOpId, true, list.Id, null));
                     break;
                 }
@@ -342,13 +337,29 @@ public sealed class FavoritesOfflineSyncHandlers :
 
     // ===== shared helpers (semantics identical to FavoriteListsHandlers) =====
 
-    private async Task<FavoriteList?> FindOwnedActiveListAsync(Guid studentId, Guid listId, CancellationToken ct) =>
-        await _db.FavoriteLists
+    private async Task<FavoriteList?> FindOwnedActiveListAsync(Guid studentId, Guid listId, CancellationToken ct)
+    {
+        // SAME-BATCH RESOLUTION (CodeQL caught the dead createdInBatch set here):
+        // a list created earlier in THIS batch is still uncommitted — a DB query
+        // cannot see it — so the change tracker's local entries resolve FIRST.
+        // Local is a superset of the batch's created rows (any tracked row), and
+        // the DB fallback stays authoritative for everything committed.
+        var local = _db.FavoriteLists.Local
+            .FirstOrDefault(list => list.Id == listId && list.StudentId == studentId && list.DeletedAt == null);
+        if (local is not null) return local;
+        return await _db.FavoriteLists
             .FirstOrDefaultAsync(list => list.Id == listId && list.StudentId == studentId && list.DeletedAt == null, ct);
+    }
 
-    private async Task<FavoriteList?> FindOwnedListAsync(Guid studentId, Guid listId, CancellationToken ct) =>
-        await _db.FavoriteLists
+    private async Task<FavoriteList?> FindOwnedListAsync(Guid studentId, Guid listId, CancellationToken ct)
+    {
+        // Same-batch resolution, tombstone-inclusive variant (remove-question).
+        var local = _db.FavoriteLists.Local
+            .FirstOrDefault(list => list.Id == listId && list.StudentId == studentId);
+        if (local is not null) return local;
+        return await _db.FavoriteLists
             .FirstOrDefaultAsync(list => list.Id == listId && list.StudentId == studentId, ct);
+    }
 
     /// <summary>Conflicting-base check: does the client's BASE snapshot match the server's CURRENT row?</summary>
     private static bool BaseMatches(FavoriteListBaseDto? clientBase, FavoriteList list) =>

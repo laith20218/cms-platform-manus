@@ -154,6 +154,31 @@ public class FavoritesOfflineSyncMergeTests
     }
 
     [Fact]
+    public async Task Lists_SameBatch_CreateThenAddQuestion_ResolvesTheUncommittedList()
+    {
+        // CodeQL surfaced the latent gap this pins: a list created EARLIER IN THE
+        // SAME BATCH is still uncommitted — the add-question op must resolve it
+        // through the change tracker (never "القائمة غير موجودة" mid-batch).
+        var (handler, _, db, student, subject) = Create();
+        var clientListId = Guid.NewGuid();
+        var questionId = TwoPackageQuestionIds(db, subject.Id)[0];
+
+        var result = await handler.Handle(new SyncFavoriteListsCommand(student.Id, new List<FavoriteListOpDto>
+        {
+            new(Op: "create-list", ClientListId: clientListId, ListId: null, Name: "دفعة واحدة", Description: null, Color: null, Base: null, QuestionId: null, ClientOpId: "b1"),
+            new(Op: "add-question", ClientListId: clientListId, ListId: null, Name: null, Description: null, Color: null, Base: null, QuestionId: questionId, ClientOpId: "b2"),
+        }), CancellationToken.None);
+
+        result.Results.Should().HaveCount(2);
+        result.Results[0].Accepted.Should().BeTrue();
+        result.Results[1].Accepted.Should().BeTrue("the uncommitted same-batch list must resolve (the change-tracker path)");
+        result.Conflicts.Should().BeEmpty();
+        db.FavoriteLists.Should().ContainSingle(list => list.Id == clientListId);
+        db.FavoriteListItems.Should().ContainSingle(item =>
+            item.FavoriteListId == clientListId && item.QuestionId == questionId);
+    }
+
+    [Fact]
     public async Task Lists_ConcurrentItemAdds_OnlineAndOffline_MergeWithoutLoss()
     {
         var (handler, _, db, student, subject) = Create();
@@ -362,7 +387,7 @@ public class FavoritesOfflineSyncMergeTests
     [Fact]
     public async Task Lists_ForeignList_RejectedWithoutExistenceOracle()
     {
-        var (handler, _, db, student, _) = Create();
+        var (handler, _, _, student, _) = Create(); // the handler's own context is enough here — no local db reads
         var stranger = TestDbHelper.CreateInMemoryContext(); // a second, isolated context: its rows are invisible
         var otherStudent = TestDbHelper.GetTestStudent(stranger);
         var foreignList = FavoriteList.Create(otherStudent.Id, "قائمة شخص آخر", null, null);
