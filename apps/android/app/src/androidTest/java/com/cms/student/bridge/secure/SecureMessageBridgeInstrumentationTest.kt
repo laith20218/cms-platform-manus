@@ -1,6 +1,8 @@
 package com.cms.student.bridge.secure
 
 import android.net.Uri
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -194,6 +196,12 @@ class SecureMessageBridgeInstrumentationTest {
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
                 webViewRef.set(webView)
+                // CI-emulator fix (2026-12): a DETACHED WebView's Chromium
+                // renderer never schedules evaluateJavascript callbacks on the
+                // headless images ("probe page never loaded") — attach it to the
+                // activity's content view (1×1), the production-like lifecycle.
+                activity.findViewById<ViewGroup>(android.R.id.content)
+                    .addView(webView, FrameLayout.LayoutParams(1, 1))
                 val host = com.cms.student.shell.WebViewHost(
                     webView,
                     ShellUrlPolicy.fromBaseUrl(baseOrigin) ?: ShellUrlPolicy.allowNothing(),
@@ -251,7 +259,11 @@ class SecureMessageBridgeInstrumentationTest {
                 assertTrue("no legacy interface may exist on any device: $legacyType", legacyType == null || legacyType == "undefined")
             }
 
-            scenario.onActivity { webViewRef.get()?.destroy() }
+            scenario.onActivity {
+                val web = webViewRef.get()
+                (web?.parent as? ViewGroup)?.removeView(web)
+                web?.destroy()
+            }
         }
     }
 

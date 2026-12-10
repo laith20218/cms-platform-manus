@@ -1,6 +1,8 @@
 package com.cms.student.bridge
 
 import android.webkit.WebView
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cms.student.MainActivity
@@ -51,6 +53,12 @@ class BridgeCurrentUrlInstrumentationTest {
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
                 webViewRef.set(webView)
+                // CI-emulator fix (2026-12): a DETACHED WebView's Chromium
+                // renderer never schedules evaluateJavascript callbacks on the
+                // headless images — attach it to the activity's content view
+                // (1×1), the production-like view-hierarchy lifecycle.
+                activity.findViewById<ViewGroup>(android.R.id.content)
+                    .addView(webView, FrameLayout.LayoutParams(1, 1))
                 WebViewHost(
                     webView,
                     ShellUrlPolicy.fromBaseUrl("https://app.cms.example.com")
@@ -69,7 +77,11 @@ class BridgeCurrentUrlInstrumentationTest {
                 "holder must carry the data: url the main frame started loading",
                 holder.current()?.startsWith("data:") == true
             )
-            scenario.onActivity { webViewRef.get()?.destroy() }
+            scenario.onActivity {
+                val web = webViewRef.get()
+                (web?.parent as? ViewGroup)?.removeView(web)
+                web?.destroy()
+            }
         }
     }
 
@@ -82,6 +94,11 @@ class BridgeCurrentUrlInstrumentationTest {
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
                 webViewRef.set(webView)
+                // CI-emulator fix (2026-12): detached WebViews starve the
+                // evaluateJavascript callback path on headless images — the
+                // probe page rides an ATTACHED 1×1 WebView.
+                activity.findViewById<ViewGroup>(android.R.id.content)
+                    .addView(webView, FrameLayout.LayoutParams(1, 1))
                 val urlPolicy = ShellUrlPolicy.fromBaseUrl("https://app.cms.example.com")
                     ?: ShellUrlPolicy.allowNothing()
                 val host = WebViewHost(
@@ -163,7 +180,11 @@ class BridgeCurrentUrlInstrumentationTest {
             scenario.onActivity { holder.clear() }
             assertTrue("second reply never arrived", awaitSecureReply(webViewRef.get()!!, expectHasShell = false))
 
-            scenario.onActivity { webViewRef.get()?.destroy() }
+            scenario.onActivity {
+                val web = webViewRef.get()
+                (web?.parent as? ViewGroup)?.removeView(web)
+                web?.destroy()
+            }
         }
     }
 
