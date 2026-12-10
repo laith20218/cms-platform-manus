@@ -121,7 +121,6 @@
     <string name="offline_catalog_package_unavailable">Could not open this package offline.</string>
     <string name="offline_catalog_episode_stale">The saved copy has expired — re-download the episode when you are online.</string>
     <string name="offline_catalog_episode_unavailable">Could not open this episode offline.</string>
-<<<<<<< HEAD
 
     <!-- Offline question-bank (native review over saved, verified packages). -->
     <string name="bank_title">Question bank</string>
@@ -219,7 +218,6 @@
     <string name="practice_downloading">Downloading practice package for %1$s…</string>
     <string name="practice_downloading_pct">Downloading practice package for %1$s: %2$d%%</string>
     <string name="practice_downloaded">Practice package downloaded — open the question packages tab</string>
-=======
     <!-- Isolated offline HTML viewer (2026-12) -->
     <string name="isolated_html_offline_banner">This lesson runs offline. Components that need the server will show an inline notice when used.</string>
     <string name="pdf_search_hint">Search the book…</string>
@@ -227,5 +225,4 @@
     <string name="pdf_searching">Extracting the book text for search…</string>
     <string name="pdf_search_results_fmt">Results: %1$d pages — tap next to jump</string>
     <string name="pdf_search_next">Next</string>
->>>>>>> origin/feat/android-offline-media-protection
 </resources>
