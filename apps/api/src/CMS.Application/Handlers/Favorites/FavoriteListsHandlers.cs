@@ -215,11 +215,26 @@ public sealed class FavoriteListsHandlers :
 
     public async Task<Unit> Handle(DeleteFavoriteListCommand req, CancellationToken ct)
     {
-        var list = await FindOwnedListAsync(req.StudentId, req.ListId, ct);
+        // The tombstone-aware lookup: ownership still resolved in the query (a
+        // foreign id is indistinguishable from a missing one), but a row that is
+        // ALREADY tombstoned must still resolve so the delete stays idempotent.
+        var list = await _db.FavoriteLists
+            .SingleOrDefaultAsync(item => item.Id == req.ListId && item.StudentId == req.StudentId, ct)
+            ?? throw new NotFoundException("FavoriteList", req.ListId);
 
-        // Hard delete: membership rows cascade (DB + EF). Questions and flat favorites
-        // are untouched — a deleted list never destroys content.
-        _db.FavoriteLists.Remove(list);
+        // Offline lists sync (Owner decision 2026-12 — non-destructive merge):
+        // deletion is an EXPLICIT change carried as a TOMBSTONE
+        // (DeletedAt/DeletedBy) — the same semantics the offline sync writes.
+        // Every live surface already filters DeletedAt != null, so the list
+        // disappears exactly as before; the row is retained for the offline
+        // merge contract (a same-id offline create REVIVES it with the
+        // client's metadata — the student's own list, never another
+        // student's). Questions and flat favorites are untouched; no other
+        // list, item, or content row is ever wiped by this op.
+        if (list.DeletedAt.HasValue)
+            return Unit.Value; // idempotent — already tombstoned
+        list.DeletedAt = DateTime.UtcNow;
+        list.DeletedBy = req.StudentId;
         await _unitOfWork.SaveChangesAsync(ct);
         return Unit.Value;
     }

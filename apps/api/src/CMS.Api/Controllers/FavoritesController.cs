@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using CMS.Application.Commands.Favorites;
 using CMS.Application.DTOs.Favorites;
+using CMS.Application.DTOs.Offline;
+using CMS.Application.Commands.Offline;
 using CMS.Application.Interfaces;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
@@ -154,6 +156,21 @@ public sealed class FavoritesController : ControllerBase
     }
 
     // ===== HTTP-level helpers =====
+
+    /// <summary>
+    /// Offline sync of FLAT question favorites (Owner decision 2026-12 —
+    /// non-destructive merge): idempotent add/remove per question with
+    /// per-op acks. Additions made online and offline MERGE (union); a
+    /// removal is an explicit op. Latest-wins per question within one batch.
+    /// </summary>
+    [HttpPost("sync")]
+    public async Task<IActionResult> SyncFavorites([FromBody] SyncFavoritesDto request, CancellationToken ct)
+    {
+        var studentId = StudentId();
+        if (!studentId.HasValue) return Unauthorized();
+        var result = await _mediator.Send(new SyncFavoritesCommand(studentId.Value, request.Ops), ct);
+        return Ok(result);
+    }
 
     private Guid? StudentId() => Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirst("sub")?.Value, out var id)
         ? id
