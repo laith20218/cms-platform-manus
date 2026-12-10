@@ -884,6 +884,10 @@ class CmsApplication : Application() {
     /** The bridge-facing offline packages surface (window.CmsNative W2 methods). */
     fun offlinePackageBridge(): OfflinePackageBridgeService = offlinePackageBridgeService
 
+    /** The library batch-download seams: the shared HTTPS client + connectivity probe. */
+    fun offlineApiClient(): HttpsOfflinePackageClient? = apiClient
+    fun networkOnline(): Boolean = networkAvailability()
+
     /**
      * Phase P (containment) — the WebSessionEndApi the shell bridge delegates
      * `notifyWebSessionEnded()` to: the full wipe policy for a dead WEB session

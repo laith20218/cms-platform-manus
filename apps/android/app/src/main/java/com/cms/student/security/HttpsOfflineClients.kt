@@ -3,6 +3,9 @@ package com.cms.student.security
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.cms.student.media.batch.NativeLibraryFileDetail
+import com.cms.student.media.batch.NativeLibraryFilePage
+import com.cms.student.media.batch.NativeLibraryFileRow
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -192,6 +195,89 @@ class HttpsOfflinePackageClient(
             onProgress = onProgress
         )
         return parseEnvelope(response)
+    }
+
+    /**
+     * Offline library batch-download — the student's ENTITLED subject list
+     * (GET subjects/my-subjects). Bearer-only (no X-Entitlement): the API
+     * derives the scopes from the student's active subscriptions. Returns
+     * id + Arabic name pairs, newest-auth contract only — never tokens.
+     */
+    fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
+        val response = request("GET", "subjects/my-subjects", session, null, emptyMap())
+        val items = response.getAsJsonArray("items") ?: return emptyList()
+        return items.mapNotNull { element ->
+            runCatching {
+                val obj = element.asJsonObject
+                val id = java.util.UUID.fromString(obj.get("id").asString)
+                id to (obj.get("nameAr")?.takeUnless { it.isJsonNull }?.asString ?: "")
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Offline library batch-download — one subject's LIBRARY FILE LIST
+     * (GET library/subject/{subjectId}?page&pageSize, X-Entitlement gated
+     * against that subject). Returns the paged rows the batch screen
+     * renders: id / PascalCase type / title / bytes / pagesCount.
+     */
+    fun librarySubjectFiles(
+        session: OfflineSession,
+        entitlementToken: String,
+        subjectId: java.util.UUID,
+        page: Int,
+        pageSize: Int
+    ): NativeLibraryFilePage {
+        val response = request(
+            "GET",
+            "library/subject/$subjectId?page=$page&pageSize=$pageSize",
+            session,
+            null,
+            mapOf("X-Entitlement" to entitlementToken)
+        )
+        val items = response.getAsJsonArray("items") ?: java.util.Collections.emptyList()
+        val rows = items.mapNotNull { element ->
+            runCatching {
+                val obj = element.asJsonObject
+                NativeLibraryFileRow(
+                    id = java.util.UUID.fromString(obj.get("id").asString),
+                    apiType = obj.get("type")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                    title = obj.get("title")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                    bytes = obj.get("fileSize")?.takeUnless { it.isJsonNull }?.asLong
+                )
+            }.getOrNull()
+        }
+        val total = response.get("total")?.takeUnless { it.isJsonNull }?.asInt ?: rows.size
+        return NativeLibraryFilePage(rows, total)
+    }
+
+    /**
+     * Offline library batch-download — one file's DETAIL (GET library/{id},
+     * X-Entitlement gated) — the batch screen resolves the file's MIME
+     * (`fileFormat`) so the cache downloads under the RIGHT MediaKind, exactly
+     * the way the web bulk flow resolves types before ensureLocal.
+     */
+    fun libraryFileDetail(
+        session: OfflineSession,
+        entitlementToken: String,
+        fileId: java.util.UUID
+    ): NativeLibraryFileDetail? {
+        val response = runCatching {
+            request(
+                "GET",
+                "library/$fileId",
+                session,
+                null,
+                mapOf("X-Entitlement" to entitlementToken)
+            )
+        }.getOrNull() ?: return null
+        return NativeLibraryFileDetail(
+            id = fileId,
+            title = response.get("title")?.takeUnless { it.isJsonNull }?.asString,
+            mime = response.get("fileFormat")?.takeUnless { it.isJsonNull }?.asString,
+            subjectId = response.get("subjectId")?.takeUnless { it.isJsonNull }?.asString
+                ?.let { runCatching { java.util.UUID.fromString(it) }.getOrNull() }
+        )
     }
 
     override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {

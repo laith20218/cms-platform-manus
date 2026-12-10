@@ -128,6 +128,20 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             }
             visibility = View.GONE
         }
+        // Offline library batch-download: the native multi-file flow — the files
+        // tab header carries the entry so the student never has to download
+        // library files one by one manually again.
+        rootLayout.addView(Button(this).apply {
+            setText(R.string.batch_catalog_entry)
+            setOnClickListener {
+                runCatching {
+                    startActivity(
+                        com.cms.student.media.batch.OfflineLibraryBatchActivity.intent(this@OfflineCatalogActivity)
+                    )
+                }
+            }
+        })
+
         loginRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         loginRow?.addView(loginHint)
         loginRow?.addView(loginButton)

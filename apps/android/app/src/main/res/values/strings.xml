@@ -121,4 +121,28 @@
     <string name="offline_catalog_package_unavailable">تعذّر فتح هذه الحزمة دون اتصال.</string>
     <string name="offline_catalog_episode_stale">انتهت صلاحية النسخة المحفوظة — أعد تحميل الحلقة عند توفر الاتصال.</string>
     <string name="offline_catalog_episode_unavailable">تعذّر فتح هذه الحلقة دون اتصال.</string>
+    <!-- Offline library batch download (native multi-file flow). -->
+    <string name="batch_catalog_entry">تنزيل ملفات المكتبة</string>
+    <string name="batch_loading_subjects">جارٍ تحميل المواد المتاحة لحسابك…</string>
+    <string name="batch_subjects_failed">تعذّر جلب المواد — تحقّق من الاتصال ثم أعد الدخول للشاشة.</string>
+    <string name="batch_subjects_empty">لا توجد مواد متاحة لحسابك بعد.</string>
+    <string name="batch_pick_subject">اختر مادة لعرض ملفاتها.</string>
+    <string name="batch_loading_files">جارٍ تحميل ملفات المادة…</string>
+    <string name="batch_files_failed">تعذّر جلب ملفات المادة — تحقّق من الاتصال ثم أعد المحاولة.</string>
+    <string name="batch_files_loaded_fmt">مادة: %1$s — %2$d ملف من %3$d</string>
+    <string name="batch_needs_connection">تحتاج هذه الشاشة اتصالاً بالإنترنت لعرض القوائم وبدء التنزيل.</string>
+    <string name="batch_resolving">جارٍ تجهيز الملفات المحددة…</string>
+    <string name="batch_start_fmt_none">تنزيل المحدد</string>
+    <string name="batch_start_fmt">تنزيل المحدد (%1$d) — قيد التنزيل: %2$d</string>
+    <string name="batch_started_fmt">بدأ تنزيل %1$d ملفاً — تابع حالة كل ملف في قائمته.</string>
+    <string name="batch_unsupported_fmt">%1$d من المحدد نوعه غير مدعوم للتنزيل — تابعت بقية الملفات.</string>
+    <string name="batch_unsupported_one">هذا الملف غير مدعوم للتنزيل.</string>
+    <string name="batch_cancel_one">إلغاء</string>
+    <string name="batch_retry_one">إعادة المحاولة</string>
+    <string name="batch_state_ready">محفوظ</string>
+    <string name="batch_state_queued">في الطابور</string>
+    <string name="batch_state_downloading">جارٍ التنزيل</string>
+    <string name="batch_state_downloading_fmt">جارٍ التنزيل — %1$s%%</string>
+    <string name="batch_state_absent">لم يُنزَّل بعد</string>
+    <string name="batch_state_failed">فشل</string>
 </resources>
