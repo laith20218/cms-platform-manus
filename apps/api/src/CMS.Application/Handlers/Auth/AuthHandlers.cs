@@ -552,11 +552,10 @@ public class NativeSessionExchangeCommandHandler : IRequestHandler<NativeSession
         var pair = await _sessionService.CreateAsync(
             student.Id, student.Phone, Roles.Student, request.InstallationId, request.DeviceName, ct);
 
-        // The 24-hour ACCESS-ONLY native token carries the new session id, so the
-        // session-validation middleware enforces revocation exactly like any other
-        // bearer token. TokenVersion of a freshly created session is 0.
+        // The 24-hour ACCESS-ONLY native token carries the new session id and the
+        // exact token version assigned to its persisted session row.
         var accessToken = _tokenService.GenerateNativeSessionToken(
-            student.Id, student.Phone, Roles.Student, pair.SessionId, request.InstallationId, 0);
+            student.Id, student.Phone, Roles.Student, pair.SessionId, request.InstallationId, pair.TokenVersion);
 
         // expiresIn reports the TRUE native lifetime — never a hard-coded number.
         return new NativeSessionResponse(accessToken, "Bearer", NativeSessionPolicy.Seconds(_configuration), student.Id);

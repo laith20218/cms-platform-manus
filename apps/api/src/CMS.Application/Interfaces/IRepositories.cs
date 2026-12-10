@@ -263,7 +263,7 @@ public static class NativeSessionPolicy
         => Hours(configuration) * 3600;
 }
 
-public record SessionTokenPair(string AccessToken, string RefreshToken, Guid SessionId, DateTime RefreshExpiresAt);
+public record SessionTokenPair(string AccessToken, string RefreshToken, Guid SessionId, DateTime RefreshExpiresAt, int TokenVersion = 1);
 
 /// <summary>
 /// Server-side session registry for opaque refresh-token rotation, reuse detection,

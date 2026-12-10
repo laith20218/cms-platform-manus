@@ -79,7 +79,8 @@ public sealed class SessionService : ISessionService
             _tokenService.GenerateAccessToken(userId, subject, role, session.Id, session.InstallationId, session.TokenVersion),
             rawRefreshToken,
             session.Id,
-            session.RefreshTokenExpiresAt);
+            session.RefreshTokenExpiresAt,
+            session.TokenVersion);
     }
 
     public async Task<SessionTokenPair?> RotateAsync(string refreshToken, string installationId, CancellationToken ct = default)
@@ -148,7 +149,8 @@ public sealed class SessionService : ISessionService
             _tokenService.GenerateAccessToken(successor.UserId, string.Empty, successor.Role, successor.Id, successor.InstallationId, successor.TokenVersion),
             rawRefreshToken,
             successor.Id,
-            successor.RefreshTokenExpiresAt);
+            successor.RefreshTokenExpiresAt,
+            successor.TokenVersion);
     }
 
     public async Task RevokeAsync(Guid sessionId, string reason, CancellationToken ct = default)

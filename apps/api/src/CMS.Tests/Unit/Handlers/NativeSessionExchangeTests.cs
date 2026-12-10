@@ -54,7 +54,7 @@ public class NativeSessionExchangeTests
         _sessions.Setup(s => s.CreateAsync(
                 It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
                 It.IsAny<string?>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<string?>()))
-            .ReturnsAsync(new SessionTokenPair("access", "refresh", Guid.NewGuid(), DateTime.UtcNow.AddDays(7)));
+            .ReturnsAsync(new SessionTokenPair("access", "refresh", Guid.NewGuid(), DateTime.UtcNow.AddDays(7), 7));
         _tokens.Setup(t => t.GenerateNativeSessionToken(
                 It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Guid>(),
                 It.IsAny<string>(), It.IsAny<int>()))
@@ -75,6 +75,8 @@ public class NativeSessionExchangeTests
         result.TokenType.Should().Be("Bearer");
         result.ExpiresIn.Should().Be(24 * 3600);
         result.StudentId.Should().Be(_student.Id);
+        _tokens.Verify(t => t.GenerateNativeSessionToken(
+            _student.Id, _student.Phone, Roles.Student, It.IsAny<Guid>(), Installation, 7), Times.Once);
     }
 
     [Fact]
