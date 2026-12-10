@@ -353,6 +353,107 @@ class HttpsOfflinePackageClient(
      * anything else keeps the caller's queued op untouched.
      */
     private fun favoriteRequest(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        questionId: java.util.UUID
+    ): Boolean {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) {
+            return false
+        }
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Favorites transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (method == "POST") {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use {
+                    it.write(gson.toJson(JsonObject().apply { addProperty("questionId", questionId.toString()) }))
+                }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code !in 200..299) return false
+            // F12 — a confirmed favorites call is a successful server response:
+            // re-anchor the trusted clock.
+            anchorFromServerResponse(connection)
+            return true
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Favorites HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Shared transport for the media progress/bookmarks calls. Unlike
+     * [request] this path TOLERATES an empty 204 (the GET-progress contract)
+     * and returns null for it; any non-2xx also answers null (honest failure,
+     * the caller keeps its local state).
+     */
+    private fun mediaRequestOrNull(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        body: String?
+    ): JsonObject? {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) return null
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Media playback transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body) }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code == 204) return null
+            if (code !in 200..299) return null
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            anchorFromServerResponse(connection)
+            if (text.isBlank()) return null
+            return runCatching {
+                JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            }.getOrNull()
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Media playback HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
      * Offline audio players — the server's saved listening position for one
      * media asset (GET media/{assetType}/{assetId}/progress). Requires the
      * signed-entitlement header pair; 204 (no progress yet) answers null.
@@ -407,102 +508,6 @@ class HttpsOfflinePackageClient(
             addProperty("label", label)
         }
         return mediaRequestOrNull(session, entitlementToken, "POST", "media/$assetType/$assetId/bookmarks", gson.toJson(body)) != null
-    }
-
-    /**
-     * Shared transport for the media progress/bookmarks calls. Unlike
-     * [request] this path TOLERATES an empty 204 (the GET-progress contract)
-     * and returns null for it; any non-2xx also answers null (honest failure,
-     * the caller keeps its local state).
-     */
-    private fun mediaRequestOrNull(
-        session: OfflineSession,
-        entitlementToken: String,
-        method: String,
-        path: String,
-        questionId: java.util.UUID
-    ): Boolean {
-        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) {
-            return false
-        }
-        val url = baseUri.resolve(path).toURL()
-        val connection = (url.openConnection() as? HttpsURLConnection)
-            ?: throw OfflineTransportException(message = "Favorites transport requires HTTPS")
-        body: String?
-    ): JsonObject? {
-        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) return null
-        val url = baseUri.resolve(path).toURL()
-        val connection = (url.openConnection() as? HttpsURLConnection)
-            ?: throw OfflineTransportException(message = "Media playback transport requires HTTPS")
-        try {
-            connection.requestMethod = method
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
-            connection.readTimeout = READ_TIMEOUT_MILLIS
-            connection.useCaches = false
-            connection.setRequestProperty("Accept", "application/json")
-            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
-            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
-                connection.setRequestProperty(name, value)
-            }
-            connection.setRequestProperty("X-Entitlement", entitlementToken)
-            if (method == "POST") {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                connection.outputStream.bufferedWriter(Charsets.UTF_8).use {
-                    it.write(gson.toJson(JsonObject().apply { addProperty("questionId", questionId.toString()) }))
-                }
-            }
-            val code = connection.responseCode
-            connection.errorStream?.close()
-            if (code !in 200..299) return false
-            // F12 — a confirmed favorites call is a successful server response:
-            // re-anchor the trusted clock.
-            anchorFromServerResponse(connection)
-            return true
-        } catch (error: OfflineTransportException) {
-            throw error
-        } catch (error: Exception) {
-            throw OfflineTransportException(cause = error, message = "Favorites HTTPS transport failed")
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body) }
-            }
-            val code = connection.responseCode
-            connection.errorStream?.close()
-            if (code == 204) return null
-            if (code !in 200..299) return null
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            anchorFromServerResponse(connection)
-            if (text.isBlank()) return null
-            return runCatching {
-                JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
-            }.getOrNull()
-        } catch (error: OfflineTransportException) {
-            throw error
-        } catch (error: Exception) {
-            throw OfflineTransportException(cause = error, message = "Media playback HTTPS transport failed")
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-     * Offline library batch-download — the student's ENTITLED subject list
-     * (GET subjects/my-subjects). Bearer-only (no X-Entitlement): the API
-     * derives the scopes from the student's active subscriptions. Returns
-     * id + Arabic name pairs, newest-auth contract only — never tokens.
-     */
-    fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
-        val response = request("GET", "subjects/my-subjects", session, null, emptyMap())
-        val items = response.getAsJsonArray("items") ?: return emptyList()
-        return items.mapNotNull { element ->
-            runCatching {
-                val obj = element.asJsonObject
-                val id = java.util.UUID.fromString(obj.get("id").asString)
-                id to (obj.get("nameAr")?.takeUnless { it.isJsonNull }?.asString ?: "")
-            }.getOrNull()
-        }
     }
 
     /**

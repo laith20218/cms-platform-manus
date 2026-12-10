@@ -901,14 +901,12 @@ class CmsApplication : Application() {
     fun networkOnline(): Boolean = networkAvailability()
 
     /**
-     * Offline question-bank — the app-graph seams the native bank consumes:
-     * the per-student bank state store (favorites + accepted-answer acks),
-     * the shared HTTPS offline client (favorites sync + entitlement issue),
-     * and the shared connectivity probe (honest online/offline UI states).
+     * Offline question-bank — the per-student bank state store seam (favorites +
+     * accepted-answer acks; favorites sync + entitlement issue ride the shared
+     * HTTPS client above, and honest online/offline states ride the shared
+     * connectivity probe).
      */
     fun bankStateStore(): com.cms.student.bank.OfflineBankStateStore = bankStateStore
-    fun offlineApiClient(): HttpsOfflinePackageClient? = apiClient
-    fun networkOnline(): Boolean = networkAvailability()
 
     private val bankStateStore by lazy { com.cms.student.bank.OfflineBankStateStore(this) }
 
@@ -924,6 +922,7 @@ class CmsApplication : Application() {
     private val bankRepository by lazy { com.cms.student.bank.OfflineBankRepository(this) }
     private val practiceRepository by lazy { com.cms.student.bank.OfflinePracticeRepository(this) }
 
+    /**
      * Offline audio players — the shared playback-state store (positions,
      * rates, A-B points, bookmark labels ONLY — no content, no tokens) and
      * the best-effort remote sync seam (progress + bookmarks through the
@@ -949,11 +948,7 @@ class CmsApplication : Application() {
     fun playbackRemoteSync(executor: java.util.concurrent.Executor): com.cms.student.media.playback.HttpsPlaybackRemoteSync =
         com.cms.student.media.playback.HttpsPlaybackRemoteSync(this, executor)
 
-    /** The offline players' shared HTTPS client (progress + bookmarks + entitlement issue). */
-    fun offlineApiClient(): HttpsOfflinePackageClient? = apiClient
-
-    /** The shared connectivity probe (honest online/offline sync decisions). */
-    fun networkOnline(): Boolean = networkAvailability()
+    // (offlineApiClient + networkOnline live once above — the shared seams.)
 
     /**
      * Phase P (containment) — the WebSessionEndApi the shell bridge delegates
