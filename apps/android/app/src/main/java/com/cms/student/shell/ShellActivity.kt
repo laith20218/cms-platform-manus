@@ -30,6 +30,16 @@ class ShellActivity : AppCompatActivity() {
     private lateinit var offlineCatalogButton: Button
     private lateinit var host: WebViewHost
 
+    /**
+     * The main-frame URL snapshot the `CmsNative` bridge consults INSTEAD of
+     * `webView.url`: `@JavascriptInterface` methods run on the JavaBridge
+     * background thread, where `WebView.getUrl()` (a UI-thread API) used to
+     * end the first `hasNativeShell()` call in a Java exception. The holder is
+     * fed on the UI thread from [WebViewHost]'s onPageStarted callback and
+     * CLEARED on destroy so a stale URL never becomes an access grant.
+     */
+    private val bridgeCurrentUrl = BridgeCurrentUrlHolder()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Block screenshots and recents thumbnails for the whole student experience.
@@ -45,7 +55,7 @@ class ShellActivity : AppCompatActivity() {
         // shows the honest configuration error instead of loading anything.
         val urlPolicy = ShellUrlPolicy.fromBaseUrl(BuildConfig.STUDENT_WEB_BASE_URL)
             ?: ShellUrlPolicy.allowNothing()
-        host = WebViewHost(webView, urlPolicy, ::showError)
+        host = WebViewHost(webView, urlPolicy, ::showError, onPageUrlChanged = { bridgeCurrentUrl.update(it) })
         host.attach()
 
         // Batch 3 + Batch 4 + D-JS-AUTH + W2 (UX 3C) + Phase P + Wave 5b-i: the single
@@ -68,7 +78,7 @@ class ShellActivity : AppCompatActivity() {
         host.attachJsBridge(
             CmsJsBridge(
                 urlPolicy = urlPolicy,
-                currentUrl = { webView.url },
+                currentUrl = { bridgeCurrentUrl.current() },
                 installationId = {
                     (application as CmsApplication).installationIdProvider().installationId()
                 },
@@ -130,6 +140,10 @@ class ShellActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Teardown order matters: clear the bridge URL snapshot BEFORE the
+        // WebView dies, so a late bridge call can never be authorized by a
+        // stale allowed-origin URL.
+        bridgeCurrentUrl.clear()
         host.destroy()
         super.onDestroy()
     }
