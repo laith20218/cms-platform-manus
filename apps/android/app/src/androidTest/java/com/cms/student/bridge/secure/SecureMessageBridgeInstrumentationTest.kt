@@ -3,7 +3,11 @@ package com.cms.student.bridge.secure
 import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cms.student.MainActivity
@@ -138,9 +142,17 @@ class SecureMessageBridgeInstrumentationTest {
         )
     }
 
-    /** Loads the bare page at the given base URL and waits for its title. */
+    /**
+     * Loads the bare page at the given https URL as a REAL navigation whose
+     * response body is served OFFLINE by the test client's request interceptor —
+     * loadDataWithBaseURL never commits a load on the headless CI WebView builds
+     * (scripts never run) and its document origin is opaque on some providers,
+     * so the origin-matched WebMessageListener injection would never happen.
+     * A loadUrl + shouldInterceptRequest navigation keeps the true https
+     * document origin AND needs no network.
+     */
     private fun awaitPageLoaded(webView: WebView, baseUrl: String, timeoutSeconds: Long = 25): Boolean {
-        webView.post { webView.loadDataWithBaseURL(baseUrl, barePage, "text/html", "utf-8", null) }
+        webView.post { webView.loadUrl(baseUrl) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
             val latch = CountDownLatch(1)
@@ -213,6 +225,29 @@ class SecureMessageBridgeInstrumentationTest {
                 if (SecureMessageBridge.isSupported()) {
                     SecureMessageBridge.attach(webView, Uri.parse(baseOrigin), buildBackend(holder))
                 }
+                // CI-emulator fix (2026-12): serve the probe page OFFLINE through
+                // the request interceptor so loadUrl() commits a REAL https
+                // navigation with the true document origin (no
+                // loadDataWithBaseURL — its loads never commit on the headless
+                // CI builds and its origin can be opaque). The holder wiring
+                // mirrors the host's own onPageStarted contract.
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        val url = request.url.toString()
+                        if (url.startsWith("$baseOrigin/") || url.startsWith("https://evil.example.com/")) {
+                            return WebResourceResponse(
+                                "text/html; charset=utf-8", "utf-8",
+                                ByteArrayInputStream(barePage.toByteArray(Charsets.UTF_8))
+                            )
+                        }
+                        return null
+                    }
+
+                    override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                        holder.update(url)
+                        super.onPageStarted(view, url, favicon)
+                    }
+                }
             }
 
             val probe = webViewRef.get()!!
@@ -239,7 +274,7 @@ class SecureMessageBridgeInstrumentationTest {
                 scenario.onActivity { _ ->
                     holder.update("https://evil.example.com/attack")
                     probe.post {
-                        probe.loadDataWithBaseURL("https://evil.example.com/attack", barePage, "text/html", "utf-8", null)
+                        probe.loadUrl("https://evil.example.com/attack")
                     }
                 }
                 assertTrue("foreign page never loaded", awaitPageLoaded(probe, "https://evil.example.com/attack"))

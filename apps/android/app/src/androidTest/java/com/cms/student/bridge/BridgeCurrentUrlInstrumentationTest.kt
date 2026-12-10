@@ -17,6 +17,11 @@ import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
+
 /**
  * Connected evidence for the JavaBridge-thread URL fix (the observed crash:
  * `window.CmsNative.hasNativeShell()` ended in a Java exception because the
@@ -155,10 +160,32 @@ class BridgeCurrentUrlInstrumentationTest {
                     ),
                     android.net.Uri.parse("https://app.cms.example.com")
                 )
-                // The probe page rides the REAL allowlisted origin (a bare page —
-                // NO inline script; the probe installs through evaluateJavascript
-                // AFTER the load, immune to HTML escaping and load-order races).
-                webView.loadDataWithBaseURL(allowedUrl, BARE_PROBE_PAGE, "text/html", "utf-8", null)
+                // The probe page rides the REAL allowlisted origin as a REAL https
+                // navigation whose response is served OFFLINE by the interceptor
+                // (loadDataWithBaseURL loads never commit on the headless CI
+                // builds and its document origin can be opaque — the
+                // origin-matched secure object would never inject).
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView,
+                        request: WebResourceRequest
+                    ): WebResourceResponse? {
+                        val url = request.url.toString()
+                        if (url.startsWith("https://app.cms.example.com/")) {
+                            return WebResourceResponse(
+                                "text/html; charset=utf-8", "utf-8",
+                                ByteArrayInputStream(BARE_PROBE_PAGE.toByteArray(Charsets.UTF_8))
+                            )
+                        }
+                        return null
+                    }
+
+                    override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                        holder.update(url)
+                        super.onPageStarted(view, url, favicon)
+                    }
+                }
+                webView.loadUrl(allowedUrl)
             }
             // Give the probe page time to load: the HOST's own onPageStarted
             // callback publishes the data: url into the holder (thread-safe read
