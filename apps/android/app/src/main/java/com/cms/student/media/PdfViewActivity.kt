@@ -64,6 +64,7 @@ class PdfViewActivity : MediaViewerActivity() {
 
         val header = buildHeader()
         rootLayout.addView(header)
+        rootLayout.addView(buildSearchBar().apply { setPadding(24, 4, 24, 4) })
         rootLayout.addView(pageCountLabel.apply {
             setPadding(24, 8, 24, 8)
         })
@@ -98,6 +99,104 @@ class PdfViewActivity : MediaViewerActivity() {
         header.addView(close)
         return header
     }
+
+    /** Offline PDF search (Owner decision 2026-12): query row + results + next-jump. */
+    private fun buildSearchBar(): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        searchInput = android.widget.EditText(this).apply {
+            hint = getString(R.string.pdf_search_hint)
+            setSingleLine(true)
+            // Paste/search input is an ALLOWED input field (the owner decision
+            // explicitly keeps paste working in search fields).
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, action, _ ->
+                if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                    runSearch()
+                    true
+                } else false
+            }
+        }
+        row.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        searchNextButton = Button(this).apply {
+            setText(R.string.pdf_search_next)
+            isEnabled = false
+            setOnClickListener { jumpToNextResult() }
+        }
+        row.addView(searchNextButton)
+        return row
+    }
+
+    private var searchInput: android.widget.EditText? = null
+    private var searchNextButton: Button? = null
+    private var searchResultPages: List<Int> = emptyList()
+    private var searchResultIndex: Int = -1
+
+    /** The extracted page→text map (background, once per open; null until ready). */
+    @Volatile
+    private var searchTextByPage: Map<Int, String>? = null
+
+    private fun runSearch() {
+        val query = searchInput?.text?.toString()?.trim().orEmpty()
+        if (query.isEmpty()) return
+        val textByPage = searchTextByPage
+        if (textByPage == null) {
+            pageCountLabel.text = getString(R.string.pdf_searching)
+            onBackground {
+                val extracted = extractTextByPage()
+                searchTextByPage = extracted
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    applySearchResults(query, extracted)
+                }
+            }
+            return
+        }
+        applySearchResults(query, textByPage)
+    }
+
+    private fun extractTextByPage(): Map<Int, String> {
+        val file = decryptedTemp ?: return emptyMap()
+        return PdfTextExtractor.extractAll(this, file)
+    }
+
+    private fun applySearchResults(query: String, textByPage: Map<Int, String>) {
+        if (query.isEmpty() || textByPage.isEmpty()) {
+            pageCountLabel.text = getString(R.string.pdf_search_no_results)
+            searchResultPages = emptyList()
+            searchNextButton?.isEnabled = false
+            return
+        }
+        val normalizedQuery = normalize(query)
+        val hits = textByPage.entries
+            .filter { it.value.contains(normalizedQuery, ignoreCase = true) }
+            .map { it.key }
+            .sorted()
+        searchResultPages = hits
+        searchResultIndex = -1
+        when {
+            hits.isEmpty() -> {
+                pageCountLabel.text = getString(R.string.pdf_search_no_results)
+                searchNextButton?.isEnabled = false
+            }
+            else -> {
+                pageCountLabel.text = getString(R.string.pdf_search_results_fmt, hits.size)
+                searchNextButton?.isEnabled = true
+                jumpToNextResult()
+            }
+        }
+    }
+
+    private fun jumpToNextResult() {
+        if (searchResultPages.isEmpty()) return
+        searchResultIndex = (searchResultIndex + 1).mod(searchResultPages.size)
+        val page = searchResultPages[searchResultIndex]
+        // ListView row for page index P sits at header offset P (no list header
+        // on this view): smooth-scroll to the matching page's row.
+        pagesList.smoothScrollToPosition(page)
+    }
+
+    private fun normalize(text: String): String = text.trim()
+
 
     private fun openRenderer(id: String, store: MediaFileStore) {
         val temp = store.openDecryptedTemp(id)

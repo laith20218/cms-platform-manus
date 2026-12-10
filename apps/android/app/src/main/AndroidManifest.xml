@@ -53,6 +53,11 @@
             android:name=".media.PdfViewActivity"
             android:exported="false" />
         <activity
+            android:name=".media.IsolatedHtmlActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:exported="false"
+            android:noHistory="true" />
+        <activity
             android:name=".media.TextReaderActivity"
             android:exported="false" />
         <activity

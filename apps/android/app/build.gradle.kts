@@ -221,6 +221,12 @@ dependencies {
     // (native tokens, installation id) stays readable; no migration needed.
     implementation("androidx.security:security-crypto:1.1.0")
     implementation("com.google.code.gson:gson:2.11.0")
+    // Offline PDF search (Owner decision 2026-12 — the offline PDF viewer's
+    // permitted internal tool): Apache PDFBox (Android port) extracts the text
+    // layer in the background so search works fully offline. The viewer renders
+    // pages as bitmaps (no text layer on screen — the clipboard stays protected
+    // by construction; see ProtectedText for the TextView twin).
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0") // latest on Maven Central (2.0.27.0)
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

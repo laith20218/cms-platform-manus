@@ -121,4 +121,11 @@
     <string name="offline_catalog_package_unavailable">تعذّر فتح هذه الحزمة دون اتصال.</string>
     <string name="offline_catalog_episode_stale">انتهت صلاحية النسخة المحفوظة — أعد تحميل الحلقة عند توفر الاتصال.</string>
     <string name="offline_catalog_episode_unavailable">تعذّر فتح هذه الحلقة دون اتصال.</string>
+    <!-- Isolated offline HTML viewer (2026-12) -->
+    <string name="isolated_html_offline_banner">يعمل هذا الدرس دون اتصال. المكونات التي تحتاج الخادم ستُعلَم برسالة داخلية عند استخدامها.</string>
+    <string name="pdf_search_hint">ابحث في الكتاب…</string>
+    <string name="pdf_search_no_results">لا توجد نتائج مطابقة.</string>
+    <string name="pdf_searching">يُستخرج نص الكتاب للبحث…</string>
+    <string name="pdf_search_results_fmt">النتائج: %1$d صفحات — اضغط التالي للانتقال</string>
+    <string name="pdf_search_next">التالي</string>
 </resources>
