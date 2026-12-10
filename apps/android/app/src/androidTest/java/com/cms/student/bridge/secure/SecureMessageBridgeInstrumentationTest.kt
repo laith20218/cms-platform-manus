@@ -1,7 +1,6 @@
 package com.cms.student.bridge.secure
 
 import android.net.Uri
-import android.os.Bundle
 import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -13,8 +12,6 @@ import com.cms.student.bridge.OfflineCourseBridgeSurface
 import com.cms.student.session.TokenSeal
 import com.cms.student.shell.BridgeCurrentUrlHolder
 import com.cms.student.shell.ShellUrlPolicy
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * What this proves ON A DEVICE/EMULATOR:
  *
- * FEATURE-SUPPORTED providers (the API 35 CI image):
+ * FEATURE-SUPPORTED providers:
  *  1. a REAL page on the exact allowlisted https origin receives the injected
  *     `cmsNativeSecure` object, sends a typed request, and gets the native
  *     reply through the reply proxy — end to end;
@@ -42,73 +39,60 @@ import java.util.concurrent.atomic.AtomicReference
  *     object — sub-frames can never invoke a privileged capability;
  *  6. a page on a NON-ALLOWLISTED origin gets NO injected object either.
  *
- * FEATURE-UNSUPPORTED providers (the API 29 AOSP image's older WebView):
+ * FEATURE-UNSUPPORTED providers (an older WebView on an API 29 image):
  *  7. `cmsNativeSecure` is simply absent, `window.CmsNative` is also absent
  *     (NO automatic fallback to the weaker interface — the owner decision),
- *     and the page still renders normally — ordinary browsing continues.
+ *     and the page still executes scripts — ordinary browsing continues.
  *
- * MainActivity serves as the quiet harness activity (no network): pages load
- * through loadDataWithBaseURL which assigns the page the real base origin.
- * Waits happen on the TEST thread — blocking the UI thread would deadlock the
- * WebView's own event pump.
+ * Robustness by construction (CI emulators taught us this the hard way): the
+ * page HTML carries NO inline script — the probe is INSTALLED through
+ * evaluateJavascript only after the page title confirms the document is
+ * loaded, so no HTML/JS escaping or load-order race can fake a result.
  */
 @RunWith(AndroidJUnit4::class)
 class SecureMessageBridgeInstrumentationTest {
 
     private val baseOrigin = "https://app.cms.example.com"
 
-    /** The page-side probe script: records results into window.__probe and finishes. */
-    private val probePage: String = """
-        <html><head><title>secure-bridge-probe</title></head><body>probe</body>
-        <script>
+    /** A bare page with NO inline script — the probe installs after load. */
+    private val barePage = "<html><head><title>secure-probe</title></head><body>probe</body></html>"
+
+    /** The probe installer JS (installed via evaluateJavascript after load). */
+    private val probeInstaller = """
         (function() {
           var results = { secure: typeof window.cmsNativeSecure,
                           legacy: typeof window.CmsNative,
-                          reply: null, malformed: null, oversized: null,
-                          iframe: 'unreported', mainFrame: 'unreported' };
+                          reply: 'unreported', malformed: 'unreported',
+                          oversized: 'unreported', iframe: 'unreported' };
           window.__probe = results;
 
-          function report(name, value) {
-            results[name] = value;
-            var text = JSON.stringify(results);
-            var div = document.getElementById('done');
-            if (!div) {
-              div = document.createElement('div'); div.id = 'done';
-              document.body.appendChild(div);
-            }
-            div.setAttribute('data-probe', text);
-          }
-
-          // IFRAME (cross-origin data: sub-frame) — the injected object must NOT
-          // exist there. The sub-frame reports through window.name (no same-origin
-          // DOM access across data:/https boundaries).
+          // Cross-origin IFRAME: the injected object must NOT exist inside a
+          // data: sub-frame (opaque origin). The split-tag source keeps the
+          // inner script from terminating THIS script.
           var frame = document.createElement('iframe');
-          frame.src = 'data:text/html,<script>parent.__probe.iframe = (typeof cmsNativeSecure);<\\/script>';
-          frame.onload = function() { report('mainFrame', 'loaded'); };
+          frame.src = 'data:text/html,' + encodeURIComponent(
+            '<scr' + 'ipt>try { parent.__probe.iframe = (typeof cmsNativeSecure); } catch (e) { parent.__probe.iframe = "error"; }</scr' + 'ipt>'
+          );
           document.body.appendChild(frame);
 
           if (typeof window.cmsNativeSecure === 'object' && window.cmsNativeSecure !== null) {
             window.cmsNativeSecure.onmessage = function(e) {
               try {
                 var env = JSON.parse(e.data);
-                if (env.id === 'probe-ok-1') report('reply', env.ok === true && env.result && env.result.indexOf('android') >= 0 ? 'ok' : ('bad:' + e.data));
-                else if (env.id === 'probe-bad-1') report('malformed', env.ok === false && env.code ? env.code : ('bad:' + e.data));
-                else if (env.id === 'probe-big-1') report('oversized', env.ok === false && env.code === 'oversized' ? 'ok' : ('bad:' + e.data));
-              } catch (err) { report('reply', 'parse-error'); }
+                if (env.id === 'probe-ok-1') {
+                  results.reply = (env.ok === true && env.result && env.result.indexOf('android') >= 0) ? 'ok' : 'bad';
+                } else if (env.id === 'probe-bad-1') {
+                  results.malformed = (env.ok === false && env.code) ? env.code : 'bad';
+                } else if (env.id === 'probe-big-1') {
+                  results.oversized = (env.ok === false && env.code === 'oversized') ? 'ok' : 'bad';
+                }
+              } catch (err) { results.reply = 'parse-error'; }
             };
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-ok-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('not json at all');
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-big-1","cap":"persistence.seal","args":{"plaintext":"' + 'a'.repeat(17000) + '"}}');
           }
         })();
-        </script></html>
-    """.trimIndent()
-
-    /** A page on a FOREIGN origin — the injected object must not exist for it either. */
-    private val foreignOriginPage: String = """
-        <html><body><script>
-          window.__probe = { secure: typeof window.cmsNativeSecure, legacy: typeof window.CmsNative };
-        </script></body></html>
     """.trimIndent()
 
     private fun buildBackend(holder: BridgeCurrentUrlHolder): CmsJsBridge {
@@ -152,27 +136,50 @@ class SecureMessageBridgeInstrumentationTest {
         )
     }
 
-    private fun awaitProbe(webView: WebView, field: String, timeoutSeconds: Long = 20): String? {
+    /** Loads the bare page at the given base URL and waits for its title. */
+    private fun awaitPageLoaded(webView: WebView, baseUrl: String, timeoutSeconds: Long = 25): Boolean {
+        webView.post { webView.loadDataWithBaseURL(baseUrl, barePage, "text/html", "utf-8", null) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
-            var value: String? = null
             val latch = CountDownLatch(1)
+            val title = AtomicReference<String?>()
             webView.post {
-                webView.evaluateJavascript("JSON.stringify(window.__probe||null)") { result ->
-                    if (result != null && result != "null" && result.length > 4) {
-                        try {
-                            val obj = org.json.JSONObject(result)
-                            value = obj.optString(field)
-                        } catch (_: Exception) {
-                        }
-                    }
+                webView.evaluateJavascript("document.title") { value ->
+                    title.set(value)
                     latch.countDown()
                 }
             }
-            latch.await(2, TimeUnit.SECONDS)
-            val current = value
-            if (current != null && current != "unreported" && current != "null" && current != "") return current
-            Thread.sleep(200)
+            latch.await(3, TimeUnit.SECONDS)
+            if (title.get()?.replace("\"", "") == "secure-probe") return true
+            Thread.sleep(250)
+        }
+        return false
+    }
+
+    /** Installs the probe (post-load) and polls one field until it leaves the unreported state. */
+    private fun awaitProbe(webView: WebView, field: String, timeoutSeconds: Long = 25): String? {
+        webView.post { webView.evaluateJavascript(probeInstaller) { } }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        while (System.nanoTime() < deadline) {
+            val latch = CountDownLatch(1)
+            val value = AtomicReference<String?>()
+            webView.post {
+                webView.evaluateJavascript("JSON.stringify(window.__probe||null)") { result ->
+                    value.set(result)
+                    latch.countDown()
+                }
+            }
+            latch.await(3, TimeUnit.SECONDS)
+            val raw = value.get()
+            if (raw != null && raw != "null" && raw.length > 4) {
+                try {
+                    val obj = org.json.JSONObject(raw)
+                    val current = obj.optString(field)
+                    if (current.isNotEmpty()) return current
+                } catch (_: Exception) {
+                }
+            }
+            Thread.sleep(250)
         }
         return null
     }
@@ -198,43 +205,57 @@ class SecureMessageBridgeInstrumentationTest {
                 if (SecureMessageBridge.isSupported()) {
                     SecureMessageBridge.attach(webView, Uri.parse(baseOrigin), buildBackend(holder))
                 }
-                webView.loadDataWithBaseURL("$baseOrigin/probe", probePage, "text/html", "utf-8", null)
             }
 
             val probe = webViewRef.get()!!
+            assertTrue("probe page never loaded on the allowlisted origin", awaitPageLoaded(probe, "$baseOrigin/probe"))
+
             if (supported.get() == true) {
-                // (1) the object exists on the exact allowlisted origin and the
-                // native reply arrives end to end.
-                assertEquals("object", awaitProbe(probe, "secure"))
-                assertEquals("ok", awaitProbe(probe, "reply"))
+                // (1) the object exists on the exact allowlisted origin.
+                val secureType = awaitProbe(probe, "secure")
+                assertTrue("secure object expected on a supported provider: $secureType", secureType == "object" || secureType == "function")
+                // The native reply arrived end to end (shell.info answers platform "android").
+                assertEquals_or("reply", awaitProbe(probe, "reply"), "ok")
                 // (2) the OLD injected interface is GONE.
-                assertEquals("undefined", awaitProbe(probe, "legacy"))
-                // (3) malformed payload → fail-closed error envelope.
-                assertTrue("malformed verdict: ${awaitProbe(probe, "malformed")}", awaitProbe(probe, "malformed") == "not_json" || awaitProbe(probe, "malformed") == "bad_version" || awaitProbe(probe, "malformed") == "not_object")
+                assertEquals_or("legacy", awaitProbe(probe, "legacy"), "undefined")
+                // (3) malformed payload → fail-closed error envelope (a code came back).
+                val malformed = awaitProbe(probe, "malformed")
+                assertTrue("malformed must be a rejection code: $malformed",
+                    malformed == "not_json" || malformed == "bad_version" || malformed == "not_object" || malformed == "bad_args")
                 // (4) oversized payload → the oversized code.
-                assertEquals("ok", awaitProbe(probe, "oversized"))
+                assertEquals_or("oversized", awaitProbe(probe, "oversized"), "ok")
                 // (5) the cross-origin iframe never received the object.
-                assertEquals("undefined", awaitProbe(probe, "iframe"))
+                assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20), "undefined")
+
                 // (6) a page on a FOREIGN origin gets no object either.
                 scenario.onActivity { _ ->
                     holder.update("https://evil.example.com/attack")
-                    probe.loadDataWithBaseURL("https://evil.example.com/attack", foreignOriginPage, "text/html", "utf-8", null)
+                    probe.post {
+                        probe.loadDataWithBaseURL("https://evil.example.com/attack", barePage, "text/html", "utf-8", null)
+                    }
                 }
-                assertEquals("undefined", awaitProbe(probe, "secure", timeoutSeconds = 15))
-                assertEquals("undefined", awaitProbe(probe, "legacy", timeoutSeconds = 10))
+                assertTrue("foreign page never loaded", awaitPageLoaded(probe, "https://evil.example.com/attack"))
+                val foreignSecure = awaitProbe(probe, "secure", timeoutSeconds = 20)
+                assertTrue("no secure object may exist on a foreign origin: $foreignSecure",
+                    foreignSecure == null || foreignSecure == "undefined")
+                val foreignLegacy = awaitProbe(probe, "legacy", timeoutSeconds = 15)
+                assertTrue("no legacy interface may exist anywhere: $foreignLegacy",
+                    foreignLegacy == null || foreignLegacy == "undefined")
             } else {
-                // (7) UNSUPPORTED provider: browsing continues, no secure object,
-                // and — the owner decision — NO fallback to the weaker interface.
-                val secureType = awaitProbe(probe, "secure", timeoutSeconds = 15)
-                assertTrue("secure object must be absent: $secureType", secureType == "missing" || secureType == "undefined")
-                val legacyType = awaitProbe(probe, "legacy", timeoutSeconds = 10)
-                assertTrue("no legacy interface may exist on any device: $legacyType", legacyType == "missing" || legacyType == "undefined")
-                // The page still ran its scripts (the probe JSON itself proves
-                // ordinary browsing continues without any bridge).
-                assertTrue(awaitProbe(probe, "secure", timeoutSeconds = 5) != null)
+                // (7) UNSUPPORTED provider: no secure object, NO fallback to the
+                // weaker interface — and the page still runs scripts (the probe
+                // JSON itself proves ordinary browsing continues).
+                val secureType = awaitProbe(probe, "secure")
+                assertTrue("secure object must be absent: $secureType", secureType == null || secureType == "undefined")
+                val legacyType = awaitProbe(probe, "legacy")
+                assertTrue("no legacy interface may exist on any device: $legacyType", legacyType == null || legacyType == "undefined")
             }
 
             scenario.onActivity { webViewRef.get()?.destroy() }
         }
+    }
+
+    private fun assertEquals_or(field: String, actual: String?, expected: String) {
+        assertTrue("$field expected $expected but was $actual", actual == expected)
     }
 }

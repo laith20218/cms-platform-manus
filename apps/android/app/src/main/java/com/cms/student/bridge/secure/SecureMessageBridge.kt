@@ -116,8 +116,11 @@ class SecureMessageBridge(
      */
     internal fun dispatch(request: SecureBridgeProtocol.Request): String = when (request.capability) {
         SecureBridgeProtocol.Capabilities.SHELL_INFO -> {
+            // The backend re-checks the allowlisted origin per call (defense in
+            // depth): outside it, hasNativeShell=false, platform/version/id
+            // answer empty — the same safe defaults the old bridge returned.
             val info = JsonObject()
-            info.addProperty("hasNativeShell", true)
+            info.addProperty("hasNativeShell", backend.hasNativeShell())
             info.addProperty("platform", backend.getPlatform())
             info.addProperty("appVersion", backend.getAppVersion())
             info.addProperty("installationId", backend.getInstallationId())
