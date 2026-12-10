@@ -121,4 +121,11 @@
     <string name="offline_catalog_package_unavailable">Could not open this package offline.</string>
     <string name="offline_catalog_episode_stale">The saved copy has expired — re-download the episode when you are online.</string>
     <string name="offline_catalog_episode_unavailable">Could not open this episode offline.</string>
+    <!-- Isolated offline HTML viewer (2026-12) -->
+    <string name="isolated_html_offline_banner">This lesson runs offline. Components that need the server will show an inline notice when used.</string>
+    <string name="pdf_search_hint">Search the book…</string>
+    <string name="pdf_search_no_results">No matching results.</string>
+    <string name="pdf_searching">Extracting the book text for search…</string>
+    <string name="pdf_search_results_fmt">Results: %1$d pages — tap next to jump</string>
+    <string name="pdf_search_next">Next</string>
 </resources>
