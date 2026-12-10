@@ -107,10 +107,15 @@ class IsolatedHtmlInstrumentationTest {
                         return null
                     }
                 }
-                // The document rides the SAME preparation as the production viewer.
-                webView.loadDataWithBaseURL(
-                    null, IsolatedHtml.prepare(lessonDocument), "text/html; charset=utf-8", "utf-8", null
+                // The document rides the SAME preparation as the production viewer,
+                // served as a base64 data: URL — loadDataWithBaseURL loads never
+                // commit on the headless CI WebView builds (the scripts never run;
+                // loadUrl(data:) commits there like on any device).
+                val prepared = IsolatedHtml.prepare(lessonDocument)
+                val dataUrl = "data:text/html;base64," + android.util.Base64.encodeToString(
+                    prepared.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
                 )
+                webView.loadUrl(dataUrl)
             }
 
             val probe = webViewRef.get()!!
