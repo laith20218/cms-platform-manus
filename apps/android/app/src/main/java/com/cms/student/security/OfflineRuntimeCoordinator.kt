@@ -112,7 +112,7 @@ class OfflineRuntimeCoordinator(
             return null
         }
         try {
-            if (parseAndPersistQuestions(verificationPlaintext, envelope.manifest.packageId, session) == null) {
+            if (parseAndPersistQuestions(verificationPlaintext, envelope.manifest.packageId, session, envelope.manifest.contentVersion) == null) {
                 packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
                 return null
             }
@@ -122,6 +122,60 @@ class OfflineRuntimeCoordinator(
         } finally {
             // Same plaintext zeroing discipline as decryptAndParse — the buffer
             // never outlives its scope, on every exit path.
+            verificationPlaintext.fill(0)
+        }
+        return envelope.manifest.packageId
+    }
+
+    /**
+     * contentVersion 3 — the offline PRACTICE package download (Owner decision
+     * 2026-12, offline question-bank learning). The SAME download pipeline as
+     * [download] — entitlement, progress-aware envelope fetch (the practice
+     * endpoint), manifest binding, encrypted persistence, revocation refresh,
+     * verification decrypt, parse + persisted summaries — with TWO deliberate
+     * differences:
+     *  1. the practice issuance is SUBJECT-ONLY (the offline practice bank is a
+     *     subject-scoped revision surface — official exams stay online-only);
+     *  2. the parse expects the typed v3 practice ENVELOPE (kind
+     *     discriminator + questions carrying the offline answer key).
+     * The synced answers of a practice package MUST ride the PRACTICE sync
+     * endpoint ([HttpsOfflinePackageClient.syncPractice] — practice history
+     * only), never the legacy offline/sync (exam records).
+     */
+    fun downloadPractice(session: OfflineSession, subjectId: UUID, onProgress: (Int) -> Unit = { }): UUID? {
+        val activeVerifier = enabledVerifierOrNull() ?: return null
+        val entitlement = packageClient.issueEntitlement(session)
+        val envelope = packageClient.downloadPracticeWithProgress(session, entitlement, subjectId, publicKeyProvider(), onProgress)
+        val now = trustedNow() ?: return null
+        if (envelope.manifest.contentVersion != 3) return null
+        if (!manifestMatches(envelope.manifest, session, subjectId, now)) return null
+        packageStore.saveEnvelope(envelope, session.studentId, session.installationId)
+        when (val refresh = refreshStatusInternal(session, envelope.manifest.packageId, now)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+            is OfflineRevocationRefresher.Outcome.Stale ->
+                throwStaleDownload(envelope.manifest.packageId, session)
+            is OfflineRevocationRefresher.Outcome.Unreachable -> {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                throw OfflineTransportException(refresh.statusCode, message = "Offline practice package status could not be confirmed")
+            }
+        }
+        val verificationPlaintext = activeVerifier.decrypt(envelope, session.studentId, session.installationId, subjectId, now)
+        if (verificationPlaintext == null) {
+            packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+            return null
+        }
+        try {
+            if (parseAndPersistQuestions(verificationPlaintext, envelope.manifest.packageId, session, envelope.manifest.contentVersion) == null) {
+                packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+                return null
+            }
+        } catch (_: Exception) {
+            packageStore.invalidate(envelope.manifest.packageId, session.studentId, session.installationId)
+            return null
+        } finally {
             verificationPlaintext.fill(0)
         }
         return envelope.manifest.packageId
@@ -255,6 +309,47 @@ class OfflineRuntimeCoordinator(
     /** Returns encrypted-store answers for Activity recreation; the caller receives no plaintext package key. */
     fun pendingAnswers(session: OfflineSession, packageId: UUID): List<OfflineAnswer> =
         packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+
+    /**
+     * contentVersion 3 — the offline PRACTICE sync (Owner decision 2026-12):
+     * lands the package's pending answers in PRACTICE HISTORY ONLY through the
+     * practice endpoint (never offline/sync — the two flows stay separate).
+     *
+     * Same honest semantics as [sync]: revocation/expiry re-checked first (a
+     * failed refresh keeps everything pending), per-answer acknowledgments
+     * (submission order) remove ONLY the accepted questions' pending rows —
+     * a rejected answer (with its localized reason) stays pending + retryable;
+     * a network failure changes nothing. Returns null when the trusted clock
+     * is uncertain or no client supports the practice surface — honest no-op,
+     * never a claim.
+     */
+    fun syncPractice(session: OfflineSession, packageId: UUID): OfflinePracticeSyncResult? {
+        val now = trustedNow() ?: return null
+        when (val refresh = refreshStatusInternal(session, packageId, now)) {
+            is OfflineRevocationRefresher.Outcome.Confirmed -> if (!refresh.active) return null
+            is OfflineRevocationRefresher.Outcome.Stale -> return null
+            is OfflineRevocationRefresher.Outcome.Unreachable -> return null
+        }
+        val answers = packageStore.pendingAnswers(packageId, session.studentId, session.installationId)
+        if (answers.isEmpty()) return null
+        return try {
+            val result = packageClient.syncPractice(session, packageId, answers)
+            // Acknowledge ONLY the explicitly accepted questions' pending rows
+            // (every stored attempt of the question — the server holds the
+            // final answer; rejected questions stay pending + retryable).
+            val acceptedQuestionIds = result.results
+                .filter { it.accepted }
+                .map { it.questionId }
+                .toSet()
+            if (acceptedQuestionIds.isNotEmpty()) {
+                val acknowledged = answers.filter { it.questionId in acceptedQuestionIds }
+                packageStore.acknowledgeAnswers(acknowledged, session.studentId, session.installationId)
+            }
+            result
+        } catch (_: OfflineTransportException) {
+            null
+        }
+    }
 
     /**
      * F4 — reliable acknowledgments: refreshes revocation first, delivers EVERY
@@ -424,7 +519,7 @@ class OfflineRuntimeCoordinator(
         if (!supportedContentVersion(stored.envelope.manifest.contentVersion)) return null
         val plaintext = activeVerifier.decrypt(stored.envelope, session.studentId, session.installationId, subjectId, trustedNow() ?: return null) ?: return null
         try {
-            return parseAndPersistQuestions(plaintext, packageId, session)
+            return parseAndPersistQuestions(plaintext, packageId, session, stored.envelope.manifest.contentVersion)
         } catch (_: Exception) {
             return null
         } finally {
@@ -445,11 +540,29 @@ class OfflineRuntimeCoordinator(
      * parse/validation failure. The CALLER owns the plaintext buffer and its
      * zeroing — this function never holds a reference to it.
      */
-    private fun parseAndPersistQuestions(plaintext: ByteArray, packageId: UUID, session: OfflineSession): List<OfflineQuestion>? {
-        val questions: List<OfflineQuestion> = gson.fromJson(
-            plaintext.toString(StandardCharsets.UTF_8),
-            object : TypeToken<List<OfflineQuestion>>() {}.type
-        ) ?: return null
+    private fun parseAndPersistQuestions(plaintext: ByteArray, packageId: UUID, session: OfflineSession): List<OfflineQuestion>? =
+        parseAndPersistQuestions(plaintext, packageId, session, contentVersion = null)
+
+    /**
+     * contentVersion-aware parse (2026-12 practice packages): v3 payloads are a
+     * typed ENVELOPE OBJECT `{kind, schemaVersion, …, questions:[…]}` — never
+     * a bare array like v2. The v3 questions are the SAME student surface plus
+     * lecture parity + the offline answer key (see [OfflineQuestion.answerKey]).
+     * Both shapes write the SAME derived package summaries (question index +
+     * omitted-image aggregate). A v3 envelope missing the practice
+     * discriminator fails closed (never parsed as a guess).
+     */
+    private fun parseAndPersistQuestions(plaintext: ByteArray, packageId: UUID, session: OfflineSession, contentVersion: Int?): List<OfflineQuestion>? {
+        val text = plaintext.toString(StandardCharsets.UTF_8)
+        val questions: List<OfflineQuestion> = if (contentVersion == 3) {
+            val envelope = runCatching {
+                gson.fromJson(text, OfflinePracticeEnvelopeWire::class.java)
+            }.getOrNull() ?: return null
+            if (!envelope.isPractice) return null
+            envelope.questions ?: return null
+        } else {
+            gson.fromJson(text, object : TypeToken<List<OfflineQuestion>>() {}.type) ?: return null
+        }
         if (!validQuestions(questions)) return null
         packageStore.replaceQuestionIndex(packageId, questions.map(OfflineQuestion::id), session.studentId, session.installationId)
         packageStore.recordImageOmissionSummary(
@@ -547,7 +660,7 @@ class OfflineRuntimeCoordinator(
          * cannot parse its questions, and the exam surfaces report the honest
          * `unsupported_version` outcome instead of a decrypt/parse denial.
          */
-        const val MAX_SUPPORTED_CONTENT_VERSION = 2
+        const val MAX_SUPPORTED_CONTENT_VERSION = 3
     }
 }
 

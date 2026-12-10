@@ -1,6 +1,7 @@
 package com.cms.student.security
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.net.HttpURLConnection
@@ -164,6 +165,134 @@ class HttpsOfflinePackageClient(
      * integer percent of the reported length. Without Content-Length the callback
      * simply never fires — the caller keeps its honest indeterminate state.
      */
+    /**
+     * The student's ENTITLED subject list (GET subjects/my-subjects) — the
+     * practice-package download entry point. Bearer-only (no X-Entitlement):
+     * the API derives the scopes from the student's active subscriptions.
+     * Returns id + Arabic name pairs, newest-auth contract only — never tokens.
+     */
+    fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
+        val response = request("GET", "subjects/my-subjects", session, null, emptyMap())
+        val items = response.getAsJsonArray("items") ?: return emptyList()
+        return items.mapNotNull { element ->
+            runCatching {
+                val obj = element.asJsonObject
+                val id = java.util.UUID.fromString(obj.get("id").asString)
+                id to (obj.get("nameAr")?.takeUnless { it.isJsonNull }?.asString ?: "")
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * contentVersion 3 — the offline PRACTICE package download: same transport,
+     * headers, and envelope contract as [downloadWithProgress], scoped to
+     * SUBJECT-ONLY practice issuance (POST offline/practice/download). The
+     * practice payload carries the offline answer key + explanations; its
+     * synced activity lands in PRACTICE history only (never an official exam
+     * record) — the practice sync endpoint, not offline/sync, handles it.
+     */
+    override fun downloadPracticeWithProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        subjectId: java.util.UUID,
+        devicePublicKeySpkiBase64: String,
+        onProgress: (Int) -> Unit
+    ): OfflinePackageEnvelope {
+        require(entitlementToken.isNotBlank()) { "Entitlement token is required" }
+        require(devicePublicKeySpkiBase64.isNotBlank()) { "Android package public key is required" }
+        val body = JsonObject().apply {
+            addProperty("subjectId", subjectId.toString())
+        }
+        val response = request(
+            "POST",
+            "offline/practice/download",
+            session,
+            gson.toJson(body),
+            mapOf(
+                "X-Entitlement" to entitlementToken,
+                "X-Idempotency-Key" to java.util.UUID.randomUUID().toString(),
+                "X-Offline-Package-Public-Key" to devicePublicKeySpkiBase64
+            ),
+            onProgress = onProgress
+        )
+        return parseEnvelope(response)
+    }
+
+    /**
+     * Offline practice-history sync (Owner decision 2026-12): posts the
+     * package's answers to the PRACTICE sync endpoint — the records land in
+     * PracticeSession/PracticeAnswer ONLY (the API contract isolates them from
+     * every official exam/grade surface). Per-answer acknowledgments in
+     * submission order; the same OfflineAnswer structured payloads the legacy
+     * exam sync carries, serialized here in the ONLINE practice wire shape
+     * (single id / JSON array / JSON pairs / essay text / ordered array).
+     */
+    override fun syncPractice(
+        session: OfflineSession,
+        packageId: java.util.UUID,
+        answers: List<OfflineAnswer>
+    ): OfflinePracticeSyncResult {
+        val answersArray = JsonArray().apply {
+            answers.forEach { answer ->
+                add(JsonObject().apply {
+                    addProperty("questionId", answer.questionId.toString())
+                    addProperty("selectedAnswer", practiceSelectedAnswerOf(answer))
+                    addProperty("answeredAt", answer.answeredAt.toString())
+                    addProperty("durationSeconds", answer.durationSeconds)
+                    answer.attemptKey?.takeIf { it.isNotBlank() }?.let { addProperty("attemptKey", it) }
+                })
+            }
+        }
+        val body = JsonObject().apply {
+            addProperty("packageId", packageId.toString())
+            add("answers", answersArray)
+        }
+        val response = request(
+            "POST",
+            "offline/practice/sync",
+            session,
+            gson.toJson(body),
+            mapOf("X-Idempotency-Key" to java.util.UUID.randomUUID().toString())
+        )
+        return OfflinePracticeSyncResult(
+            totalSubmitted = response.requiredInt("totalSubmitted"),
+            accepted = response.requiredInt("accepted"),
+            rejected = response.requiredInt("rejected"),
+            results = response.getAsJsonArray("results")?.mapNotNull { element ->
+                if (!element.isJsonObject) null
+                else element.asJsonObject.let { result ->
+                    runCatching {
+                        OfflinePracticeAnswerAck(
+                            questionId = java.util.UUID.fromString(result.requiredString("questionId")),
+                            accepted = result.get("accepted")?.takeUnless { it.isJsonNull }?.asBoolean ?: false,
+                            isCorrect = result.get("isCorrect")?.takeUnless { it.isJsonNull }?.asBoolean,
+                            reason = result.get("reason")?.takeUnless { it.isJsonNull }?.asString
+                        )
+                    }.getOrNull()
+                }
+            } ?: emptyList()
+        )
+    }
+
+    /**
+     * Maps one stored offline answer to the ONLINE practice `selectedAnswer`
+     * wire string (exactly the shape the server grades): single option id,
+     * JSON id array (set semantics), JSON pairs array, essay text, or ordered
+     * JSON array (sequence semantics).
+     */
+    private fun practiceSelectedAnswerOf(answer: OfflineAnswer): String {
+        answer.selectedOptionId?.let { return it.toString() }
+        answer.selectedOptionIds?.let { ids -> return gson.toJson(ids.map { it.toString() }) }
+        answer.matchingPairs?.let { pairs ->
+            return gson.toJson(pairs.map { pair ->
+                mapOf("promptId" to pair.promptId.toString(), "targetId" to pair.targetId.toString())
+            })
+        }
+        answer.essayText?.let { return it }
+        answer.orderedOptionIds?.let { ids -> return gson.toJson(ids.map { it.toString() }) }
+        return ""
+    }
+
     override fun downloadWithProgress(
         session: OfflineSession,
         entitlementToken: String,

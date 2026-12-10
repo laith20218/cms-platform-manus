@@ -102,6 +102,25 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         tabs.addView(tabCourses, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         rootLayout.addView(tabs)
 
+        // Offline practice (contentVersion 3, 2026-12): the practice-package
+        // download entry — the native counterpart of the web CTA. Visible only on
+        // the packages tab; requires a native session (the honest login hint
+        // covers the offline-without-session case).
+        practiceDownloadButton = Button(this).apply {
+            setText(R.string.practice_download_subject)
+            visibility = android.view.View.GONE
+            setOnClickListener { chooseSubjectForPracticeDownload() }
+        }
+        rootLayout.addView(practiceDownloadButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        practiceDownloadStatus = TextView(this).apply {
+            textSize = 12f
+            visibility = android.view.View.GONE
+            setPadding(24, 4, 24, 8)
+        }
+        rootLayout.addView(practiceDownloadStatus)
+
         emptyLabel = TextView(this).apply {
             setText(R.string.offline_catalog_empty)
             textSize = 15f
@@ -175,6 +194,9 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         }
     }
 
+    private lateinit var practiceDownloadButton: Button
+    private lateinit var practiceDownloadStatus: TextView
+
     private fun selectTab(index: Int) {
         currentTab = index
         tabButtons.forEachIndexed { position, button -> button.applyTabState(position == index) }
@@ -183,7 +205,74 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             1 -> packageAdapter
             else -> episodeAdapter
         }
+        practiceDownloadButton.visibility = if (index == 1) android.view.View.VISIBLE else android.view.View.GONE
         refreshList()
+    }
+
+    /**
+     * Offline practice — the subject picker for a practice-package download.
+     * The entitled subject list loads through the native session; picking one
+     * starts the progress-aware practice download (contentVersion 3). Honest
+     * states: no session → the login hint; transport failure → the truthful
+     * status line; a rejected download → denied code, nothing faked.
+     */
+    private fun chooseSubjectForPracticeDownload() {
+        val app = application as com.cms.student.CmsApplication
+        val runtime = app.authenticatedOfflineRuntime()
+        val client = app.offlineApiClient()
+        if (runtime == null || client == null) {
+            Toast.makeText(this, R.string.offline_catalog_login_hint, Toast.LENGTH_LONG).show()
+            return
+        }
+        practiceDownloadStatus.visibility = android.view.View.VISIBLE
+        practiceDownloadStatus.text = getString(R.string.offline_exam_sync_checking)
+        Thread {
+            val subjects = runCatching { client.mySubjects(runtime.session()) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (subjects.isEmpty()) {
+                    practiceDownloadStatus.text = getString(R.string.offline_exam_network_failure)
+                    return@runOnUiThread
+                }
+                val names = subjects.map { it.second.ifBlank { it.first.toString() } }.toTypedArray()
+                android.app.AlertDialog.Builder(this)
+                    .setTitle(R.string.practice_download_subject)
+                    .setItems(names) { _, which ->
+                        val (subjectId, subjectName) = subjects[which]
+                        downloadPracticePackage(app, runtime, subjectId, subjectName)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+                practiceDownloadStatus.visibility = android.view.View.GONE
+            }
+        }.start()
+    }
+
+    private fun downloadPracticePackage(
+        app: com.cms.student.CmsApplication,
+        runtime: com.cms.student.AuthenticatedOfflineRuntime,
+        subjectId: java.util.UUID,
+        subjectName: String
+    ) {
+        practiceDownloadStatus.visibility = android.view.View.VISIBLE
+        practiceDownloadStatus.text = getString(R.string.practice_downloading, subjectName)
+        app.practiceRepository().downloadPracticePackage(
+            runtime, subjectId,
+            onProgress = { percent ->
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) {
+                        practiceDownloadStatus.text = getString(R.string.practice_downloading_pct, subjectName, percent)
+                    }
+                }
+            }
+        ) { packageId ->
+            if (isDestroyed || isFinishing) return@downloadPracticePackage
+            practiceDownloadStatus.text = when (packageId) {
+                null -> getString(R.string.offline_exam_rejected)
+                else -> getString(R.string.practice_downloaded)
+            }
+            if (packageId != null) refreshList()
+        }
     }
 
     private var currentTab = 0
