@@ -80,6 +80,11 @@
             android:exported="false" />
         <activity
             android:name=".bank.OfflineQuestionReviewActivity"
+        <!-- Offline library batch download: the native multi-file flow —
+             entitled subjects → multi-select → one batch start with
+             independent per-file states. In-app only, never exported. -->
+        <activity
+            android:name=".media.batch.OfflineLibraryBatchActivity"
             android:exported="false" />
     </application>
 </manifest>

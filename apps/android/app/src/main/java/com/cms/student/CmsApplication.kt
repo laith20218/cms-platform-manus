@@ -896,6 +896,10 @@ class CmsApplication : Application() {
     /** The bridge-facing offline packages surface (window.CmsNative W2 methods). */
     fun offlinePackageBridge(): OfflinePackageBridgeService = offlinePackageBridgeService
 
+    /** The library batch-download seams: the shared HTTPS client + connectivity probe. */
+    fun offlineApiClient(): HttpsOfflinePackageClient? = apiClient
+    fun networkOnline(): Boolean = networkAvailability()
+
     /**
      * Offline question-bank — the app-graph seams the native bank consumes:
      * the per-student bank state store (favorites + accepted-answer acks),

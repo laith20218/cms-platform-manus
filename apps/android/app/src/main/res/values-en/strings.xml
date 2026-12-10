@@ -169,4 +169,28 @@
     <string name="audio_bookmark_row_synced_fmt">%1$s — %2$s (synced)</string>
     <string name="audio_bookmark_go">Go</string>
     <string name="audio_bookmark_remove">Delete</string>
+    <!-- Offline library batch download (native multi-file flow). -->
+    <string name="batch_catalog_entry">Download library files</string>
+    <string name="batch_loading_subjects">Loading the subjects available to your account…</string>
+    <string name="batch_subjects_failed">Could not load subjects — check your connection and reopen this screen.</string>
+    <string name="batch_subjects_empty">No subjects are available to your account yet.</string>
+    <string name="batch_pick_subject">Pick a subject to browse its files.</string>
+    <string name="batch_loading_files">Loading the subject files…</string>
+    <string name="batch_files_failed">Could not load the subject files — check your connection and try again.</string>
+    <string name="batch_files_loaded_fmt">Subject: %1$s — %2$d of %3$d files</string>
+    <string name="batch_needs_connection">This screen needs connectivity to list and start downloads.</string>
+    <string name="batch_resolving">Preparing the selected files…</string>
+    <string name="batch_start_fmt_none">Download selected</string>
+    <string name="batch_start_fmt">Download selected (%1$d) — in flight: %2$d</string>
+    <string name="batch_started_fmt">Started %1$d downloads — follow each file\'s state in its row.</string>
+    <string name="batch_unsupported_fmt">%1$d of the selected files are unsupported for download — the rest continue.</string>
+    <string name="batch_unsupported_one">This file type is unsupported for download.</string>
+    <string name="batch_cancel_one">Cancel</string>
+    <string name="batch_retry_one">Retry</string>
+    <string name="batch_state_ready">Saved</string>
+    <string name="batch_state_queued">Queued</string>
+    <string name="batch_state_downloading">Downloading</string>
+    <string name="batch_state_downloading_fmt">Downloading — %1$s%%</string>
+    <string name="batch_state_absent">Not downloaded yet</string>
+    <string name="batch_state_failed">Failed</string>
 </resources>
