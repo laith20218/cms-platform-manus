@@ -151,4 +151,22 @@
     <string name="bank_explanation_none">No explanation is available for this question.</string>
     <string name="bank_explanation_reference_fmt">Reference: %1$s</string>
     <string name="bank_catalog_action">Question bank</string>
+    <!-- Offline audio players: the shared native control surface (parity with the web player). -->
+    <string name="audio_play">Play</string>
+    <string name="audio_pause">Pause</string>
+    <string name="audio_back_15">−15s</string>
+    <string name="audio_forward_15">+15s</string>
+    <string name="audio_rate">Playback speed</string>
+    <string name="audio_set_point_a">Point A</string>
+    <string name="audio_set_point_b">Point B</string>
+    <string name="audio_clear_repeat">Clear repeat</string>
+    <string name="audio_repeat_needs_b_after_a">Repeat armed — point B must come after A</string>
+    <string name="audio_repeat_a_set_fmt">Repeat armed — A at %1$s; set B after it</string>
+    <string name="audio_repeat_active_fmt">Repeating: A at %1$s / B at %2$s</string>
+    <string name="audio_bookmark_add">Bookmark this position</string>
+    <string name="audio_bookmark_count_fmt">Bookmarks: %1$d</string>
+    <string name="audio_bookmark_row_local_fmt">%1$s — %2$s (saved locally)</string>
+    <string name="audio_bookmark_row_synced_fmt">%1$s — %2$s (synced)</string>
+    <string name="audio_bookmark_go">Go</string>
+    <string name="audio_bookmark_remove">Delete</string>
 </resources>
