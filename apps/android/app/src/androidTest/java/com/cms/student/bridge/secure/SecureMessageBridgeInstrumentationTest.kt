@@ -224,7 +224,10 @@ class SecureMessageBridgeInstrumentationTest {
                 host.attach()
                 supported.set(SecureMessageBridge.isSupported())
                 if (SecureMessageBridge.isSupported()) {
-                    SecureMessageBridge.attach(webView, Uri.parse(baseOrigin), buildBackend(holder))
+                    // Production used to spell the default HTTPS port explicitly
+                    // while WebMessageListener reports the canonical no-port origin.
+                    // Keep that exact regression case in the end-to-end test.
+                    SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder))
                 }
                 // CI-emulator fix (2026-12): serve the probe page OFFLINE through
                 // the request interceptor so loadUrl() commits a REAL https

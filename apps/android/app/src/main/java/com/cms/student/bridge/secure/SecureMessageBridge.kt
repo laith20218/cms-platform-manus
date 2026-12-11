@@ -63,7 +63,7 @@ class SecureMessageBridge(
         // (1) ORIGIN — exact match against the configured base origin. The
         // allowedOriginRules already scope the injection; this re-check is
         // defense in depth (an origin mismatch is never processed).
-        if (sourceOrigin.toString() != allowedOrigin.toString()) {
+        if (!sameHttpsOrigin(sourceOrigin, allowedOrigin)) {
             replyLater(replyProxy, SecureBridgeProtocol.failure(null, SecureBridgeProtocol.Codes.DENIED_ORIGIN))
             return
         }
@@ -105,6 +105,20 @@ class SecureMessageBridge(
         uiHandler.post {
             runCatching { replyProxy.postMessage(envelope) }
         }
+    }
+
+    /** Web origins omit the default HTTPS port; compare its effective value, not its spelling. */
+    private fun sameHttpsOrigin(left: Uri, right: Uri): Boolean =
+        left.scheme.equals("https", ignoreCase = true)
+            && right.scheme.equals("https", ignoreCase = true)
+            && left.host?.equals(right.host, ignoreCase = true) == true
+            && effectiveHttpsPort(left) == effectiveHttpsPort(right)
+
+    private fun effectiveHttpsPort(uri: Uri): Int? {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        val port = uri.port
+        val effective = if (port == -1) 443 else port
+        return effective.takeIf { it in 1..65535 }
     }
 
     /**
@@ -238,12 +252,13 @@ class SecureMessageBridge(
             if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) {
                 return false
             }
+            val canonicalOrigin = canonicalHttpsOrigin(allowedOrigin) ?: return false
             return try {
                 WebViewCompat.addWebMessageListener(
                     webView,
                     JS_OBJECT_NAME,
-                    setOf(allowedOrigin.toString()),
-                    SecureMessageBridge(allowedOrigin, backend)
+                    setOf(canonicalOrigin.toString()),
+                    SecureMessageBridge(canonicalOrigin, backend)
                 )
                 true
             } catch (_: Exception) {
@@ -257,5 +272,15 @@ class SecureMessageBridge(
         /** True when this WebView provider can host the secure channel (the runtime feature probe). */
         fun isSupported(): Boolean =
             androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)
+
+        /** Canonicalizes an HTTPS URL/origin for WebView's origin-rule syntax. */
+        internal fun canonicalHttpsOrigin(uri: Uri): Uri? {
+            if (!uri.scheme.equals("https", ignoreCase = true)) return null
+            val host = uri.host?.lowercase() ?: return null
+            val port = if (uri.port == -1) 443 else uri.port
+            if (port !in 1..65535) return null
+            val authority = if (port == 443) host else "$host:$port"
+            return Uri.parse("https://$authority")
+        }
     }
 }

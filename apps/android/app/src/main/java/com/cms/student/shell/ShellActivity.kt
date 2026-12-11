@@ -163,7 +163,8 @@ class ShellActivity : AppCompatActivity() {
         if (!uri.scheme.equals(ShellUrlPolicy.SCHEME_HTTPS, ignoreCase = true)) return null
         val host = uri.host?.lowercase() ?: return null
         val port = if (uri.port == -1) ShellUrlPolicy.DEFAULT_HTTPS_PORT else uri.port
-        return android.net.Uri.parse("https://$host:$port")
+        val authority = if (port == ShellUrlPolicy.DEFAULT_HTTPS_PORT) host else "$host:$port"
+        return android.net.Uri.parse("https://$authority")
     }
 
     override fun onDestroy() {
