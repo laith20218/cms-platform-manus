@@ -46,7 +46,19 @@ sealed interface ShellError {
 class WebViewHost(
     private val webView: WebView,
     private val urlPolicy: ShellUrlPolicy,
-    private val onShellError: (ShellError) -> Unit
+    private val onShellError: (ShellError) -> Unit,
+    /**
+     * Optional main-frame URL tracker for the JS bridges. Invoked from
+     * [WebViewClient.onPageStarted] — always on the UI thread — with the URL
+     * the main frame started loading (null never occurs; the value may be any
+     * scheme, the [ShellUrlPolicy] decides). The owning Activity feeds it into
+     * a [BridgeCurrentUrlHolder] so bridge calls on the JavaBridge thread read a
+     * thread-safe snapshot instead of `WebView.getUrl()` (a UI-thread-only API
+     * that used to turn the first `hasNativeShell()` call into a Java
+     * exception). Optional: pass nothing and the shell behaves exactly as
+     * before.
+     */
+    private val onPageUrlChanged: ((String?) -> Unit)? = null
 ) {
 
     fun attach() {
@@ -75,6 +87,15 @@ class WebViewHost(
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 !urlPolicy.isAllowed(request.url.toString())
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                // UI thread: publish the main-frame URL to the (optional) bridge
+                // holder BEFORE any page script can call the bridges. Note this is
+                // a NAVIGATION-POLICY guard only — it does not authenticate the
+                // calling frame (see BridgeCurrentUrlHolder for the threat model).
+                onPageUrlChanged?.invoke(url)
+                super.onPageStarted(view, url, favicon)
+            }
 
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 // Never proceed past a TLS error: fail closed.
