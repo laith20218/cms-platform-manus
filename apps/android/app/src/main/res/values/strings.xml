@@ -139,4 +139,34 @@
     <string name="audio_bookmark_row_synced_fmt">%1$s — %2$s (متزامنة)</string>
     <string name="audio_bookmark_go">انتقال</string>
     <string name="audio_bookmark_remove">حذف</string>
+
+<!-- Offline question-bank (native review over saved, verified packages). -->
+    <string name="bank_title">بنك الأسئلة</string>
+    <string name="bank_sync_answers">مزامنة الإجابات</string>
+    <string name="bank_sync_with_count_fmt">مزامنة الإجابات (%1$d بانتظار المزامنة)</string>
+    <string name="bank_search_hint">بحث في أسئلة الحزمة…</string>
+    <string name="bank_empty_filter">لا توجد أسئلة مطابقة للتصفية.</string>
+    <string name="bank_filter_years">السنة</string>
+    <string name="bank_filter_types">نوع السؤال</string>
+    <string name="bank_filter_difficulty">الصعوبة</string>
+    <string name="bank_filter_tags">التصنيف</string>
+    <string name="bank_filter_all">الكل</string>
+    <string name="bank_filter_all_tags">كل التصنيفات</string>
+    <string name="bank_year_fmt">دورة %1$d</string>
+    <string name="bank_state_accepted">قبل الخادم إجابتك</string>
+    <string name="bank_state_pending_sync">محفوظة محلياً — بانتظار المزامنة</string>
+    <string name="bank_state_empty">لم تُجب بعد</string>
+    <string name="bank_state_favorite_local">مفضلة — محفوظة محلياً</string>
+    <string name="bank_state_favorite_synced">مفضلة — متزامنة</string>
+    <string name="bank_question_unavailable">السؤال غير متوفر في هذه الحزمة.</string>
+    <string name="bank_save_essay">حفظ المسودة</string>
+    <string name="bank_favorite_add">إضافة إلى المفضلة</string>
+    <string name="bank_favorite_remove">إزالة من المفضلة</string>
+    <string name="bank_favorite_pending">مفضلة — بانتظار المزامنة</string>
+    <string name="bank_explanation_show">عرض الشرح</string>
+    <string name="bank_explanation_locked">يُتاح الشرح بعد مزامنة إجابتك وقبولها</string>
+    <string name="bank_explanation_shown">الشرح معروض أعلاه</string>
+    <string name="bank_explanation_none">لا يوجد شرح متاح لهذا السؤال.</string>
+    <string name="bank_explanation_reference_fmt">مرجع: %1$s</string>
+    <string name="bank_catalog_action">بنك الأسئلة</string>
 </resources>

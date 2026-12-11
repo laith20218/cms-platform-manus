@@ -212,6 +212,10 @@ class CmsApplication : Application() {
         // Offline audio players: the saved positions/bookmarks/rates belong to
         // the same logged-out student — never inheritable by the next account.
         runCatching { playbackState.wipeAll() }
+
+// Offline question-bank: the per-student bank state (favorite marks +
+        // accepted-answer acks) dies with the same session — never inheritable.
+        runCatching { bankStateStore.wipeAll() }
     }
 
     /**
@@ -862,6 +866,10 @@ class CmsApplication : Application() {
                 // Offline audio players: playback state joins the same Phase-P
                 // full wipe (the media cache dies in the same seam).
                 runCatching { playbackState.wipeAll() }
+
+// Offline question-bank: the per-student bank state joins the same
+                // Phase-P full wipe (no native session survived to own it).
+                runCatching { bankStateStore.wipeAll() }
             },
             // F5 remediation (audit H3/C1): package downloads join the 10 GiB
             // combined budget — disk-floor + combined-usage pre-gate, the shared
@@ -923,6 +931,25 @@ class CmsApplication : Application() {
     fun networkOnline(): Boolean = networkAvailability()
 
     /**
+     * Offline question-bank — the app-graph seams the native bank consumes:
+     * the per-student bank state store (favorites + accepted-answer acks),
+     * the shared HTTPS offline client (favorites sync + entitlement issue),
+     * and the shared connectivity probe (honest online/offline UI states).
+     */
+    fun bankStateStore(): com.cms.student.bank.OfflineBankStateStore = bankStateStore
+
+    private val bankStateStore by lazy { com.cms.student.bank.OfflineBankStateStore(this) }
+
+    /**
+     * The app-singleton bank repository (favorites + accepted-answer acks live
+     * in its in-process state cache, so the bank and question screens share
+     * one honest view). All heavy work rides its single background executor.
+     */
+    fun bankRepository(): com.cms.student.bank.OfflineBankRepository = bankRepository
+
+    private val bankRepository by lazy { com.cms.student.bank.OfflineBankRepository(this) }
+
+    /**
      * Phase P (containment) — the WebSessionEndApi the shell bridge delegates
      * `notifyWebSessionEnded()` to: the full wipe policy for a dead WEB session
      * (see [OfflinePackageBridgeService.onWebSessionEnded]).
@@ -966,6 +993,13 @@ class AuthenticatedOfflineRuntime internal constructor(
     fun pendingAnswers(packageId: UUID) = coordinator.pendingAnswers(session, packageId)
     fun sync(packageId: UUID, examSessionId: UUID? = null) = coordinator.sync(session, packageId, examSessionId)
     fun refreshStatus(packageId: UUID) = coordinator.refreshStatus(session, packageId)
+
+    /**
+     * The bound student's id ONLY — the session's raw JWT stays private
+     * (D1 unchanged); the offline question-bank consumes this for its
+     * per-student state scoping.
+     */
+    fun studentId(): UUID = session.studentId
 }
 
 /** W3 (UX 2A) — the exam activity's one-shot resolution: runtime + its session binding. */

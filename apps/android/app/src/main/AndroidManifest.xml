@@ -72,5 +72,14 @@
         <activity
             android:name=".media.OfflineCatalogActivity"
             android:exported="false" />
+        <!-- Offline question-bank: the NATIVE browse experience over saved,
+             verified packages — in-app only, FLAG_SECURE (set in code), never
+             exported, and part of the offline section's back stack. -->
+        <activity
+            android:name=".bank.OfflineBankActivity"
+            android:exported="false" />
+        <activity
+            android:name=".bank.OfflineQuestionReviewActivity"
+            android:exported="false" />
     </application>
 </manifest>
