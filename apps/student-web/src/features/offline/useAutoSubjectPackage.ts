@@ -84,7 +84,7 @@ export function useAutoSubjectPackage(subjectId: string | null | undefined): Aut
     void (async () => {
       // Idempotency: an existing usable package for THIS subject means no new
       // download (repeated visits must not redownload an unchanged package).
-      const existing = nativeListOfflinePackages();
+      const existing = await nativeListOfflinePackages();
       if (existing) {
         const now = Date.now();
         const mine = existing.find(
@@ -102,7 +102,7 @@ export function useAutoSubjectPackage(subjectId: string | null | undefined): Aut
 
       markAttempted(subjectId); // record BEFORE the call: one attempt, ever, per subject
       const session = readSession();
-      const code = nativeDownloadOfflinePackage({
+      const code = await nativeDownloadOfflinePackage({
         subjectId,
         accessToken: session?.accessToken,
       });

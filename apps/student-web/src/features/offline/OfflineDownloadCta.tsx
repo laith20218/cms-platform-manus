@@ -98,31 +98,33 @@ export function OfflineDownloadCta(props: OfflineDownloadCtaProps) {
       // the package-build API once; readSession returns null when logged out
       // and the native side answers denied_native_session.
       const session = readSession();
-      const code = nativeDownloadOfflinePackage({
+      void nativeDownloadOfflinePackage({
         subjectId: props.subjectId,
         examId: props.examId,
         title: props.title,
         accessToken: session?.accessToken,
+      }).then((code) => {
+        const copy = nativePackageDownloadToast(code);
+        if (copy.kind === 'error') toast.error(copy.message);
+        else toast.message(copy.message);
       });
-      const copy = nativePackageDownloadToast(code);
-      if (copy.kind === 'error') toast.error(copy.message);
-      else toast.message(copy.message);
       return;
     }
     if (!isNativeCoursesSurfaceActive()) {
       toast.message('تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.');
       return;
     }
-    const code = nativeEnsureCourseEpisodeLocal({
+    void nativeEnsureCourseEpisodeLocal({
       episodeId: props.episodeId,
       courseId: props.courseId,
       subjectId: props.subjectId,
       title: props.title,
       assetType: props.assetType,
+    }).then((code) => {
+      const copy = nativeCourseDownloadToast(code);
+      if (copy.kind === 'error') toast.error(copy.message);
+      else toast.message(copy.message);
     });
-    const copy = nativeCourseDownloadToast(code);
-    if (copy.kind === 'error') toast.error(copy.message);
-    else toast.message(copy.message);
   };
 
   if (variant === 'icon') {
@@ -164,27 +166,29 @@ function SubjectPackageCta(props: { testId: string; subjectId: string; examId?: 
       return;
     }
     const session = readSession();
-    const code = nativeDownloadOfflinePackage({
+    void nativeDownloadOfflinePackage({
       subjectId: props.subjectId,
       examId: props.examId,
       title: props.title,
       accessToken: session?.accessToken,
+    }).then((code) => {
+      const copy = nativePackageDownloadToast(code);
+      if (copy.kind === 'error') toast.error(copy.message);
+      else toast.message(copy.message);
     });
-    const copy = nativePackageDownloadToast(code);
-    if (copy.kind === 'error') toast.error(copy.message);
-    else toast.message(copy.message);
     poke();
   };
 
   const openSaved = (packageId: string) => {
-    const code = nativeOpenOfflineExam(packageId);
-    if (code === null) {
-      toast.error('تعذّر بدء الامتحان دون اتصال — أعد المحاولة.');
-      return;
-    }
-    if (code === 'opening') return;
-    const message = nativePackageDenyMessage(code);
-    if (message) toast.error(message);
+    void nativeOpenOfflineExam(packageId).then((code) => {
+      if (code === null) {
+        toast.error('تعذّر بدء الامتحان دون اتصال — أعد المحاولة.');
+        return;
+      }
+      if (code === 'opening') return;
+      const message = nativePackageDenyMessage(code);
+      if (message) toast.error(message);
+    });
   };
 
   // Older shell: keep the established toast-only contract.

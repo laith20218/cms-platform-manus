@@ -56,15 +56,15 @@ describe('native media cache helpers (Batch 4)', () => {
     vi.useRealTimers();
   });
 
-  it('stays inactive in a plain browser — no shell, no cache bridge, null everywhere', () => {
+  it('stays inactive in a plain browser — no shell, no cache bridge, null everywhere', async () => {
     expect(hasNativeShell()).toBe(false);
     expect(isNativeMediaCacheActive()).toBe(false);
-    expect(nativeEnsureLocal(CONTENT_ID, 'pdf', { title: 'x' })).toBeNull();
-    expect(nativeOpenLocal(CONTENT_ID)).toBeNull();
-    expect(nativeCacheStatus(CONTENT_ID)).toBeNull();
+    expect(await nativeEnsureLocal(CONTENT_ID, 'pdf', { title: 'x' })).toBeNull();
+    expect(await nativeOpenLocal(CONTENT_ID)).toBeNull();
+    expect(await nativeCacheStatus(CONTENT_ID)).toBeNull();
   });
 
-  it('is active only when the shell exposes the Batch-4 cache methods', () => {
+  it('is active only when the shell exposes the Batch-4 cache methods', async () => {
     installBatchThreeBridge();
     expect(hasNativeShell()).toBe(true);
     expect(isNativeMediaCacheActive()).toBe(false);
@@ -73,7 +73,7 @@ describe('native media cache helpers (Batch 4)', () => {
     expect(isNativeMediaCacheActive()).toBe(true);
   });
 
-  it('treats a throwing bridge as absent (fail closed, never propagate)', () => {
+  it('treats a throwing bridge as absent (fail closed, never propagate)', async () => {
     installFullBridge({
       hasNativeShell: () => {
         throw new Error('bridge unavailable');
@@ -86,11 +86,11 @@ describe('native media cache helpers (Batch 4)', () => {
       },
     });
     expect(isNativeMediaCacheActive()).toBe(false);
-    expect(nativeEnsureLocal(CONTENT_ID, 'pdf')).toBeNull();
-    expect(nativeCacheStatus(CONTENT_ID)).toBeNull();
+    expect(await nativeEnsureLocal(CONTENT_ID, 'pdf')).toBeNull();
+    expect(await nativeCacheStatus(CONTENT_ID)).toBeNull();
   });
 
-  it('maps viewer kinds onto native cache types and refuses youtube rows', () => {
+  it('maps viewer kinds onto native cache types and refuses youtube rows', async () => {
     expect(nativeCacheTypeFor('pdf')).toBe('pdf');
     expect(nativeCacheTypeFor('txt')).toBe('txt');
     expect(nativeCacheTypeFor('text')).toBe('txt');
@@ -104,36 +104,36 @@ describe('native media cache helpers (Batch 4)', () => {
     expect(nativeCacheTypeFor('pdf', 'dQw4w9WgXcQ')).toBe('pdf');
   });
 
-  it('passes trimmed args and JSON hints into ensureLocal and returns the native code', () => {
+  it('passes trimmed args and JSON hints into ensureLocal and returns the native code', async () => {
     const ensureLocal = vi.fn(() => 'started');
     installFullBridge({ ensureLocal });
-    const code = nativeEnsureLocal(`  ${CONTENT_ID} `, 'pdf', { title: 'الدرس الأول' });
+    const code = await nativeEnsureLocal(`  ${CONTENT_ID} `, 'pdf', { title: 'الدرس الأول' });
     expect(code).toBe('started');
     expect(ensureLocal).toHaveBeenCalledWith(CONTENT_ID, 'pdf', JSON.stringify({ title: 'الدرس الأول' }));
   });
 
-  it('omits the hints payload entirely when there is nothing to hint', () => {
+  it('omits the hints payload entirely when there is nothing to hint', async () => {
     const ensureLocal = vi.fn(() => 'ready');
     installFullBridge({ ensureLocal });
-    expect(nativeEnsureLocal(CONTENT_ID, 'audio')).toBe('ready');
+    expect(await nativeEnsureLocal(CONTENT_ID, 'audio')).toBe('ready');
     expect(ensureLocal).toHaveBeenCalledWith(CONTENT_ID, 'audio', undefined);
   });
 
-  it('returns null for blank or oversized ids instead of calling the bridge', () => {
+  it('returns null for blank or oversized ids instead of calling the bridge', async () => {
     const ensureLocal = vi.fn(() => 'ready');
     installFullBridge({ ensureLocal });
-    expect(nativeEnsureLocal('', 'pdf')).toBeNull();
-    expect(nativeEnsureLocal('x'.repeat(300), 'pdf')).toBeNull();
+    expect(await nativeEnsureLocal('', 'pdf')).toBeNull();
+    expect(await nativeEnsureLocal('x'.repeat(300), 'pdf')).toBeNull();
     expect(ensureLocal).not.toHaveBeenCalled();
   });
 
-  it('openLocal and cacheStatus return the native codes', () => {
+  it('openLocal and cacheStatus return the native codes', async () => {
     installFullBridge({ openLocal: () => 'denied_stale', cacheStatus: () => 'downloading:42' });
-    expect(nativeOpenLocal(CONTENT_ID)).toBe('denied_stale');
-    expect(nativeCacheStatus(CONTENT_ID)).toBe('downloading:42');
+    expect(await nativeOpenLocal(CONTENT_ID)).toBe('denied_stale');
+    expect(await nativeCacheStatus(CONTENT_ID)).toBe('downloading:42');
   });
 
-  it('extracts the percent out of a downloading status', () => {
+  it('extracts the percent out of a downloading status', async () => {
     expect(nativeCachePercent('downloading:42')).toBe(42);
     expect(nativeCachePercent('downloading:0')).toBe(0);
     expect(nativeCachePercent('downloading:100')).toBe(100);
@@ -142,7 +142,7 @@ describe('native media cache helpers (Batch 4)', () => {
     expect(nativeCachePercent('downloading:')).toBeNull();
   });
 
-  it('maps every deny code to an Arabic message and stays silent for invalid_args', () => {
+  it('maps every deny code to an Arabic message and stays silent for invalid_args', async () => {
     expect(nativeCacheDenyMessage('denied_native_session')).toContain('وضع بدون إنترنت');
     expect(nativeCacheDenyMessage('denied_auth')).toContain('حسابك');
     // Offline follow-up: honest not-downloaded wording (file variant).

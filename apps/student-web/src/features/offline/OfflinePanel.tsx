@@ -153,7 +153,9 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // One refresh sweep covers every active surface (the panel refresh button
-  // is the manual progress check — no polling loops in W1).
+  // is the manual progress check — no polling loops in W1). The transports
+  // are dual-mode: legacy shells answer synchronously, the new APK's secure
+  // channel crosses asynchronously — the sweep awaits all four together.
   const refresh = useCallback(() => {
     if (!anySurfaceActive) {
       setItems(null);
@@ -163,17 +165,21 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
       return;
     }
     setLoading(true);
-    // The bridge is synchronous — a microtask keeps the spinner honest for
-    // slow JNI round-trips without blocking paint.
-    window.setTimeout(() => {
-      setItems(catalogActive ? nativeListCached() : null);
-      setPackages(packagesActive ? nativeListOfflinePackages() : null);
-      setCourses(coursesActive ? nativeListOfflineCourseEpisodes() : null);
-      // Offline follow-up (req. 17): admin-revocation notices ride the same
-      // refresh — the shell reports what it already deleted (package + answers).
-      setAdminRevocations(nativeAdminRevocationNotices());
+    void (async () => {
+      const [items, packages, courses, revocations] = await Promise.all([
+        catalogActive ? nativeListCached() : Promise.resolve(null),
+        packagesActive ? nativeListOfflinePackages() : Promise.resolve(null),
+        coursesActive ? nativeListOfflineCourseEpisodes() : Promise.resolve(null),
+        // Offline follow-up (req. 17): admin-revocation notices ride the same
+        // refresh — the shell reports what it already deleted (package + answers).
+        packagesActive ? nativeAdminRevocationNotices() : Promise.resolve(null),
+      ]);
+      setItems(items);
+      setPackages(packages);
+      setCourses(courses);
+      setAdminRevocations(revocations);
       setLoading(false);
-    }, 0);
+    })();
   }, [anySurfaceActive, catalogActive, packagesActive, coursesActive]);
 
   useEffect(() => {
@@ -201,8 +207,7 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
   if (!open) return null;
 
   const handleRemoveMedia = (contentId: string) => {
-    nativeRemoveCached(contentId);
-    refresh();
+    void nativeRemoveCached(contentId).then(() => refresh());
   };
 
   // W2 (revocation-confirm, Owner decision B): removing a package whose record
@@ -215,15 +220,16 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
       setRemovalCandidate(row);
       return;
     }
-    const code = nativeRemoveOfflinePackage(row.packageId);
-    if (code && code !== 'removed') {
+    void nativeRemoveOfflinePackage(row.packageId).then((code) => {
       // Honest failure surfacing (e.g. confirm_required on a stale row whose
       // answers appeared after the last refresh): the refresh re-reads the
       // truthful state, the retry then opens the dialog.
-      const message = nativePackageDenyMessage(code);
-      if (message) toast.error(message);
-    }
-    refresh();
+      if (code && code !== 'removed') {
+        const message = nativePackageDenyMessage(code);
+        if (message) toast.error(message);
+      }
+      refresh();
+    });
   };
 
   // The destructive confirm: ONLY this path deletes a record with unsynced
@@ -233,28 +239,31 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
     const row = removalCandidate;
     if (!row) return;
     setRemovalCandidate(null);
-    const code = nativeRemoveOfflinePackageConfirmed(row.packageId);
-    if (code !== 'removed') {
-      const message = code ? nativePackageDenyMessage(code) : null;
-      toast.error(message ?? 'تعذّر حذف الحزمة — أعد المحاولة.');
-    }
-    refresh();
+    void nativeRemoveOfflinePackageConfirmed(row.packageId).then((code) => {
+      // A non-'removed' answer is surfaced honestly — never a success claim —
+      // and the refresh re-reads the list either way.
+      if (code !== 'removed') {
+        const message = code ? nativePackageDenyMessage(code) : null;
+        toast.error(message ?? 'تعذّر حذف الحزمة — أعد المحاولة.');
+      }
+      refresh();
+    });
   };
 
   const handleRemoveCourseEpisode = (episodeId: string) => {
-    nativeRemoveOfflineCourseEpisode(episodeId);
-    refresh();
+    void nativeRemoveOfflineCourseEpisode(episodeId).then(() => refresh());
   };
 
   // W5b-ii: 'opening' means the native player launched (its own Arabic denial
   // screens cover what happens inside). Anything else the bridge answered is
   // surfaced honestly instead of dying as a silent click.
   const handleOpenCourseEpisode = (episodeId: string) => {
-    const code = nativeOpenOfflineCourseEpisode(episodeId);
-    if (code && code !== 'opening') {
-      const message = nativeCourseDenyMessage(code);
-      if (message) toast.error(message);
-    }
+    void nativeOpenOfflineCourseEpisode(episodeId).then((code) => {
+      if (code && code !== 'opening') {
+        const message = nativeCourseDenyMessage(code);
+        if (message) toast.error(message);
+      }
+    });
   };
 
   // W2 (review finding H4): the packages surface mirrors the course-episode
@@ -263,11 +272,12 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
   // revoked record answers 'revoked' and never launches) is surfaced honestly
   // instead of dying as a silent click.
   const handleOpenPackage = (packageId: string) => {
-    const code = nativeOpenOfflineExam(packageId);
-    if (code && code !== 'opening') {
-      const message = nativePackageDenyMessage(code);
-      if (message) toast.error(message);
-    }
+    void nativeOpenOfflineExam(packageId).then((code) => {
+      if (code && code !== 'opening') {
+        const message = nativePackageDenyMessage(code);
+        if (message) toast.error(message);
+      }
+    });
   };
 
   // Arrow keys move between the three tabs (click + aria-selected carry the
@@ -366,64 +376,9 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
             surface. Older shells (no summary surface) keep the honest
             media-only fallback: never a fake total. */}
         {(() => {
-          const summary: NativeStorageSummary | null = nativeStorageSummary();
-          if (!summary || summary.capBytes <= 0) {
-            // Older shell (no summary surface): keep the previous honest
-            // media-only meter so the panel never shows a fake total.
-            if (!(tab === 'media' && catalogActive && items && items.length > 0)) return null;
-            return (
-              <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
-                <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
-                  <span>مساحة التخزين دون اتصال (ملفات المكتبة)</span>
-                  <span dir="rtl" data-testid="offline-panel-meter-value">
-                    {formatBytes(totalCachedBytes(items))} من {formatBytes(NATIVE_MEDIA_CACHE_MAX_BYTES)}
-                  </span>
-                </div>
-                <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden">
-                  <div
-                    className="h-full rounded-full"
-                    style={{
-                      width: `${Math.min(100, Math.max(1, (totalCachedBytes(items) / NATIVE_MEDIA_CACHE_MAX_BYTES) * 100))}%`,
-                      background: 'var(--grad-primary)',
-                    }}
-                  />
-                </div>
-              </div>
-            );
-          }
-          const used = summary.mediaBytes + summary.episodeBytes + summary.packageBytes;
-          const ratio = Math.min(100, (used / summary.capBytes) * 100);
-          return (
-            <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
-              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
-                <span>مساحة التخزين دون اتصال (مشتركة لكل المحتوى)</span>
-                <span dir="rtl" data-testid="offline-panel-meter-value">
-                  {formatBytes(used)} من {formatBytes(summary.capBytes)}
-                </span>
-              </div>
-              <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(ratio)}>
-                <div
-                  className="h-full rounded-full"
-                  style={{ width: `${Math.max(1, ratio)}%`, background: ratio >= 95 ? 'var(--c-danger-500)' : 'var(--grad-primary)' }}
-                />
-              </div>
-              {/* Per-type breakdown — truthful bytes by content type. */}
-              <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
-                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
-                  <p className="text-[10px] text-[var(--c-text-faint)]">ملفات</p>
-                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-media">{formatBytes(summary.mediaBytes)}</p>
-                </div>
-                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
-                  <p className="text-[10px] text-[var(--c-text-faint)]">حزم الأسئلة</p>
-                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-packages">{formatBytes(summary.packageBytes)}</p>
-                </div>
-                <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
-                  <p className="text-[10px] text-[var(--c-text-faint)]">حلقات الكورسات</p>
-                  <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-episodes">{formatBytes(summary.episodeBytes)}</p>
-                </div>
-              </div>
-            </div>
-          );
+          // The summary crosses the dual transport (async in the new APK):
+          // the meter renders from state, resolved once per panel open.
+          return <OfflineStorageMeter tab={tab} catalogActive={catalogActive} items={items} />;
         })()}
 
         {/* Segmented tab control — media is the DEFAULT tab (existing suite parity) */}
@@ -585,26 +540,27 @@ function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflin
 
   const requestPackage = (subject: MySubjectEntry) => {
     const token = readSession()?.accessToken;
-    const code = nativeDownloadOfflinePackage({ subjectId: subject.id, accessToken: token, title: subject.nameAr });
-    if (code === 'queued' || code === 'started' || code === 'downloading') {
-      setStates((current) => ({ ...current, [subject.id]: { phase: 'downloading' } }));
-      toast.message(code === 'downloading' ? 'الحزمة قيد التنزيل بالفعل؛ لم يبدأ تنزيل مكرر.' : `بدأ تنزيل حزمة «${subject.nameAr}».`);
-      return;
-    }
-    if (code === 'ready') {
-      setStates((current) => {
-        const next = { ...current };
-        delete next[subject.id];
-        return next;
-      });
-      toast.success(`حزمة «${subject.nameAr}» محفوظة بالفعل.`);
-      onRefresh();
-      return;
-    }
-    const message = code ? nativePackageDenyMessage(code) : null;
-    const errorMessage = message ?? 'تعذّر تنزيل الحزمة. تحقّق من الاتصال ثم أعد المحاولة.';
-    setStates((current) => ({ ...current, [subject.id]: { phase: 'error', message: errorMessage } }));
-    toast.error(errorMessage);
+    void nativeDownloadOfflinePackage({ subjectId: subject.id, accessToken: token, title: subject.nameAr }).then((code) => {
+      if (code === 'queued' || code === 'started' || code === 'downloading') {
+        setStates((current) => ({ ...current, [subject.id]: { phase: 'downloading' } }));
+        toast.message(code === 'downloading' ? 'الحزمة قيد التنزيل بالفعل؛ لم يبدأ تنزيل مكرر.' : `بدأ تنزيل حزمة «${subject.nameAr}».`);
+        return;
+      }
+      if (code === 'ready') {
+        setStates((current) => {
+          const next = { ...current };
+          delete next[subject.id];
+          return next;
+        });
+        toast.success(`حزمة «${subject.nameAr}» محفوظة بالفعل.`);
+        onRefresh();
+        return;
+      }
+      const message = code ? nativePackageDenyMessage(code) : null;
+      const errorMessage = message ?? 'تعذّر تنزيل الحزمة. تحقّق من الاتصال ثم أعد المحاولة.';
+      setStates((current) => ({ ...current, [subject.id]: { phase: 'error', message: errorMessage } }));
+      toast.error(errorMessage);
+    });
   };
 
   return (
@@ -924,5 +880,83 @@ function OfflineCourseEpisodesList({ episodes, loading, surfaceActive, shellPres
         );
       })}
     </ul>
+  );
+}
+
+/**
+ * Offline follow-up (Owner decision, req. 25) — the TRUTHFUL shared storage
+ * meter. The summary crosses the dual transport (asynchronous in the new APK),
+ * so it renders from state: null until the round-trip answers, then the
+ * per-type breakdown (media + episodes + packages) against the SHARED 10 GiB
+ * cap. Older shells (no summary surface) keep the honest media-only fallback —
+ * never a fake total.
+ */
+function OfflineStorageMeter({ tab, catalogActive, items }: { tab: OfflineTab; catalogActive: boolean; items: NativeCachedItem[] | null }) {
+  const [summary, setSummary] = useState<NativeStorageSummary | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void nativeStorageSummary().then((value) => {
+      if (!cancelled) setSummary(value);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  if (!summary || summary.capBytes <= 0) {
+    // Older shell (no summary surface): keep the previous honest
+    // media-only meter so the panel never shows a fake total.
+    if (!(tab === 'media' && catalogActive && items && items.length > 0)) return null;
+    return (
+      <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
+        <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
+          <span>مساحة التخزين دون اتصال (ملفات المكتبة)</span>
+          <span dir="rtl" data-testid="offline-panel-meter-value">
+            {formatBytes(totalCachedBytes(items))} من {formatBytes(NATIVE_MEDIA_CACHE_MAX_BYTES)}
+          </span>
+        </div>
+        <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden">
+          <div
+            className="h-full rounded-full"
+            style={{
+              width: `${Math.min(100, Math.max(1, (totalCachedBytes(items) / NATIVE_MEDIA_CACHE_MAX_BYTES) * 100))}%`,
+              background: 'var(--grad-primary)',
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
+  const used = summary.mediaBytes + summary.episodeBytes + summary.packageBytes;
+  const ratio = Math.min(100, (used / summary.capBytes) * 100);
+  return (
+    <div className="px-5 py-3 border-b border-[var(--c-border)]" data-testid="offline-panel-meter">
+      <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--c-text-muted)]">
+        <span>مساحة التخزين دون اتصال (مشتركة لكل المحتوى)</span>
+        <span dir="rtl" data-testid="offline-panel-meter-value">
+          {formatBytes(used)} من {formatBytes(summary.capBytes)}
+        </span>
+      </div>
+      <div className="mt-1.5 h-1.5 w-full rounded-full bg-[var(--c-border)] overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(ratio)}>
+        <div
+          className="h-full rounded-full"
+          style={{ width: `${Math.max(1, ratio)}%`, background: ratio >= 95 ? 'var(--c-danger-500)' : 'var(--grad-primary)' }}
+        />
+      </div>
+      {/* Per-type breakdown — truthful bytes by content type. */}
+      <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
+        <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+          <p className="text-[10px] text-[var(--c-text-faint)]">ملفات</p>
+          <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-media">{formatBytes(summary.mediaBytes)}</p>
+        </div>
+        <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+          <p className="text-[10px] text-[var(--c-text-faint)]">حزم الأسئلة</p>
+          <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-packages">{formatBytes(summary.packageBytes)}</p>
+        </div>
+        <div className="rounded-lg bg-[var(--c-bg-hover)] px-1 py-1.5">
+          <p className="text-[10px] text-[var(--c-text-faint)]">حلقات الكورسات</p>
+          <p className="text-[11px] font-bold text-[var(--c-text-soft)]" data-testid="offline-panel-meter-episodes">{formatBytes(summary.episodeBytes)}</p>
+        </div>
+      </div>
+    </div>
   );
 }

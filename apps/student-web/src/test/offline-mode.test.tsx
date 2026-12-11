@@ -67,8 +67,8 @@ describe('offline catalog helpers (native-cache.ts)', () => {
   it('stays inactive in a plain browser — no catalog, no rows, no deletes', async () => {
     const { isNativeCatalogActive, nativeListCached, nativeRemoveCached } = await import('@/utils/native-cache');
     expect(isNativeCatalogActive()).toBe(false);
-    expect(nativeListCached()).toBeNull();
-    expect(nativeRemoveCached(CONTENT_A)).toBeNull();
+    expect(await nativeListCached()).toBeNull();
+    expect(await nativeRemoveCached(CONTENT_A)).toBeNull();
   });
 
   it('is active with the Batch-4 bridge and parses safe metadata rows', async () => {
@@ -81,7 +81,7 @@ describe('offline catalog helpers (native-cache.ts)', () => {
     });
     const { isNativeCatalogActive, nativeListCached } = await import('@/utils/native-cache');
     expect(isNativeCatalogActive()).toBe(true);
-    const rows = nativeListCached();
+    const rows = await nativeListCached();
     expect(rows).not.toBeNull();
     expect(rows!).toHaveLength(2);
     expect(rows![0]).toMatchObject({ contentId: CONTENT_A, type: 'pdf', title: 'محاضرة القلب', bytes: 2048 });
@@ -99,17 +99,17 @@ describe('offline catalog helpers (native-cache.ts)', () => {
         ]),
     });
     const { nativeListCached } = await import('@/utils/native-cache');
-    expect(nativeListCached()).toEqual([expect.objectContaining({ contentId: CONTENT_B, type: 'html' })]);
+    expect(await nativeListCached()).toEqual([expect.objectContaining({ contentId: CONTENT_B, type: 'html' })]);
 
     installFullBridge({ listCached: () => '{not-json' });
-    expect((await import('@/utils/native-cache')).nativeListCached()).toBeNull();
+    expect(await (await import('@/utils/native-cache')).nativeListCached()).toBeNull();
   });
 
   it('removeCached passes the trimmed id and returns the native code', async () => {
     const removeSpy = vi.fn(() => 'removed');
     installFullBridge({ removeCached: removeSpy });
     const { nativeRemoveCached } = await import('@/utils/native-cache');
-    expect(nativeRemoveCached(`  ${CONTENT_A}  `)).toBe('removed');
+    expect(await nativeRemoveCached(`  ${CONTENT_A}  `)).toBe('removed');
     expect(removeSpy).toHaveBeenCalledWith(CONTENT_A);
   });
 
@@ -119,8 +119,8 @@ describe('offline catalog helpers (native-cache.ts)', () => {
       removeCached: () => { throw new Error('boom'); },
     });
     const { nativeListCached, nativeRemoveCached } = await import('@/utils/native-cache');
-    expect(nativeListCached()).toBeNull();
-    expect(nativeRemoveCached(CONTENT_A)).toBeNull();
+    expect(await nativeListCached()).toBeNull();
+    expect(await nativeRemoveCached(CONTENT_A)).toBeNull();
   });
 });
 
@@ -229,7 +229,7 @@ function renderNavbar(): ReturnType<typeof render> {
 }
 
 describe('Navbar — «وضع بدون إنترنت» control', () => {
-  it('renders the offline control beside the bell (aria + testid)', () => {
+  it('renders the offline control beside the bell (aria + testid)', async () => {
     renderNavbar();
     const offlineButton = screen.getByTestId('navbar-offline-mode');
     const bell = screen.getByTestId('navbar-bell');

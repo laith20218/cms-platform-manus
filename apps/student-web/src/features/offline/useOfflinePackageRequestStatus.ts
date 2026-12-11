@@ -42,13 +42,17 @@ export function useOfflineSubjectPackageStatus(subjectId: string | undefined) {
   const aliveRef = useRef(true);
   const timerRef = useRef<number | null>(null);
 
-  const refresh = useCallback((): OfflineSubjectPackageState => {
+  const refresh = useCallback(async (): Promise<OfflineSubjectPackageState> => {
     if (!subjectId) return { kind: 'browser' };
-    const rows = nativeListOfflinePackages();
-    const status = nativeOfflinePackageRequestStatus({
-      subjectId,
-      accessToken: readSession()?.accessToken,
-    });
+    // Dual transport: legacy shells resolve instantly; the new APK's secure
+    // channel answers asynchronously (bounded by the bridge client's timeout).
+    const [rows, status] = await Promise.all([
+      nativeListOfflinePackages(),
+      nativeOfflinePackageRequestStatus({
+        subjectId,
+        accessToken: readSession()?.accessToken,
+      }),
+    ]);
     if (status === 'unsupported') return { kind: 'unsupported' };
     const row = rows?.find((item) => item.subjectIds.includes(subjectId));
     // An in-flight download wins the display: the store may still hold the OLD
@@ -81,12 +85,13 @@ export function useOfflineSubjectPackageStatus(subjectId: string | undefined) {
   useEffect(() => {
     aliveRef.current = true;
     const tick = () => {
-      if (!aliveRef.current) return;
-      const next = refresh();
-      setState(next);
-      if (next.kind === 'downloading') {
-        timerRef.current = window.setTimeout(tick, POLL_INTERVAL_MS);
-      }
+      void refresh().then((next) => {
+        if (!aliveRef.current) return;
+        setState(next);
+        if (next.kind === 'downloading') {
+          timerRef.current = window.setTimeout(tick, POLL_INTERVAL_MS);
+        }
+      });
     };
     tick();
     return () => {
@@ -100,16 +105,18 @@ export function useOfflineSubjectPackageStatus(subjectId: string | undefined) {
 
   /** Forces an immediate refresh (after a start/open/retry action). */
   const poke = useCallback(() => {
-    const next = refresh();
-    setState(next);
-    if (next.kind === 'downloading' && timerRef.current === null) {
-      const tick = () => {
-        const again = refresh();
-        setState(again);
-        timerRef.current = again.kind === 'downloading' ? window.setTimeout(tick, POLL_INTERVAL_MS) : null;
-      };
-      timerRef.current = window.setTimeout(tick, POLL_INTERVAL_MS);
-    }
+    void refresh().then((next) => {
+      setState(next);
+      if (next.kind === 'downloading' && timerRef.current === null) {
+        const tick = () => {
+          void refresh().then((again) => {
+            setState(again);
+            timerRef.current = again.kind === 'downloading' ? window.setTimeout(tick, POLL_INTERVAL_MS) : null;
+          });
+        };
+        timerRef.current = window.setTimeout(tick, POLL_INTERVAL_MS);
+      }
+    });
   }, [refresh]);
 
   return { state, poke, supported: isNativePackageRequestStatusActive() };
