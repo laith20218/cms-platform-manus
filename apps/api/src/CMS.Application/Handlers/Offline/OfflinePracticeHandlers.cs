@@ -111,13 +111,17 @@ public sealed class OfflinePracticeHandlers :
             .FirstOrDefaultAsync(s => s.Id == req.SubjectId, ct)
             ?? throw new NotFoundException("Subject", req.SubjectId);
 
-        // The PRACTICE-eligible bank of the subject — the exact online surface
-        // (PracticeEligibleQuestions parity: Published, practice usage).
+        // The PRACTICE-eligible bank of the subject — keep in parity with
+        // PracticeHandlers.PracticeEligibleQuestions: published, not deleted,
+        // and usable in Practice|Both (never exam-only).
         var questions = await _db.Questions.AsNoTracking()
             .Include(q => q.Options)
             .Include(q => q.Images)
             .Include(q => q.Lecture)
-            .Where(q => q.SubjectId == req.SubjectId && q.Status == ContentStatus.Published)
+            .Where(q => q.SubjectId == req.SubjectId
+                && q.Status == ContentStatus.Published
+                && q.DeletedAt == null
+                && (q.QuestionUsage == QuestionUsage.Practice || q.QuestionUsage == QuestionUsage.Both))
             .OrderBy(q => q.CreatedAt)
             .ToListAsync(ct);
         if (questions.Count == 0)
@@ -364,7 +368,11 @@ public sealed class OfflinePracticeHandlers :
             if (!membershipOk && packageQuestionIds.Count == 0)
             {
                 membershipOk = await _db.Questions.AsNoTracking()
-                    .AnyAsync(q => q.Id == answer.QuestionId && q.SubjectId == manifestSubject && q.Status == ContentStatus.Published, ct);
+                    .AnyAsync(q => q.Id == answer.QuestionId
+                        && q.SubjectId == manifestSubject
+                        && q.Status == ContentStatus.Published
+                        && q.DeletedAt == null
+                        && (q.QuestionUsage == QuestionUsage.Practice || q.QuestionUsage == QuestionUsage.Both), ct);
             }
             if (!membershipOk)
             {
@@ -378,6 +386,11 @@ public sealed class OfflinePracticeHandlers :
             if (question is null)
             {
                 results.Add(new OfflinePracticeAnswerResultDto(answer.QuestionId, false, null, "السؤال لم يعد متاحاً"));
+                continue;
+            }
+            if (!IsPracticeEligible(question, manifestSubject))
+            {
+                results.Add(new OfflinePracticeAnswerResultDto(answer.QuestionId, false, null, "لم يعد السؤال مؤهلاً للتدريب؛ لم تُقبل الإجابة"));
                 continue;
             }
 
@@ -453,6 +466,12 @@ public sealed class OfflinePracticeHandlers :
 
     private static OfflinePracticeAnswerResultDto VerdictFor(OfflinePracticeAnswerDto duplicate, OfflinePracticeAnswerDto authoritative, List<OfflinePracticeAnswerResultDto> _) =>
         new OfflinePracticeAnswerResultDto(duplicate.QuestionId, false, null, "تجاهلتُ هذه النسخة المكررة من إجابة السؤال (اعتُمدت النسخة الأحدث)");
+
+    private static bool IsPracticeEligible(Question question, Guid subjectId) =>
+        question.SubjectId == subjectId
+        && question.Status == ContentStatus.Published
+        && question.DeletedAt is null
+        && (question.QuestionUsage == QuestionUsage.Practice || question.QuestionUsage == QuestionUsage.Both);
 
     /// <summary>The manifest subject of a package record (practice packages are single-subject by construction).</summary>
     private static Guid ManifestSubjectOf(OfflinePackageRecord package)

@@ -218,6 +218,46 @@ public sealed class OfflinePracticePackageContentTests
     }
 
     [Fact]
+    public async Task PracticePayload_ExcludesSoftDeletedAndExamOnlyQuestions()
+    {
+        var adminId = Guid.NewGuid();
+        var subject = Subject.Create(Guid.NewGuid(), "مادة أهلية التدريب", $"eligibility-{Guid.NewGuid():N}", "Eligibility");
+        var practiceId = Guid.Empty;
+        var bothId = Guid.Empty;
+        var root = await DownloadAndParseAsync(async (db, s, _) =>
+        {
+            Question MakeQuestion(string text)
+            {
+                var question = Question.Create(text, QuestionType.Mcq, s.Id, null, Difficulty.Easy, new List<string>(), adminId);
+                question.AddOption("أ", true);
+                question.AddOption("ب", false);
+                question.UpdateExplanation("شرح");
+                question.Publish();
+                return question;
+            }
+
+            var practice = MakeQuestion("تدريب فقط");
+            typeof(Question).GetProperty("QuestionUsage")!.SetValue(practice, QuestionUsage.Practice);
+            practiceId = practice.Id;
+
+            var both = MakeQuestion("تدريب واختبار");
+            bothId = both.Id;
+
+            var examOnly = MakeQuestion("اختبار رسمي فقط");
+            typeof(Question).GetProperty("QuestionUsage")!.SetValue(examOnly, QuestionUsage.Exam);
+
+            var deleted = MakeQuestion("سؤال محذوف");
+            deleted.SoftDelete(adminId);
+
+            db.Questions.AddRange(practice, both, examOnly, deleted);
+        }, subject);
+
+        var packagedIds = root.GetProperty("questions").EnumerateArray()
+            .Select(question => Guid.Parse(question.GetProperty("id").GetString()!));
+        packagedIds.Should().BeEquivalentTo(new[] { practiceId, bothId });
+    }
+
+    [Fact]
     public async Task NoAnchorExam_RejectsHonest_NoInventedAnchor()
     {
         // A subject with questions but NO published exam — online categorized

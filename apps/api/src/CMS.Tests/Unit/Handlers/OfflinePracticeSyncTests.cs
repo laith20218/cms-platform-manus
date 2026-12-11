@@ -151,6 +151,32 @@ public sealed class OfflinePracticeSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task Sync_RejectsQuestionsThatAreNoLongerPracticeEligible()
+    {
+        var questions = _db.Questions
+            .Where(question => question.SubjectId == _subject.Id && question.Status == ContentStatus.Published)
+            .Take(2)
+            .ToList();
+        questions.Should().HaveCount(2);
+
+        typeof(Question).GetProperty("QuestionUsage")!.SetValue(questions[0], QuestionUsage.Exam);
+        questions[1].SoftDelete(_admin.Id);
+        var answers = questions.Select((question, index) => new OfflinePracticeAnswerDto(
+            question.Id,
+            question.Options.Single(option => option.IsCorrect).Id.ToString(),
+            DateTime.UtcNow.AddMinutes(-1),
+            10,
+            $"ineligible:{index}")).ToList();
+
+        var result = await _handler.Handle(new SyncOfflinePracticeCommand(_student.Id, _packageId, answers), CancellationToken.None);
+
+        result.Accepted.Should().Be(0);
+        result.Rejected.Should().Be(2);
+        result.Results.Should().OnlyContain(answer => !answer.Accepted && answer.Reason!.Contains("مؤهلاً للتدريب"));
+        _db.PracticeAnswers.Should().BeEmpty("questions removed from the live practice bank must not sync from stale packages");
+    }
+
+    [Fact]
     public async Task Sync_IsIdempotent_ResyncSameAnswers_WritesNothingNew()
     {
         var question = _db.Questions.First(q => q.SubjectId == _subject.Id);
