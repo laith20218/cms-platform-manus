@@ -48,6 +48,10 @@ class WebViewHost(
     private val urlPolicy: ShellUrlPolicy,
     private val onShellError: (ShellError) -> Unit
 ) {
+    private val urlSnapshot = WebViewUrlSnapshot()
+
+    /** Safe to read from @JavascriptInterface worker threads; never accesses WebView. */
+    fun currentUrlSnapshot(): String? = urlSnapshot.current()
 
     fun attach() {
         webView.settings.apply {
@@ -69,6 +73,18 @@ class WebViewHost(
         // Default chrome client so JS alert()/confirm() dialogs still render.
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                urlSnapshot.publish(url)
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                urlSnapshot.publish(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                urlSnapshot.publish(url)
+            }
 
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
                 !urlPolicy.isAllowed(url)
@@ -130,6 +146,7 @@ class WebViewHost(
             onShellError(ShellError.InvalidConfiguration)
             return
         }
+        urlSnapshot.publish(home)
         webView.loadUrl(home)
     }
 

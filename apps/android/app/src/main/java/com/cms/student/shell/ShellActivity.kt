@@ -68,7 +68,7 @@ class ShellActivity : AppCompatActivity() {
         host.attachJsBridge(
             CmsJsBridge(
                 urlPolicy = urlPolicy,
-                currentUrl = { webView.url },
+                currentUrl = host::currentUrlSnapshot,
                 installationId = {
                     (application as CmsApplication).installationIdProvider().installationId()
                 },
