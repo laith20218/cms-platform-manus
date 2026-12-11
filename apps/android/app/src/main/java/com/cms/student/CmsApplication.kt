@@ -209,6 +209,13 @@ class CmsApplication : Application() {
         // Offline completion follow-up (Owner decision 10): the watermark identity
         // belongs to the logged-out student — never inheritable by the next account.
         runCatching { studentIdentityStore.clear() }
+        // Offline audio players: the saved positions/bookmarks/rates belong to
+        // the same logged-out student — never inheritable by the next account.
+        runCatching { playbackState.wipeAll() }
+
+// Offline question-bank: the per-student bank state (favorite marks +
+        // accepted-answer acks) dies with the same session — never inheritable.
+        runCatching { bankStateStore.wipeAll() }
     }
 
     /**
@@ -856,6 +863,13 @@ class CmsApplication : Application() {
                 // Phase P full wipe (web session ended, no native session survived):
                 // the web student's identity publish dies with its session too.
                 runCatching { studentIdentityStore.clear() }
+                // Offline audio players: playback state joins the same Phase-P
+                // full wipe (the media cache dies in the same seam).
+                runCatching { playbackState.wipeAll() }
+
+// Offline question-bank: the per-student bank state joins the same
+                // Phase-P full wipe (no native session survived to own it).
+                runCatching { bankStateStore.wipeAll() }
             },
             // F5 remediation (audit H3/C1): package downloads join the 10 GiB
             // combined budget — disk-floor + combined-usage pre-gate, the shared
@@ -884,9 +898,56 @@ class CmsApplication : Application() {
     /** The bridge-facing offline packages surface (window.CmsNative W2 methods). */
     fun offlinePackageBridge(): OfflinePackageBridgeService = offlinePackageBridgeService
 
-    /** The library batch-download seams: the shared HTTPS client + connectivity probe. */
+    /**
+     * Offline audio players — the shared playback-state store (positions,
+     * rates, A-B points, bookmark labels ONLY — no content, no tokens) and
+     * the best-effort remote sync seam (progress + bookmarks through the
+     * media endpoints when online; the store stays the UI's source of truth).
+     */
+    private val playbackState by lazy {
+        com.cms.student.media.playback.PlaybackStateStore(java.io.File(filesDir, "media-playback-state"))
+    }
+
+    /**
+     * The playback WORK executor — a PROCESS-lifetime single thread (not the
+     * owning activity's): a last persistAt/push that races the activity's
+     * onDestroy must never be rejected by a pool that is shutting down (the
+     * API-29 CI failure taught exactly this). Activity-scoped executors keep
+     * only the decrypt/prepare work.
+     */
+    private val playbackWorkExecutor by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
+
+    fun playbackExecutor(): java.util.concurrent.Executor = playbackWorkExecutor
+
+    fun playbackStateStore(): com.cms.student.media.playback.PlaybackStateStore = playbackState
+
+    fun playbackRemoteSync(executor: java.util.concurrent.Executor): com.cms.student.media.playback.HttpsPlaybackRemoteSync =
+        com.cms.student.media.playback.HttpsPlaybackRemoteSync(this, executor)
+
+    /** The offline players' shared HTTPS client (progress + bookmarks + entitlement issue). */
     fun offlineApiClient(): HttpsOfflinePackageClient? = apiClient
+
+    /** The shared connectivity probe (honest online/offline sync decisions). */
     fun networkOnline(): Boolean = networkAvailability()
+
+    /**
+     * Offline question-bank — the app-graph seams the native bank consumes:
+     * the per-student bank state store (favorites + accepted-answer acks),
+     * the shared HTTPS offline client (favorites sync + entitlement issue),
+     * and the shared connectivity probe (honest online/offline UI states).
+     */
+    fun bankStateStore(): com.cms.student.bank.OfflineBankStateStore = bankStateStore
+
+    private val bankStateStore by lazy { com.cms.student.bank.OfflineBankStateStore(this) }
+
+    /**
+     * The app-singleton bank repository (favorites + accepted-answer acks live
+     * in its in-process state cache, so the bank and question screens share
+     * one honest view). All heavy work rides its single background executor.
+     */
+    fun bankRepository(): com.cms.student.bank.OfflineBankRepository = bankRepository
+
+    private val bankRepository by lazy { com.cms.student.bank.OfflineBankRepository(this) }
 
     /**
      * Phase P (containment) — the WebSessionEndApi the shell bridge delegates
@@ -932,6 +993,13 @@ class AuthenticatedOfflineRuntime internal constructor(
     fun pendingAnswers(packageId: UUID) = coordinator.pendingAnswers(session, packageId)
     fun sync(packageId: UUID, examSessionId: UUID? = null) = coordinator.sync(session, packageId, examSessionId)
     fun refreshStatus(packageId: UUID) = coordinator.refreshStatus(session, packageId)
+
+    /**
+     * The bound student's id ONLY — the session's raw JWT stays private
+     * (D1 unchanged); the offline question-bank consumes this for its
+     * per-student state scoping.
+     */
+    fun studentId(): UUID = session.studentId
 }
 
 /** W3 (UX 2A) — the exam activity's one-shot resolution: runtime + its session binding. */
