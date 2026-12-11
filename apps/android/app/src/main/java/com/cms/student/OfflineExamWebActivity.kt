@@ -15,6 +15,7 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.cms.student.bridge.OfflineExamBridge
+import com.cms.student.bridge.OfflineExamLaunchPolicy
 import com.cms.student.bridge.OfflineExamSessionRunner
 import com.cms.student.bridge.OfflineOpenDecisions
 import com.cms.student.security.OfflineSyncDisposition
@@ -60,6 +61,14 @@ class OfflineExamWebActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         // Block screenshots and recents thumbnails — same protection as the shell.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        if (!OfflineExamLaunchPolicy.canLaunchOfficialExamOffline()) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setMessage(R.string.offline_official_exam_requires_internet)
+                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+            return
+        }
         packageId = intent.getStringExtra(EXTRA_PACKAGE_ID)?.let(UUID::fromString) ?: run { finish(); return }
         buildContentView()
         // Offline completion follow-up (Owner decision 10): the published

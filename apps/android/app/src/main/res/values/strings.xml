@@ -166,6 +166,11 @@
     <string name="practice_progress_fmt">مجاب: %1$d من %2$d</string>
     <string name="practice_unsupported_question">لا يمكن تصحيح هذا السؤال دون اتصال — مفتاح التصحيح غير متوفر في الحزمة</string>
     <string name="practice_answer_incomplete">أكمل الإجابة أولاً</string>
+    <string name="offline_official_exam_requires_internet">الاختبارات الرسمية تتطلب اتصالًا بالإنترنت. يمكنك استخدام حزم التدريب المحفوظة للدراسة دون اتصال.</string>
+    <string name="practice_answer_saving">جارٍ حفظ إجابتك على هذا الجهاز…</string>
+    <string name="practice_answer_saved">حُفظت الإجابة على هذا الجهاز، وستتم مزامنتها عند عودة الاتصال.</string>
+    <string name="practice_answer_save_failed">تعذّر حفظ الإجابة على هذا الجهاز. لم تُسجّل ضمن تقدمك بعد.</string>
+    <string name="practice_retry_save">إعادة محاولة حفظ الإجابة</string>
     <string name="practice_syncing">تتم مزامنة سجل التدريب…</string>
     <string name="practice_sync_nothing_pending">لا توجد إجابات جديدة للمزامنة</string>
     <string name="practice_sync_accepted_fmt">تمت مزامنة %1$d إجابة في سجل التدريب</string>

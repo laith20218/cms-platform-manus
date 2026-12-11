@@ -125,7 +125,9 @@ object OfflinePracticeGrading {
             ?: correctByPrompt.keys.toList()
         var allCorrect = true
         for (prompt in prompts) {
-            val correctTargets = correctByPrompt[prompt] ?: continue
+            // An incomplete answer key is not evidence of correctness. Keep the
+            // whole question unsupported instead of silently skipping this prompt.
+            val correctTargets = correctByPrompt[prompt] ?: return Verdict.Unsupported
             val submittedTargets = submittedByPrompt[prompt]
             if (submittedTargets != correctTargets) allCorrect = false
         }

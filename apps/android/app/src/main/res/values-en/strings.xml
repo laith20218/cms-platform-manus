@@ -166,6 +166,11 @@
     <string name="practice_progress_fmt">Answered: %1$d of %2$d</string>
     <string name="practice_unsupported_question">This question cannot be graded offline — its answer key is missing from the package</string>
     <string name="practice_answer_incomplete">Complete the answer first</string>
+    <string name="offline_official_exam_requires_internet">Official exams require an internet connection. Saved practice packages remain available for offline study.</string>
+    <string name="practice_answer_saving">Saving your answer on this device…</string>
+    <string name="practice_answer_saved">Answer saved on this device; it will sync when you reconnect.</string>
+    <string name="practice_answer_save_failed">This answer could not be saved on this device. It is not yet counted in your progress.</string>
+    <string name="practice_retry_save">Retry saving answer</string>
     <string name="practice_syncing">Syncing practice history…</string>
     <string name="practice_sync_nothing_pending">No new answers to sync</string>
     <string name="practice_sync_accepted_fmt">Synced %1$d answers into practice history</string>

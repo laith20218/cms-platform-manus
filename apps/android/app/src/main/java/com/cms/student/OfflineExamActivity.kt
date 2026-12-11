@@ -24,6 +24,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.text.HtmlCompat
+import com.cms.student.bridge.OfflineExamLaunchPolicy
 import com.cms.student.bridge.OrderingArrangement
 import com.cms.student.shell.WatermarkOverlay
 import com.cms.student.security.OfflineAnswerPair
@@ -113,6 +114,14 @@ class OfflineExamActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        if (!OfflineExamLaunchPolicy.canLaunchOfficialExamOffline()) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setMessage(R.string.offline_official_exam_requires_internet)
+                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+            return
+        }
         packageId = intent.getStringExtra(EXTRA_PACKAGE_ID)?.let(UUID::fromString) ?: run { finish(); return }
         subjectId = intent.getStringExtra(EXTRA_SUBJECT_ID)?.let(UUID::fromString) ?: run { finish(); return }
         currentQuestionIndex = savedInstanceState?.getInt(STATE_QUESTION_INDEX, 0)?.coerceAtLeast(0) ?: 0

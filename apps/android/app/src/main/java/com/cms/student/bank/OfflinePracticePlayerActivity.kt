@@ -78,9 +78,14 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
 
     private lateinit var content: LinearLayout
     private lateinit var progressLine: TextView
+    private lateinit var answerSaveStatusLine: TextView
+    private lateinit var retrySaveButton: Button
     private lateinit var syncButton: Button
     private lateinit var syncStatusLine: TextView
     private var pendingSyncCount: Int = 0
+    private val persistedQuestionIds = linkedSetOf<UUID>()
+    private var pendingCapture: Pair<OfflineQuestion, OfflinePracticeAttempt>? = null
+    private var captureInFlight: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +115,21 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
         }
         progressLine = TextView(this).apply { textSize = 13f; setPadding(24, 16, 24, 4) }
         root.addView(progressLine)
+
+        answerSaveStatusLine = TextView(this).apply {
+            textSize = 12f
+            visibility = View.GONE
+            setPadding(24, 4, 24, 4)
+        }
+        root.addView(answerSaveStatusLine)
+        retrySaveButton = Button(this).apply {
+            setText(R.string.practice_retry_save)
+            visibility = View.GONE
+            setOnClickListener { retryPendingCapture() }
+        }
+        root.addView(retrySaveButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
 
         syncButton = Button(this).apply {
             setText(R.string.bank_sync_answers)
@@ -148,7 +168,9 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
             }
             repository.pendingAnswers(activeRuntime, packageId) { pending ->
                 if (isDestroyed || isFinishing) return@pendingAnswers
-                answeredCount = pending.map { it.questionId }.distinct().size
+                persistedQuestionIds.clear()
+                persistedQuestionIds.addAll(pending.map { it.questionId })
+                answeredCount = persistedQuestionIds.size
                 pendingSyncCount = pending.size
                 refreshProgress()
                 renderQuestion()
@@ -374,6 +396,11 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
 
     /** Confirm → immediate local verdict + explanation disclosure (the owner's core requirement). */
     private fun confirmAnswer(current: OfflineQuestion) {
+        if (captureInFlight || pendingCapture != null) {
+            answerSaveStatusLine.visibility = View.VISIBLE
+            answerSaveStatusLine.setText(R.string.practice_answer_save_failed)
+            return
+        }
         val attempt = buildAttempt(current) ?: run {
             syncStatusLine.text = getString(R.string.practice_answer_incomplete)
             return
@@ -381,9 +408,13 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
         val verdict = OfflinePracticeGrading.grade(current, attempt)
         lastVerdict = verdict
 
-        // Persist the attempt FIRST (encrypted store, latest-wins per attemptKey) —
-        // practice history syncs later; feedback needs no network.
-        captureAttempt(current, attempt)
+        // Grading is immediate and local; progress only changes after the
+        // encrypted-store callback confirms a successful write.
+        pendingCapture = current to attempt
+        answerSaveStatusLine.visibility = View.VISIBLE
+        answerSaveStatusLine.setText(R.string.practice_answer_saving)
+        retrySaveButton.visibility = View.GONE
+        persistPendingCapture()
 
         content.addView(TextView(this).apply {
             text = when (verdict) {
@@ -437,10 +468,6 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
             }
         })
 
-        if (verdict !is OfflinePracticeGrading.Verdict.Unsupported) {
-            answeredCount = (answeredCount + 1).coerceAtMost(questions.size)
-            refreshProgress()
-        }
     }
 
     private fun buildAttempt(current: OfflineQuestion): OfflinePracticeAttempt? {
@@ -485,12 +512,43 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
     private fun durationSeconds(): Int =
         java.time.Duration.between(questionStartedAt, Instant.now()).seconds.coerceIn(1, 86_400).toInt()
 
-    private fun captureAttempt(current: OfflineQuestion, attempt: OfflinePracticeAttempt) {
-        val activeRuntime = runtime ?: return
+    private fun retryPendingCapture() {
+        if (captureInFlight || pendingCapture == null) return
+        answerSaveStatusLine.visibility = View.VISIBLE
+        answerSaveStatusLine.setText(R.string.practice_answer_saving)
+        retrySaveButton.isEnabled = false
+        retrySaveButton.visibility = View.GONE
+        persistPendingCapture()
+    }
+
+    private fun persistPendingCapture() {
+        val (current, attempt) = pendingCapture ?: return
+        val activeRuntime = runtime ?: run {
+            answerSaveStatusLine.setText(R.string.practice_answer_save_failed)
+            retrySaveButton.visibility = View.VISIBLE
+            retrySaveButton.isEnabled = true
+            return
+        }
+        captureInFlight = true
         repository.captureAttempt(
-            activeRuntime, packageId, current.id, attempt, durationSeconds(),
-            onResult = { ok -> if (ok) pendingSyncCount++ }
-        )
+            activeRuntime, packageId, current.id, attempt, attempt.durationSeconds
+        ) { ok ->
+            captureInFlight = false
+            if (isDestroyed || isFinishing) return@captureAttempt
+            retrySaveButton.isEnabled = true
+            if (ok) {
+                pendingCapture = null
+                retrySaveButton.visibility = View.GONE
+                answerSaveStatusLine.setText(R.string.practice_answer_saved)
+                persistedQuestionIds.add(current.id)
+                answeredCount = persistedQuestionIds.size.coerceAtMost(questions.size)
+                pendingSyncCount++
+                refreshProgress()
+            } else {
+                answerSaveStatusLine.setText(R.string.practice_answer_save_failed)
+                retrySaveButton.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun syncPractice() {

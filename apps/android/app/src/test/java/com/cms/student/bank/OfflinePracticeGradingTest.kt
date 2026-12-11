@@ -251,6 +251,28 @@ class OfflinePracticeGradingTest {
     }
 
     @Test
+    fun `matching missing prompt answer key is unsupported`() {
+        val f = matchingFixture(multiMap = false)
+        val incomplete = question(
+            OfflineQuestionTypes.MATCHING,
+            emptyList(),
+            OfflineAnswerKeyWire(correctPairs = listOf(OfflineAnswerPair(f.p1, f.t2))),
+            f.q.matching
+        )
+
+        assertEquals(
+            OfflinePracticeGrading.Verdict.Unsupported,
+            OfflinePracticeGrading.grade(
+                incomplete,
+                OfflinePracticeAttempt(
+                    incomplete.id,
+                    matchingPairs = listOf(OfflineAnswerPair(f.p1, f.t2), OfflineAnswerPair(f.p2, f.t1))
+                )
+            )
+        )
+    }
+
+    @Test
     fun `matching multi map - per prompt set equality`() {
         // multi-map: p1 correctly maps to {t1}; the student submitted {t1, t2} → wrong.
         val p1 = UUID.randomUUID(); val p2 = UUID.randomUUID()
