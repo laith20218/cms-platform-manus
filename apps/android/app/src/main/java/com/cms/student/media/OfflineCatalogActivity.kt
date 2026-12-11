@@ -128,6 +128,20 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             }
             visibility = View.GONE
         }
+        // Offline library batch-download: the native multi-file flow — the files
+        // tab header carries the entry so the student never has to download
+        // library files one by one manually again.
+        rootLayout.addView(Button(this).apply {
+            setText(R.string.batch_catalog_entry)
+            setOnClickListener {
+                runCatching {
+                    startActivity(
+                        com.cms.student.media.batch.OfflineLibraryBatchActivity.intent(this@OfflineCatalogActivity)
+                    )
+                }
+            }
+        })
+
         loginRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         loginRow?.addView(loginHint)
         loginRow?.addView(loginButton)
@@ -353,6 +367,8 @@ class OfflineCatalogActivity : MediaViewerActivity() {
     /** One safe package row parsed from the packages bridge surface. */
     data class CatalogPackageRow(
         val packageId: UUID,
+        /** The FIRST allowed subject id — the native bank's per-subject scope (null → no bank button). */
+        val subjectId: UUID?,
         val expiresAt: Instant,
         val questionCount: Int?,
         val pendingAnswerCount: Int
@@ -382,6 +398,13 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             if (row.childCount == 0) {
                 row.addView(TextView(parent.context).apply { textSize = 16f; setSingleLine(true) })
                 row.addView(TextView(parent.context).apply { textSize = 13f })
+                // Offline question-bank: the row carries a SECOND action next to
+                // the terminal exam flow — the native bank browse for this
+                // package's questions. Row tap keeps the EXISTING exam behavior.
+                row.addView(LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.END
+                })
             }
             (row.getChildAt(0) as TextView).setText(R.string.offline_catalog_package_row_title)
             val meta = mutableListOf<String>()
@@ -390,6 +413,26 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             val expired = !entry.expiresAt.isAfter(Instant.now())
             meta.add(if (expired) "منتهية الصلاحية" else "تنتهي: ${entry.expiresAt}")
             (row.getChildAt(1) as TextView).text = meta.joinToString(separator = " — ")
+            val actions = row.getChildAt(2) as LinearLayout
+            actions.removeAllViews()
+            // The bank button appears ONLY for a row whose subject scope is known
+            // (the bank opens the package through its subject binding); a legacy
+            // row without subject ids still lists and opens the exam flow as before.
+            entry.subjectId?.let { subjectId ->
+                actions.addView(Button(parent.context).apply {
+                    setText(R.string.bank_catalog_action)
+                    contentDescription = getString(R.string.bank_catalog_action)
+                    setOnClickListener {
+                        runCatching {
+                            startActivity(
+                                com.cms.student.bank.OfflineBankActivity.intent(
+                                    this@OfflineCatalogActivity, entry.packageId, subjectId
+                                )
+                            )
+                        }
+                    }
+                })
+            }
             return row
         }
 
@@ -406,8 +449,14 @@ class OfflineCatalogActivity : MediaViewerActivity() {
                         ?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: return@mapNotNull null
                     val expiresAt = obj.get("expiresAt")?.takeUnless { it.isJsonNull }?.asString
                         ?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return@mapNotNull null
+                    // Offline question-bank: the row carries the FIRST allowed subject
+                    // so the native bank opens the same subject scope the package ships.
+                    val subjectId = obj.getAsJsonArray("subjectIds")
+                        ?.firstOrNull { it.isJsonPrimitive }?.asString
+                        ?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                     CatalogPackageRow(
                         packageId = packageId,
+                        subjectId = subjectId,
                         expiresAt = expiresAt,
                         questionCount = obj.get("questionCount")?.takeUnless { it.isJsonNull }?.asInt,
                         pendingAnswerCount = obj.get("pendingAnswerCount")?.takeUnless { it.isJsonNull }?.asInt ?: 0
