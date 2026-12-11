@@ -947,7 +947,10 @@ class CmsApplication : Application() {
      */
     fun bankRepository(): com.cms.student.bank.OfflineBankRepository = bankRepository
 
+    fun practiceRepository(): com.cms.student.bank.OfflinePracticeRepository = practiceRepository
+
     private val bankRepository by lazy { com.cms.student.bank.OfflineBankRepository(this) }
+    private val practiceRepository by lazy { com.cms.student.bank.OfflinePracticeRepository(this) }
 
     /**
      * Phase P (containment) — the WebSessionEndApi the shell bridge delegates
@@ -963,6 +966,14 @@ class AuthenticatedOfflineRuntime internal constructor(
     private val session: OfflineSession
 ) {
     fun download(subjectId: UUID, examId: UUID? = null): UUID? = coordinator.download(session, subjectId, examId)
+
+    /**
+     * contentVersion 3 — the offline PRACTICE package download (subject-only;
+     * the answers of a practice package MUST sync through the practice-history
+     * endpoint — see [com.cms.student.bank.OfflinePracticeRepository]).
+     */
+    fun downloadPractice(subjectId: UUID, onProgress: (Int) -> Unit = { }): UUID? =
+        coordinator.downloadPractice(session, subjectId, onProgress)
     fun openOnline(packageId: UUID, subjectId: UUID) = coordinator.openOnline(session, packageId, subjectId)
     fun continueOffline(packageId: UUID, subjectId: UUID) = coordinator.continueOffline(session, packageId, subjectId)
     fun captureAnswer(packageId: UUID, questionId: UUID, selectedOptionId: UUID, durationSeconds: Int) =
@@ -992,6 +1003,13 @@ class AuthenticatedOfflineRuntime internal constructor(
     )
     fun pendingAnswers(packageId: UUID) = coordinator.pendingAnswers(session, packageId)
     fun sync(packageId: UUID, examSessionId: UUID? = null) = coordinator.sync(session, packageId, examSessionId)
+
+    /**
+     * contentVersion 3 — the offline PRACTICE sync (practice-history records
+     * only; never the legacy exam sync path). Null = honest no-op (no pending
+     * answers, uncertain clock, or transport failure — nothing was claimed).
+     */
+    fun syncPractice(packageId: UUID) = coordinator.syncPractice(session, packageId)
     fun refreshStatus(packageId: UUID) = coordinator.refreshStatus(session, packageId)
 
     /**
@@ -1000,6 +1018,9 @@ class AuthenticatedOfflineRuntime internal constructor(
      * per-student state scoping.
      */
     fun studentId(): UUID = session.studentId
+
+    /** The session the practice download client authenticates against (never its tokens). */
+    fun session(): com.cms.student.security.OfflineSession = session
 }
 
 /** W3 (UX 2A) — the exam activity's one-shot resolution: runtime + its session binding. */

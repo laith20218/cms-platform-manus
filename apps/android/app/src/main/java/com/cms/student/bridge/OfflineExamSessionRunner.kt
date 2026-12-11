@@ -102,7 +102,11 @@ class OfflineExamSessionRunner(
         // denies with the honest unsupported_version code (same store-first pattern
         // as DENIED_ABSENT): the coordinator fails closed on it anyway, so surfacing
         // the reason here is the only honest distinct outcome.
-        if (manifest.contentVersion !in 1..OfflineRuntimeCoordinator.MAX_SUPPORTED_CONTENT_VERSION) {
+        // The EXAM runner's frozen bound is 2 (the v2 exam contract): a v3
+        // package is a PRACTICE package — the offline bank owns it, never the
+        // exam player (official exams stay online-only; practice packages are
+        // not exam content).
+        if (manifest.contentVersion !in 1..EXAM_SUPPORTED_CONTENT_VERSION) {
             return ExamPayloadState.Denied(DENIED_UNSUPPORTED_VERSION)
         }
         val subjectId = manifest.allowedSubjects.firstOrNull()
@@ -271,6 +275,9 @@ class OfflineExamSessionRunner(
 
         /** F3 — the stored package's content contract is newer than this build can parse. */
         const val DENIED_UNSUPPORTED_VERSION = "unsupported_version"
+
+        /** The exam player understands the v2 exam contract ONLY (v3 = practice). */
+        const val EXAM_SUPPORTED_CONTENT_VERSION = 2
 
         /** F12 — the trusted clock is uncertain (never anchored / wall clock jumped): fail closed. */
         const val DENIED_CLOCK = "denied_clock"

@@ -81,5 +81,12 @@
         <activity
             android:name=".bank.OfflineQuestionReviewActivity"
             android:exported="false" />
+            <!-- Offline practice player (contentVersion 3): the immediate-feedback
+                 practice experience over a practice package. -->
+            <activity
+                android:name=".bank.OfflinePracticePlayerActivity"
+                android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+                android:exported="false"
+                android:noHistory="true" />
     </application>
 </manifest>
