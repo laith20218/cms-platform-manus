@@ -194,19 +194,37 @@ public class FavoriteListsHandlersTests
     // ===== DeleteFavoriteListCommand =====
 
     [Fact]
-    public async Task Delete_RemovesList_AndCascadesItems()
+    public async Task Delete_TombstonesList_KeepsItems_OtherListsUntouched()
     {
+        // Offline lists sync (Owner decision 2026-12 — non-destructive merge):
+        // deletion is an EXPLICIT change carried as a TOMBSTONE (DeletedAt /
+        // DeletedBy). The list disappears from every live surface (all queries
+        // filter DeletedAt != null) exactly as before; the ROW and its items
+        // are retained for the offline merge contract — a deleted list never
+        // destroys other lists, items, flat favorites, or question content.
         await using var db = TestDbHelper.CreateInMemoryContext();
         var student = TestDbHelper.GetTestStudent(db);
         var question = TestDbHelper.GetTestQuestion(db);
         var list = await AddListAsync(db, student.Id, "قائمة");
         await AddItemAsync(db, list.Id, question.Id);
+        var otherList = await AddListAsync(db, student.Id, "قائمة أخرى");
+        await AddItemAsync(db, otherList.Id, question.Id);
 
         var (handler, _) = Create(db);
         await handler.Handle(new DeleteFavoriteListCommand(student.Id, list.Id), CancellationToken.None);
 
-        db.FavoriteLists.Should().BeEmpty();
-        db.FavoriteListItems.Should().BeEmpty();
+        db.FavoriteLists.Should().HaveCount(2); // both rows retained
+        var tombstoned = db.FavoriteLists.Single(item => item.Id == list.Id);
+        tombstoned.DeletedAt.Should().NotBeNull();
+        tombstoned.DeletedBy.Should().Be(student.Id);
+        db.FavoriteListItems.Should().HaveCount(2); // items never cascade on tombstone
+        var survivor = db.FavoriteLists.Single(item => item.Id == otherList.Id);
+        survivor.DeletedAt.Should().BeNull(); // other lists untouched
+
+        // Idempotent: deleting an already-tombstoned list is a no-op (never a second
+        // tombstone write, never an exception).
+        await handler.Handle(new DeleteFavoriteListCommand(student.Id, list.Id), CancellationToken.None);
+        db.FavoriteLists.Should().HaveCount(2);
     }
 
     [Fact]
