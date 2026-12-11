@@ -296,7 +296,6 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
           </div>
           <div className="flex-1 min-w-0">
             <h2 className="text-[15px] font-extrabold text-[var(--c-text)]">وضع بدون إنترنت</h2>
-            <p className="text-xs text-[var(--c-text-muted)]">كل ما حُفِظ لعرضه دون اتصال</p>
           </div>
           <button
             type="button"
@@ -325,7 +324,7 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
           className={`flex items-center gap-2 px-5 py-2.5 text-[13px] font-semibold border-b border-[var(--c-border)] ${offline ? 'text-[var(--c-danger-500)] bg-[rgba(255,82,82,0.06)]' : 'text-[var(--c-text-muted)]'}`}
         >
           {offline ? <WifiOff className="w-4 h-4 shrink-0" /> : <Wifi className="w-4 h-4 shrink-0" />}
-          {offline ? 'يبدو أنك دون اتصال الآن — يمكنك فتح المحتوى المحفوظ فقط' : 'أنت متصل — يمكن فتح المحتوى المحفوظ وتحديثه'}
+          {offline ? 'يبدو أنك دون اتصال — المتاح الآن: المحتوى المحفوظ فقط' : 'أنت متصل — يمكن فتح المحتوى المحفوظ وتحديثه'}
         </div>
 
         {/* Offline follow-up (req. 17) — server-confirmed ADMIN revocation notices:
@@ -461,7 +460,7 @@ export function OfflinePanel({ open, onClose, onNavigateTo }: { open: boolean; o
         <div className="flex-1 overflow-y-auto min-h-0" data-testid="offline-panel-body">
           {tab === 'media' ? (
             <div role="tabpanel" id="offline-panel-panel-media" aria-labelledby="offline-panel-tab-control-media">
-              {onNavigateTo && <BrowseContentAction label="تصفح الملفات وإضافتها" description="انتقل إلى المكتبة لاختيار ملف واحد أو تنزيل مجموعة ملفات." onClick={() => onNavigateTo('/study?tab=library')} testId="offline-browse-library" />}
+              {onNavigateTo && <BrowseContentAction label="تصفح الملفات وإضافتها" description="اختر ملفات المكتبة وحمّلها للعرض دون اتصال." onClick={() => onNavigateTo('/study?tab=library')} testId="offline-browse-library" />}
               <OfflineMediaList items={items} loading={loading} catalogActive={catalogActive} onOpen={nativeOpenLocal} onRemove={handleRemoveMedia} />
             </div>
           ) : tab === 'packages' ? (
@@ -614,7 +613,7 @@ function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflin
         <div className="mt-0.5 rounded-xl bg-[var(--c-primary-50)] p-2 text-[var(--c-primary-700)]"><PackageOpen className="h-5 w-5" aria-hidden="true" /></div>
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-extrabold text-[var(--c-text)]">تنزيل حزمة مادة</h3>
-          <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">اختر مادة مخوّلًا بها. الحزمة تشمل أسئلة المادة وامتحاناتها، ولا يُعاد تنزيل الحزمة السارية المحفوظة.</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">اختر مادة مخوّلًا بها لتنزيل أسئلتها وامتحاناتها.</p>
         </div>
         <button type="button" onClick={() => void refetch()} aria-label="تحديث المواد المصرح بها" data-testid="offline-subjects-refresh" className="rounded-lg p-2 text-[var(--c-text-muted)] hover:bg-[var(--c-bg-hover)]"><RefreshCw className="h-4 w-4" /></button>
       </div>
@@ -666,7 +665,7 @@ function OfflineMediaList({ items, loading, catalogActive, onOpen, onRemove }: {
         <CloudOff className="w-10 h-10 text-[var(--c-text-faint)]" />
         <p className="text-sm font-bold text-[var(--c-text)]">لا يوجد محتوى محفوظ في المتصفّح</p>
         <p className="max-w-[280px] text-[13px] leading-relaxed text-[var(--c-text-muted)]">
-          التخزين المشفّر للعرض دون اتصال يعمل داخل تطبيق أندرويد — كل ملف تفتحه هناك يُحفَظ تلقائياً ويظهر في هذه اللوحة داخل التطبيق.
+          التخزين دون اتصال متاح في تطبيق أندرويد — كل ملف تفتحه هناك يُحفَظ تلقائياً.
         </p>
       </div>
     );
@@ -750,11 +749,6 @@ function OfflinePackagesList({ packages, loading, surfaceActive, shellPresent, o
         <p className="text-sm font-bold text-[var(--c-text)]">
           {shellPresent ? 'حزم الأسئلة دون اتصال تتوفر بعد تحديث التطبيق إلى الإصدار الأحدث.' : 'حزم الأسئلة دون اتصال تعمل داخل تطبيق أندرويد فقط.'}
         </p>
-        {!shellPresent && (
-          <p className="max-w-[280px] text-[13px] leading-relaxed text-[var(--c-text-muted)]">
-            تخزين الحزم دون اتصال مشفّر ومرتبط بحسابك — لا يوفّره المتصفّح.
-          </p>
-        )}
       </div>
     );
   }
@@ -868,11 +862,6 @@ function OfflineCourseEpisodesList({ episodes, loading, surfaceActive, shellPres
         <p className="text-sm font-bold text-[var(--c-text)]">
           {shellPresent ? 'تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.' : 'تحميل حلقات الكورس دون اتصال يعمل داخل تطبيق أندرويد فقط.'}
         </p>
-        {!shellPresent && (
-          <p className="max-w-[280px] text-[13px] leading-relaxed text-[var(--c-text-muted)]">
-            تخزين الحلقات دون اتصال مشفّر ومرتبط بحسابك — لا يوفّره المتصفّح.
-          </p>
-        )}
       </div>
     );
   }
