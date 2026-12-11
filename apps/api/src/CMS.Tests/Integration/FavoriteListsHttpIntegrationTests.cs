@@ -127,10 +127,14 @@ public sealed class FavoriteListsHttpIntegrationTests : IClassFixture<SignedEnti
         var listed = await _factory.Client.SendAsync(ListsRequest(HttpMethod.Get));
         listed.StatusCode.Should().Be(HttpStatusCode.OK, await listed.Content.ReadAsStringAsync());
         var rows = await listed.Content.ReadFromJsonAsync<List<ListRow>>();
-        rows!.Should().NotContain(row => row.Id == listId, "hard-deleted lists must vanish from the listing");
+        rows!.Should().NotContain(row => row.Id == listId, "tombstoned lists must vanish from the listing");
 
+        // Offline lists sync (Owner decision 2026-12 — non-destructive merge):
+        // deletion is an EXPLICIT TOMBSTONE and IDEMPOTENT — the repeat delete
+        // stays 204 (the offline sync contract relies on the idempotent
+        // redelivery; a tombstone is never re-written, never 404s).
         var repeatDelete = await _factory.Client.SendAsync(ListsRequest(HttpMethod.Delete, listId: listId));
-        repeatDelete.StatusCode.Should().Be(HttpStatusCode.NotFound, await repeatDelete.Content.ReadAsStringAsync());
+        repeatDelete.StatusCode.Should().Be(HttpStatusCode.NoContent, await repeatDelete.Content.ReadAsStringAsync());
     }
 
     // FIX-A §5 — ownership isolation: the factory's REAL seeded second student

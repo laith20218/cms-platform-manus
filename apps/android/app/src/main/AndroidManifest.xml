@@ -24,9 +24,10 @@
         <!-- W5b-ii (Phase Q; F1 recon fix 2026-12): chunked offline course-episode player —
              FLAG_SECURE, MediaPlayer bound to the in-process encrypted-chunk
              MediaDataSource (no network socket of any kind), in-app only, never in
-             recents. -->
+             recents. configChanges keep playback alive across rotation. -->
         <activity
             android:name=".OfflineCoursePlayerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode"
             android:exported="false"
             android:noHistory="true" />
         <!-- Batch 1: the phone/password offline entry is no longer the LAUNCHER.
@@ -55,8 +56,12 @@
         <activity
             android:name=".media.TextReaderActivity"
             android:exported="false" />
+        <!-- Offline audio player (library files) — configChanges keep playback
+             alive across rotation (the surface restores from the saved state
+             otherwise; this avoids the interruption entirely). -->
         <activity
             android:name=".media.AudioPlayerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode"
             android:exported="false" />
         <activity
             android:name=".media.VideoPlayerActivity"
@@ -66,6 +71,21 @@
             android:exported="false" />
         <activity
             android:name=".media.OfflineCatalogActivity"
+            android:exported="false" />
+        <!-- Offline question-bank: the NATIVE browse experience over saved,
+             verified packages — in-app only, FLAG_SECURE (set in code), never
+             exported, and part of the offline section's back stack. -->
+        <activity
+            android:name=".bank.OfflineBankActivity"
+            android:exported="false" />
+        <activity
+            android:name=".bank.OfflineQuestionReviewActivity"
+            android:exported="false" />
+        <!-- Offline library batch download: the native multi-file flow —
+             entitled subjects → multi-select → one batch start with
+             independent per-file states. In-app only, never exported. -->
+        <activity
+            android:name=".media.batch.OfflineLibraryBatchActivity"
             android:exported="false" />
     </application>
 </manifest>

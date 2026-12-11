@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using CMS.Application.Commands.Favorites;
 using CMS.Application.DTOs.Favorites;
+using CMS.Application.DTOs.Offline;
+using CMS.Application.Commands.Offline;
 using CMS.Application.Interfaces;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
@@ -162,6 +164,23 @@ public sealed class FavoriteListsController : ControllerBase
     }
 
     // ===== HTTP-level helpers =====
+
+    /// <summary>
+    /// Offline sync of custom lists (Owner decision 2026-12 — NON-DESTRUCTIVE
+    /// merge): create (client-stable GUID ids), metadata update with CONFLICT
+    /// DETECTION (mismatched base snapshot → NOTHING overwritten, BOTH versions
+    /// returned for the UI's resolution path), explicit delete = tombstone, and
+    /// idempotent add/remove question membership ops. Additions made online and
+    /// offline merge; never a whole-list snapshot replace.
+    /// </summary>
+    [HttpPost("sync")]
+    public async Task<IActionResult> SyncLists([FromBody] SyncFavoriteListsDto request, CancellationToken ct)
+    {
+        var studentId = StudentId();
+        if (!studentId.HasValue) return Unauthorized();
+        var result = await _mediator.Send(new SyncFavoriteListsCommand(studentId.Value, request.Ops), ct);
+        return Ok(result);
+    }
 
     private Guid? StudentId() => Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirst("sub")?.Value, out var id)
         ? id
