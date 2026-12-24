@@ -792,7 +792,9 @@ class OfflinePackageBridgeServiceTest {
             store = FakeStore(listOf(storedPackage(contentVersion = OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION))),
             nativeSession = session,
             examLauncher = { examLaunches += it },
-            practiceLauncher = { package, subject -> practiceLaunches += package to subject }
+            practiceLauncher = { launchedPackageId, launchedSubjectId ->
+                practiceLaunches += launchedPackageId to launchedSubjectId
+            }
         )
         assertEquals(OfflinePackageBridgeService.OPENING, practiceService.openOfflineExam(packageId.toString()))
         assertEquals(listOf(packageId.toString() to subjectId.toString()), practiceLaunches)
@@ -802,7 +804,9 @@ class OfflinePackageBridgeServiceTest {
             store = FakeStore(listOf(storedPackage(pkgId = otherSubjectId, contentVersion = 2))),
             nativeSession = session,
             examLauncher = { examLaunches += it },
-            practiceLauncher = { package, subject -> practiceLaunches += package to subject }
+            practiceLauncher = { launchedPackageId, launchedSubjectId ->
+                practiceLaunches += launchedPackageId to launchedSubjectId
+            }
         )
         assertEquals(OfflinePackageBridgeService.OPENING, legacyService.openOfflineExam(otherSubjectId.toString()))
         assertEquals(listOf(otherSubjectId.toString()), examLaunches)

@@ -5,6 +5,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.webkit.WebViewAssetLoader
 import com.cms.student.MainActivity
 import com.cms.student.session.TokenSeal
 import com.cms.student.shell.BridgeCurrentUrlHolder
@@ -165,27 +166,27 @@ class BridgeCurrentUrlInstrumentationTest {
                 // (loadDataWithBaseURL loads never commit on the headless CI
                 // builds and its document origin can be opaque — the
                 // origin-matched secure object would never inject).
+                val probeAssets = WebViewAssetLoader.Builder()
+                    .setDomain("app.cms.example.com")
+                    .addPathHandler("/assets/", object : WebViewAssetLoader.PathHandler {
+                        override fun handle(path: String): WebResourceResponse = WebResourceResponse(
+                            "text/html", "utf-8",
+                            ByteArrayInputStream(BARE_PROBE_PAGE.toByteArray(Charsets.UTF_8))
+                        )
+                    })
+                    .build()
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
                         request: WebResourceRequest
-                    ): WebResourceResponse? {
-                        val url = request.url.toString()
-                        if (url.startsWith("https://app.cms.example.com/")) {
-                            return WebResourceResponse(
-                                "text/html; charset=utf-8", "utf-8",
-                                ByteArrayInputStream(BARE_PROBE_PAGE.toByteArray(Charsets.UTF_8))
-                            )
-                        }
-                        return null
-                    }
+                    ): WebResourceResponse? = probeAssets.shouldInterceptRequest(request.url)
 
                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                         holder.update(url)
                         super.onPageStarted(view, url, favicon)
                     }
                 }
-                webView.loadUrl(allowedUrl)
+                webView.loadUrl("https://app.cms.example.com/assets/secure-holder-probe.html")
             }
             // Give the probe page time to load: the HOST's own onPageStarted
             // callback publishes the data: url into the holder (thread-safe read

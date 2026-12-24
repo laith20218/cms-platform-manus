@@ -1,6 +1,7 @@
 package com.cms.student.media
 
 import android.os.Bundle
+import android.net.Uri
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +17,34 @@ import android.widget.Toast
 import com.cms.student.CmsApplication
 import com.cms.student.R
 import com.cms.student.shell.WatermarkOverlay
+import java.io.ByteArrayInputStream
+
+/** Returns the production empty response for remote schemes, or null for local content. */
+internal fun isolatedHttpResponse(
+    uri: Uri,
+    onBlockedRequest: () -> Unit = {}
+): WebResourceResponse? {
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return null
+    onBlockedRequest()
+    return WebResourceResponse(
+        "text/plain", "utf-8", 200, "Blocked", emptyMap(),
+        ByteArrayInputStream(ByteArray(0))
+    )
+}
+
+/** The isolated lesson's transport boundary, shared with instrumentation tests. */
+internal class IsolatedHtmlWebViewClient(
+    private val onBlockedRequest: () -> Unit = {}
+) : WebViewClient() {
+    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+        request.url.toString() != "about:blank"
+
+    override fun shouldInterceptRequest(
+        view: WebView,
+        request: WebResourceRequest
+    ): WebResourceResponse? = isolatedHttpResponse(request.url, onBlockedRequest)
+}
 
 /**
  * The ISOLATED offline HTML viewer (Owner decision 2026-12 — offline learning):
@@ -103,28 +132,9 @@ class IsolatedHtmlActivity : MediaViewerActivity() {
                 allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    // No navigation away from the isolated document — links inside
-                    // a lesson cannot open arbitrary URLs.
-                    request.url.toString() != "about:blank"
-
-                override fun shouldInterceptRequest(
-                    view: WebView,
-                    request: WebResourceRequest
-                ): WebResourceResponse? {
-                    // THE transport network block: every http(s) resource request
-                    // from the document is answered with an EMPTY response —
-                    // data: URIs and about:blank never reach this path, everything
-                    // else does. External network access is impossible.
-                    val scheme = request.url.scheme?.lowercase()
-                    if (scheme == "http" || scheme == "https") {
-                        return WebResourceResponse("text/plain", "utf-8", 200, "Blocked", emptyMap(),
-                            java.io.ByteArrayInputStream(ByteArray(0)))
-                    }
-                    return null
-                }
-            }
+            // The shared client is the second line after CSP/shims: every
+            // HTTP(S) request is answered with an empty body at the transport.
+            webViewClient = IsolatedHtmlWebViewClient()
             // A synthetic opaque base: the document never gains a network origin
             // (no base URL means no same-origin tricks against any real host).
             loadDataWithBaseURL(null, preparedDocument, "text/html; charset=utf-8", "utf-8", null)

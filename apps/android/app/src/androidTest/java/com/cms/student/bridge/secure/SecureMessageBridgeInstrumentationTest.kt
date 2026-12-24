@@ -10,6 +10,7 @@ import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.webkit.WebViewAssetLoader
 import com.cms.student.MainActivity
 import com.cms.student.bridge.CmsJsBridge
 import com.cms.student.bridge.CmsNativeCacheApi
@@ -234,23 +235,24 @@ class SecureMessageBridgeInstrumentationTest {
                     // Keep that exact regression case in the end-to-end test.
                     SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder))
                 }
-                // CI-emulator fix (2026-12): serve the probe page OFFLINE through
-                // the request interceptor so loadUrl() commits a REAL https
-                // navigation with the true document origin (no
-                // loadDataWithBaseURL — its loads never commit on the headless
-                // CI builds and its origin can be opaque). The holder wiring
-                // mirrors the host's own onPageStarted contract.
+                // Serve probe HTML through WebViewAssetLoader. It commits a local
+                // HTTPS-origin document without DNS/TLS/network dependence, while
+                // preserving the exact origin semantics required by the listener.
+                val page = WebViewAssetLoader.PathHandler {
+                    WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(barePage.toByteArray(Charsets.UTF_8)))
+                }
+                val trustedAssets = WebViewAssetLoader.Builder()
+                    .setDomain("app.cms.example.com")
+                    .addPathHandler("/assets/", page)
+                    .build()
+                val foreignAssets = WebViewAssetLoader.Builder()
+                    .setDomain("evil.example.com")
+                    .addPathHandler("/assets/", page)
+                    .build()
                 webView.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                        val url = request.url.toString()
-                        if (url.startsWith("$baseOrigin/") || url.startsWith("https://evil.example.com/")) {
-                            return WebResourceResponse(
-                                "text/html; charset=utf-8", "utf-8",
-                                ByteArrayInputStream(barePage.toByteArray(Charsets.UTF_8))
-                            )
-                        }
-                        return null
-                    }
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                        trustedAssets.shouldInterceptRequest(request.url)
+                            ?: foreignAssets.shouldInterceptRequest(request.url)
 
                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                         holder.update(url)
@@ -262,7 +264,7 @@ class SecureMessageBridgeInstrumentationTest {
             val probe = webViewRef.get()!!
             assertTrue(
                 "the secure bridge probe page must load; instrumentation evidence is required, not skipped",
-                awaitPageLoaded(probe, "$baseOrigin/probe")
+                awaitPageLoaded(probe, "$baseOrigin/assets/secure-probe.html")
             )
 
             if (supported.get() == true) {
@@ -288,12 +290,12 @@ class SecureMessageBridgeInstrumentationTest {
                 scenario.onActivity { _ ->
                     holder.update("https://evil.example.com/attack")
                     probe.post {
-                        probe.loadUrl("https://evil.example.com/attack")
+                        probe.loadUrl("https://evil.example.com/assets/foreign-probe.html")
                     }
                 }
                 assertTrue(
                     "the foreign-origin probe must load; origin-guard evidence is required, not skipped",
-                    awaitPageLoaded(probe, "https://evil.example.com/attack")
+                    awaitPageLoaded(probe, "https://evil.example.com/assets/foreign-probe.html")
                 )
                 val foreignSecure = awaitProbe(probe, "secure", timeoutSeconds = 20)
                 assertTrue("no secure object may exist on a foreign origin: $foreignSecure",

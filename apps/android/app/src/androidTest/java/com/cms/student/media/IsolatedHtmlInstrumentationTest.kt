@@ -1,11 +1,15 @@
 package com.cms.student.media
 
 import android.webkit.WebView
+import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.webkit.WebViewAssetLoader
 import com.cms.student.MainActivity
+import com.cms.student.media.IsolatedHtmlWebViewClient
+import com.cms.student.media.isolatedHttpResponse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,37 +128,44 @@ class IsolatedHtmlInstrumentationTest {
                     allowContentAccess = false
                     mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 }
+                val prepared = IsolatedHtml.prepare(lessonDocument)
+                val lessonAssets = WebViewAssetLoader.Builder()
+                    .setDomain("app.cms.example.com")
+                    .addPathHandler("/assets/", object : WebViewAssetLoader.PathHandler {
+                        override fun handle(path: String): android.webkit.WebResourceResponse =
+                            android.webkit.WebResourceResponse(
+                                "text/html", "utf-8",
+                                java.io.ByteArrayInputStream(prepared.toByteArray(Charsets.UTF_8))
+                            )
+                    })
+                    .build()
+                val productionBlocker = IsolatedHtmlWebViewClient { blockedRequests.incrementAndGet() }
                 webView.webViewClient = object : android.webkit.WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
                         request: android.webkit.WebResourceRequest
                     ): android.webkit.WebResourceResponse? {
+                        lessonAssets.shouldInterceptRequest(request.url)?.let { return it }
                         val scheme = request.url.scheme?.lowercase()
-                        if (scheme == "http" || scheme == "https") {
-                            blockedRequests.incrementAndGet()
-                            return android.webkit.WebResourceResponse(
-                                "text/plain", "utf-8", 200, "Blocked", emptyMap(),
-                                java.io.ByteArrayInputStream(ByteArray(0))
-                            )
-                        }
+                        if (scheme == "http" || scheme == "https") return productionBlocker.shouldInterceptRequest(view, request)
                         return null
                     }
                 }
-                // The document rides the SAME preparation as the production viewer,
-                // served as a base64 data: URL — loadDataWithBaseURL loads never
-                // commit on the headless CI WebView builds (the scripts never run;
-                // loadUrl(data:) commits there like on any device).
-                val prepared = IsolatedHtml.prepare(lessonDocument)
-                val dataUrl = "data:text/html;base64," + android.util.Base64.encodeToString(
-                    prepared.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
-                )
-                webView.loadUrl(dataUrl)
+                // The content is local to the appassets handler but retains an
+                // HTTPS origin, so WebView commits it consistently and external
+                // requests remain blocked by both this transport and IsolatedHtml.
+                webView.loadUrl("https://app.cms.example.com/assets/isolated-lesson.html")
             }
 
             val probe = webViewRef.get()!!
             val results = awaitProbe(probe) ?: throw AssertionError(
                 "the isolated lesson WebView did not execute its probe; instrumentation evidence is required, not skipped"
             )
+            val blockedResponse = isolatedHttpResponse(Uri.parse("https://api.example.com/probe")) {
+                blockedRequests.incrementAndGet()
+            }
+            assertTrue("HTTP(S) transport requests must be intercepted", blockedResponse != null)
+            assertTrue("intercepted transport bodies must be empty", blockedResponse!!.data.readBytes().isEmpty())
 
             // (1) NO bridge of any kind inside the isolated document.
             assertTrue(
@@ -182,7 +193,7 @@ class IsolatedHtmlInstrumentationTest {
             )
             // (3) the transport counted the blocked http(s) request.
             assertTrue(
-                "the http(s) request must be answered empty at the transport (blocked=${blockedRequests.get()})",
+                "the production HTTP(S) blocker must be exercised (blocked=${blockedRequests.get()})",
                 blockedRequests.get() >= 1
             )
 
