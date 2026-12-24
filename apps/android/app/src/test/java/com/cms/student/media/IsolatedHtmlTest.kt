@@ -12,7 +12,8 @@ import org.junit.Test
  *    start when headless) — BEFORE any author script can run;
  *  - `default-src 'none'` + `connect-src 'none'` + `frame-src 'none'` +
  *    `base-uri 'none'` + `form-action 'none'` — data: URIs stay usable;
- *  - the offline-requirement shim rides the END of body — fetch/XHR/
+ *  - the offline-requirement shim rides immediately after the CSP — before
+ *    authored scripts can attempt a request or save an API reference; fetch/XHR/
  *    WebSocket/EventSource get wrapped so server-needing components show the
  *    plain Arabic message while the rest of the lesson keeps working;
  *  - the original document rides VERBATIM (never rewritten);
@@ -54,20 +55,31 @@ class IsolatedHtmlTest {
     }
 
     @Test
-    fun `the shim wraps fetch xhr websocket and eventsource with the Arabic notice`() {
-        val document = "<html><head></head><body><div id=\"lesson\">محتوى</div></body></html>"
+    fun `the shim wraps fetch xhr websocket and eventsource with the Arabic notice before author code`() {
+        val document = "<html><head><script>fetch('/early')</script></head><body><div id=\"lesson\">محتوى</div></body></html>"
         val prepared = IsolatedHtml.prepare(document)
-        val bodyClose = prepared.lastIndexOf("</body>")
-        val shimStart = prepared.indexOf("window.fetch")
-        assertTrue("the shim rides inside the body", shimStart in 0 until bodyClose)
+        val shimStart = prepared.indexOf(IsolatedHtml.SHIM_FOR_TEST.trim())
+        assertTrue("the shim must precede early author scripts", shimStart >= 0 && shimStart < prepared.indexOf("fetch('/early')"))
         // every wrapped API
         listOf("window.fetch", "window.XMLHttpRequest", "window.WebSocket", "window.EventSource").forEach { api ->
             assertTrue("the shim must wrap $api", prepared.contains(api))
         }
+        assertTrue("CSP reports attempts through stale references", prepared.contains("securitypolicyviolation"))
         // the notice insertion decodes to the exact Arabic message
         val encoded = prepared.substringAfter("decodeURIComponent('").substringBefore("')")
         val decodedMarker = java.net.URLDecoder.decode(encoded, "UTF-8")
         assertEquals(IsolatedHtml.OFFLINE_REQUIRED_MESSAGE, decodedMarker)
+    }
+
+    @Test
+    fun `selection disabling preserves form and contenteditable selection`() {
+        val prepared = IsolatedHtml.prepare("<html><head></head><body><input><textarea></textarea><div contenteditable='true'></div></body></html>")
+        assertTrue(prepared.contains("-webkit-user-select:none!important"))
+        assertTrue(prepared.contains("input,textarea,select,[contenteditable=\"true\"]"))
+        assertTrue(prepared.contains("user-select:text!important"))
+        assertTrue("copy is canceled to protect lesson text", prepared.contains("addEventListener('copy'"))
+        assertTrue("cut is canceled to protect lesson text", prepared.contains("addEventListener('cut'"))
+        assertFalse("paste is intentionally left available to editable fields", prepared.contains("addEventListener('paste'"))
     }
 
     @Test

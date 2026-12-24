@@ -197,7 +197,7 @@ describe('OfflinePanel', () => {
     installFullBridge();
     const onlineGetter = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     render(<OfflinePanel open onClose={() => undefined} />);
-    expect(await screen.findByTestId('offline-panel-connectivity')).toHaveTextContent(/دون اتصال الآن/);
+    expect(await screen.findByTestId('offline-panel-connectivity')).toHaveTextContent(/يبدو أنك دون اتصال/);
     onlineGetter.mockRestore();
   });
 });

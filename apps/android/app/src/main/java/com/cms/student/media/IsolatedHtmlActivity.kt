@@ -37,9 +37,9 @@ import com.cms.student.shell.WatermarkOverlay
  *    'none'`, `connect-src 'none'`) + the Arabic offline-requirement shim that
  *    marks server-dependent components («يتطلب هذا الجزء اتصالًا بالإنترنت»)
  *    while the rest of the lesson stays usable;
- *  - long-press is consumed on the view so no text-selection/context-menu
- *    path can select protected lesson text into the clipboard (WebView
- *    clipboard protection — see [ProtectedText] for the TextView twin).
+ *  - lesson text is not selectable outside editable controls, and DOM copy/cut
+ *    events are canceled; native long-press/action modes remain available in
+ *    inputs so students can paste into login/search/answer fields.
  */
 class IsolatedHtmlActivity : MediaViewerActivity() {
 
@@ -103,11 +103,6 @@ class IsolatedHtmlActivity : MediaViewerActivity() {
                 allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
-            // Clipboard protection (WebView side): consume long-press so the
-            // selection/context-menu path never starts on protected lesson text.
-            setOnLongClickListener { true }
-            isLongClickable = false
-
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                     // No navigation away from the isolated document — links inside

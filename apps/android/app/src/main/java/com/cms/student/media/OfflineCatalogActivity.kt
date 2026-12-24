@@ -102,6 +102,25 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         tabs.addView(tabCourses, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         rootLayout.addView(tabs)
 
+        // Offline practice (contentVersion 3, 2026-12): the practice-package
+        // download entry — the native counterpart of the web CTA. Visible only on
+        // the packages tab; requires a native session (the honest login hint
+        // covers the offline-without-session case).
+        practiceDownloadButton = Button(this).apply {
+            setText(R.string.practice_download_subject)
+            visibility = android.view.View.GONE
+            setOnClickListener { chooseSubjectForPracticeDownload() }
+        }
+        rootLayout.addView(practiceDownloadButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        practiceDownloadStatus = TextView(this).apply {
+            textSize = 12f
+            visibility = android.view.View.GONE
+            setPadding(24, 4, 24, 8)
+        }
+        rootLayout.addView(practiceDownloadStatus)
+
         emptyLabel = TextView(this).apply {
             setText(R.string.offline_catalog_empty)
             textSize = 15f
@@ -128,6 +147,20 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             }
             visibility = View.GONE
         }
+        // Offline library batch-download: the native multi-file flow — the files
+        // tab header carries the entry so the student never has to download
+        // library files one by one manually again.
+        rootLayout.addView(Button(this).apply {
+            setText(R.string.batch_catalog_entry)
+            setOnClickListener {
+                runCatching {
+                    startActivity(
+                        com.cms.student.media.batch.OfflineLibraryBatchActivity.intent(this@OfflineCatalogActivity)
+                    )
+                }
+            }
+        })
+
         loginRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         loginRow?.addView(loginHint)
         loginRow?.addView(loginButton)
@@ -175,6 +208,9 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         }
     }
 
+    private lateinit var practiceDownloadButton: Button
+    private lateinit var practiceDownloadStatus: TextView
+
     private fun selectTab(index: Int) {
         currentTab = index
         tabButtons.forEachIndexed { position, button -> button.applyTabState(position == index) }
@@ -183,7 +219,74 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             1 -> packageAdapter
             else -> episodeAdapter
         }
+        practiceDownloadButton.visibility = if (index == 1) android.view.View.VISIBLE else android.view.View.GONE
         refreshList()
+    }
+
+    /**
+     * Offline practice — the subject picker for a practice-package download.
+     * The entitled subject list loads through the native session; picking one
+     * starts the progress-aware practice download (contentVersion 3). Honest
+     * states: no session → the login hint; transport failure → the truthful
+     * status line; a rejected download → denied code, nothing faked.
+     */
+    private fun chooseSubjectForPracticeDownload() {
+        val app = application as com.cms.student.CmsApplication
+        val runtime = app.authenticatedOfflineRuntime()
+        val client = app.offlineApiClient()
+        if (runtime == null || client == null) {
+            Toast.makeText(this, R.string.offline_catalog_login_hint, Toast.LENGTH_LONG).show()
+            return
+        }
+        practiceDownloadStatus.visibility = android.view.View.VISIBLE
+        practiceDownloadStatus.text = getString(R.string.offline_exam_sync_checking)
+        Thread {
+            val subjects = runCatching { client.mySubjects(runtime.session()) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (subjects.isEmpty()) {
+                    practiceDownloadStatus.text = getString(R.string.offline_exam_network_failure)
+                    return@runOnUiThread
+                }
+                val names = subjects.map { it.second.ifBlank { it.first.toString() } }.toTypedArray()
+                android.app.AlertDialog.Builder(this)
+                    .setTitle(R.string.practice_download_subject)
+                    .setItems(names) { _, which ->
+                        val (subjectId, subjectName) = subjects[which]
+                        downloadPracticePackage(app, runtime, subjectId, subjectName)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+                practiceDownloadStatus.visibility = android.view.View.GONE
+            }
+        }.start()
+    }
+
+    private fun downloadPracticePackage(
+        app: com.cms.student.CmsApplication,
+        runtime: com.cms.student.AuthenticatedOfflineRuntime,
+        subjectId: java.util.UUID,
+        subjectName: String
+    ) {
+        practiceDownloadStatus.visibility = android.view.View.VISIBLE
+        practiceDownloadStatus.text = getString(R.string.practice_downloading, subjectName)
+        app.practiceRepository().downloadPracticePackage(
+            runtime, subjectId,
+            onProgress = { percent ->
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) {
+                        practiceDownloadStatus.text = getString(R.string.practice_downloading_pct, subjectName, percent)
+                    }
+                }
+            }
+        ) { packageId ->
+            if (isDestroyed || isFinishing) return@downloadPracticePackage
+            practiceDownloadStatus.text = when (packageId) {
+                null -> getString(R.string.offline_exam_rejected)
+                else -> getString(R.string.practice_downloaded)
+            }
+            if (packageId != null) refreshList()
+        }
     }
 
     private var currentTab = 0
@@ -215,8 +318,25 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         pendingOperations.add(operation)
     }
 
-    /** Offline completion follow-up — a stored package opens the NATIVE exam player. */
+    /** Saved practice packages open the offline bank; official exam packages stay online-only. */
     private fun openPackage(row: CatalogPackageRow) {
+        if (com.cms.student.bridge.OfflineExamLaunchPolicy.isOfflinePracticePackage(row.contentVersion)) {
+            val subjectId = row.subjectId
+            if (subjectId == null) {
+                Toast.makeText(this, R.string.offline_catalog_package_unavailable, Toast.LENGTH_LONG).show()
+                return
+            }
+            runCatching {
+                startActivity(com.cms.student.bank.OfflineBankActivity.intent(this, row.packageId, subjectId))
+            }.onFailure {
+                Toast.makeText(this, R.string.offline_catalog_package_unavailable, Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        if (!com.cms.student.bridge.OfflineExamLaunchPolicy.canLaunchOfficialExamOffline()) {
+            Toast.makeText(this, R.string.offline_official_exam_requires_internet, Toast.LENGTH_LONG).show()
+            return
+        }
         val application = application as CmsApplication
         when (val decision = application.storedPackageOpenDecision(row.packageId)) {
             is OfflineOpenDecisions.StoredPackageOpenFallback.OpenOffline -> runCatching {
@@ -353,6 +473,10 @@ class OfflineCatalogActivity : MediaViewerActivity() {
     /** One safe package row parsed from the packages bridge surface. */
     data class CatalogPackageRow(
         val packageId: UUID,
+        /** The FIRST allowed subject id — the native bank's per-subject scope (null → no bank button). */
+        val subjectId: UUID?,
+        /** Manifest content version; v3 is practice, older versions are official exam packages. */
+        val contentVersion: Int?,
         val expiresAt: Instant,
         val questionCount: Int?,
         val pendingAnswerCount: Int
@@ -382,6 +506,13 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             if (row.childCount == 0) {
                 row.addView(TextView(parent.context).apply { textSize = 16f; setSingleLine(true) })
                 row.addView(TextView(parent.context).apply { textSize = 13f })
+                // Offline question-bank: the row carries a SECOND action next to
+                // the terminal exam flow — the native bank browse for this
+                // package's questions. Row tap keeps the EXISTING exam behavior.
+                row.addView(LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.END
+                })
             }
             (row.getChildAt(0) as TextView).setText(R.string.offline_catalog_package_row_title)
             val meta = mutableListOf<String>()
@@ -390,6 +521,26 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             val expired = !entry.expiresAt.isAfter(Instant.now())
             meta.add(if (expired) "منتهية الصلاحية" else "تنتهي: ${entry.expiresAt}")
             (row.getChildAt(1) as TextView).text = meta.joinToString(separator = " — ")
+            val actions = row.getChildAt(2) as LinearLayout
+            actions.removeAllViews()
+            // The bank button appears ONLY for a row whose subject scope is known
+            // (the bank opens the package through its subject binding); a legacy
+            // row without subject ids still lists and opens the exam flow as before.
+            entry.subjectId?.let { subjectId ->
+                actions.addView(Button(parent.context).apply {
+                    setText(R.string.bank_catalog_action)
+                    contentDescription = getString(R.string.bank_catalog_action)
+                    setOnClickListener {
+                        runCatching {
+                            startActivity(
+                                com.cms.student.bank.OfflineBankActivity.intent(
+                                    this@OfflineCatalogActivity, entry.packageId, subjectId
+                                )
+                            )
+                        }
+                    }
+                })
+            }
             return row
         }
 
@@ -406,8 +557,17 @@ class OfflineCatalogActivity : MediaViewerActivity() {
                         ?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: return@mapNotNull null
                     val expiresAt = obj.get("expiresAt")?.takeUnless { it.isJsonNull }?.asString
                         ?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return@mapNotNull null
+                    // Offline question-bank: the row carries the FIRST allowed subject
+                    // so the native bank opens the same subject scope the package ships.
+                    val subjectId = obj.getAsJsonArray("subjectIds")
+                        ?.firstOrNull { it.isJsonPrimitive }?.asString
+                        ?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                     CatalogPackageRow(
                         packageId = packageId,
+                        subjectId = subjectId,
+                        contentVersion = obj.get("contentVersion")?.takeUnless { it.isJsonNull }
+                            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+                            ?.asInt,
                         expiresAt = expiresAt,
                         questionCount = obj.get("questionCount")?.takeUnless { it.isJsonNull }?.asInt,
                         pendingAnswerCount = obj.get("pendingAnswerCount")?.takeUnless { it.isJsonNull }?.asInt ?: 0

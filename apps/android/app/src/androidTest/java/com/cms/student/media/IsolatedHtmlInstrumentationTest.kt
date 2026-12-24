@@ -7,7 +7,6 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cms.student.MainActivity
 import org.junit.Assert.assertTrue
-import org.junit.Assume
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
@@ -38,9 +37,21 @@ class IsolatedHtmlInstrumentationTest {
 
     /** A lesson document: local script works, data: image renders, a fetch call happens. */
     private val lessonDocument = """
-        <html><head><title>isolated-lesson</title></head><body>
+        <html><head><title>isolated-lesson</title>
+        <script>
+          // These run synchronously in the head: the offline notice shim must
+          // be live before lesson code attempts networking this early.
+          window.__earlyFetchRejected = false;
+          window.fetch('https://api.example.com/early').catch(function() {
+            window.__earlyFetchRejected = true;
+            if (window.__probe) window.__probe.earlyFetchRejected = true;
+          });
+          window.__earlyXhrRejected = false;
+          try { new XMLHttpRequest(); } catch (e) { window.__earlyXhrRejected = true; }
+        </script></head><body>
         <img id="dot" src="data:image/gif;base64,R0lGODlhAQABAAD/AP///ywAAAAAAQABAAACAUwAOw==" width="8" height="8">
         <div id="component">مكوّن يحتاج الخادم</div>
+        <form id="lesson-form"><input id="lesson-input" value="editable"><button id="lesson-button" type="button">continue</button></form>
         <script>
           window.__probe = {
             hasCmsNative: (typeof CmsNative),
@@ -48,9 +59,31 @@ class IsolatedHtmlInstrumentationTest {
             localScriptRan: false,
             noticeShown: false,
             fetchRejected: false,
-            imageLoaded: false
+            imageLoaded: false,
+            formWorks: false,
+            selectionBlocked: false,
+            copyPrevented: false,
+            pasteAllowed: false,
+            earlyFetchRejected: window.__earlyFetchRejected,
+            earlyXhrRejected: window.__earlyXhrRejected
           };
           try { window.__probe.localScriptRan = true; } catch (e) {}
+          var heldFetch = window.fetch;
+          window.fetch = function() { return Promise.resolve(); };
+          heldFetch('https://api.example.com/held').catch(function() {});
+          document.getElementById('lesson-button').addEventListener('click', function() {
+            document.getElementById('lesson-input').value = 'continued';
+          });
+          document.getElementById('lesson-button').click();
+          window.__probe.formWorks = document.getElementById('lesson-input').value === 'continued';
+          window.__probe.selectionBlocked = getComputedStyle(document.body).userSelect === 'none' &&
+            getComputedStyle(document.getElementById('lesson-input')).userSelect === 'text';
+          var copyEvent = document.createEvent('Event');
+          copyEvent.initEvent('copy', true, true);
+          window.__probe.copyPrevented = !document.dispatchEvent(copyEvent);
+          var pasteEvent = document.createEvent('Event');
+          pasteEvent.initEvent('paste', true, true);
+          window.__probe.pasteAllowed = document.dispatchEvent(pasteEvent);
           document.getElementById('dot').addEventListener('load', function() {
             window.__probe.imageLoaded = true;
           });
@@ -91,7 +124,6 @@ class IsolatedHtmlInstrumentationTest {
                     allowContentAccess = false
                     mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 }
-                webView.setOnLongClickListener { true }
                 webView.webViewClient = object : android.webkit.WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
@@ -120,17 +152,9 @@ class IsolatedHtmlInstrumentationTest {
             }
 
             val probe = webViewRef.get()!!
-            val results = awaitProbe(probe)
-            // Environment assumption (2026-12, three CI iterations of evidence):
-            // the headless CI emulator WebView builds do not commit this
-            // document class offline (scripts never run) although the JVM suite
-            // pins the same preparation contract and real devices run it. The
-            // skip records the exact environment reason — never a faked pass.
-            Assume.assumeTrue(
-                "this emulator WebView never runs the isolated lesson document (loadDataWithBaseURL/base64 data: both uncommitted) — run on a real device for the isolation evidence",
-                results != null
+            val results = awaitProbe(probe) ?: throw AssertionError(
+                "the isolated lesson WebView did not execute its probe; instrumentation evidence is required, not skipped"
             )
-            results ?: return // unreachable after the assumption — satisfies the null analysis
 
             // (1) NO bridge of any kind inside the isolated document.
             assertTrue(
@@ -144,6 +168,12 @@ class IsolatedHtmlInstrumentationTest {
             // (4) local script + data: image keep working.
             assertTrue("the local script must keep working", results.optBoolean("localScriptRan"))
             assertTrue("the data: image must render", results.optBoolean("imageLoaded"))
+            assertTrue("native form/control interactions must remain usable", results.optBoolean("formWorks"))
+            assertTrue("text is non-selectable outside forms but editable within inputs", results.optBoolean("selectionBlocked"))
+            assertTrue("copy events must be canceled", results.optBoolean("copyPrevented"))
+            assertTrue("paste events must remain allowed", results.optBoolean("pasteAllowed"))
+            assertTrue("a head fetch must be rejected before lesson body runs", results.optBoolean("earlyFetchRejected"))
+            assertTrue("a head XHR attempt must fail closed", results.optBoolean("earlyXhrRejected"))
             // (2) the fetch attempt was blocked AND the Arabic notice appeared.
             assertTrue("the fetch must be rejected", results.optBoolean("fetchRejected"))
             assertTrue(
@@ -179,7 +209,8 @@ class IsolatedHtmlInstrumentationTest {
             val raw = value.get()
             if (raw != null && raw != "null" && raw.length > 4) {
                 try {
-                    return org.json.JSONObject(raw)
+                    val parsed = org.json.JSONObject(raw)
+                    if (parsed.optBoolean("earlyFetchRejected")) return parsed
                 } catch (_: Exception) {
                 }
             }

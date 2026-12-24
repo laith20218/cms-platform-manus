@@ -227,6 +227,15 @@ dependencies {
     // pages as bitmaps (no text layer on screen — the clipboard stays protected
     // by construction; see ProtectedText for the TextView twin).
     implementation("com.tom-roush:pdfbox-android:2.0.27.0") // latest on Maven Central (2.0.27.0)
+
+    // Secure message bridge (Owner decision 2026-12): androidx.webkit's
+    // WebViewCompat.addWebMessageListener replaces the privileged
+    // addJavascriptInterface surface of the shell — typed protocol, capability
+    // allowlist, origin + main-frame validation on every message. 1.18.0 is
+    // the current STABLE release (2026-12-02); minSdk 29 + any WebView
+    // provider that supports WEB_MESSAGE_LISTENER (runtime feature detection,
+    // never assumed from the OS level).
+    implementation("androidx.webkit:webkit:1.18.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

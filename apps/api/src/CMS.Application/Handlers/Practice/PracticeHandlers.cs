@@ -542,7 +542,7 @@ public sealed class PracticeHandlers :
     /// W20.5 — all-or-nothing matching grade (the MultipleSelect precedent): every
     /// prompt must carry its correct target.
     /// </summary>
-    private static bool GradeMatching(Question question, string submitted)
+    internal static bool GradeMatching(Question question, string submitted)
     {
         var payload = question.GetMatchingPayload()
             ?? throw new DomainException("سؤال الوصل بلا حمولة مطابقة");
@@ -572,12 +572,12 @@ public sealed class PracticeHandlers :
         await SessionAnswers(sessionId, setIds).CountAsync(item => item.IsCorrect == null, ct) == 0;
 
     /// <summary>MCQ/TrueFalse: exactly one correct option; the submitted id must match it.</summary>
-    private static bool GradeSingleChoice(Question question, string submitted) =>
+    internal static bool GradeSingleChoice(Question question, string submitted) =>
         Guid.TryParse(submitted, out var selectedId) &&
         question.Options.Any(option => option.IsCorrect && option.Id == selectedId);
 
     /// <summary>MultipleSelect: JSON array of option ids (comma list as legacy fallback) — set equality, no duplicates.</summary>
-    private static bool GradeMultipleSelect(Question question, string submitted)
+    internal static bool GradeMultipleSelect(Question question, string submitted)
     {
         var expected = question.Options.Where(option => option.IsCorrect).Select(option => option.Id).ToHashSet();
         var selected = ParseSelectedOptionIds(submitted);
@@ -592,7 +592,7 @@ public sealed class PracticeHandlers :
     /// authoring sequence (SortOrder, Id tie-break). The same items in a different
     /// order grade differently.
     /// </summary>
-    private static bool GradeOrdering(Question question, string submitted)
+    internal static bool GradeOrdering(Question question, string submitted)
     {
         var expected = question.Options
             .OrderBy(option => option.SortOrder)
@@ -605,7 +605,7 @@ public sealed class PracticeHandlers :
         return CMS.Application.Common.OrderingSemantics.MatchesExpectedSequence(ordered, expected);
     }
 
-    private static IReadOnlyCollection<Guid> ParseSelectedOptionIds(string answer)
+    internal static IReadOnlyCollection<Guid> ParseSelectedOptionIds(string answer)
     {
         try
         {

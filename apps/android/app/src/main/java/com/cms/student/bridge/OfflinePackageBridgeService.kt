@@ -687,6 +687,7 @@ class OfflinePackageBridgeService(
         )
         row.addProperty("status", stored.lastConfirmedStatus.name.lowercase())
         row.addProperty("expiresAt", manifest.expiresAt.toString())
+        row.addProperty("contentVersion", manifest.contentVersion)
         if (stored.questionIds.isNotEmpty()) row.addProperty("questionCount", stored.questionIds.size)
         stored.omittedImageCount?.let { row.addProperty("omittedImageCount", it) }
         row.addProperty("pendingAnswerCount", stored.answers.count { !it.synced })
