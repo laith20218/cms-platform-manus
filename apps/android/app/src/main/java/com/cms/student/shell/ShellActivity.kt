@@ -58,55 +58,59 @@ class ShellActivity : AppCompatActivity() {
         host = WebViewHost(webView, urlPolicy, ::showError, onPageUrlChanged = { bridgeCurrentUrl.update(it) })
         host.attach()
 
-        // Batch 3 + Batch 4 + D-JS-AUTH + W2 (UX 3C) + Phase P + Wave 5b-i: the single
-        // audited JS bridge (window.CmsNative) — attached strictly AFTER host.attach()
-        // applied the hardening settings. Four read-only identity methods, the
-        // origin-guarded encrypted-media-cache surface (listCached/ensureLocal/
-        // openLocal/cacheStatus/cancelDownload/removeCached/clearCache), the
-        // origin-guarded remember-me token seal (sealForLocalPersistence/
-        // unsealForLocalPersistence — opaque blobs only, no token getters), the
-        // origin-guarded offline question-packages surface (listOfflinePackages/
-        // downloadOfflinePackage/offlinePackageStatus/removeOfflinePackage/
-        // removeOfflinePackageConfirmed — the W2 revocation-confirm explicit
-        // deletion — openOfflineExam), the Phase P web-session-end wipe notification
-        // (notifyWebSessionEnded — the page reports its session ended; the wipe
-        // direction is strictly native data destruction), and the Wave 5b-i
-        // hosted-course-episode surface (listOfflineCourseEpisodes/
-        // ensureCourseEpisodeLocal/courseEpisodeStatus/removeOfflineCourseEpisode/
-        // openOfflineCourseEpisode); see CmsJsBridge for the surface, origin
-        // guard, and threat model.
-        host.attachJsBridge(
-            CmsJsBridge(
-                urlPolicy = urlPolicy,
-                currentUrl = { bridgeCurrentUrl.current() },
-                installationId = {
-                    (application as CmsApplication).installationIdProvider().installationId()
-                },
-                appVersion = { resolveAppVersion() },
-                cacheApi = (application as CmsApplication).mediaCache(),
-                packageApi = (application as CmsApplication).offlinePackageBridge(),
-                courseApi = (application as CmsApplication).offlineCourseBridge(),
-                tokenSeal = (application as CmsApplication).webTokenSeal(),
-                // Phase P (containment): the web session ended inside THIS shell —
-                // the offline stores wipe per the Phase P policy.
-                webSessionEnd = (application as CmsApplication).webSessionEndApi(),
-                // Offline follow-up (Owner decision, req. 25): truthful per-type
-                // storage totals (media / episodes / packages) + the shared 10 GiB
-                // cap for the offline panel's storage summary.
-                storageSummary = { (application as CmsApplication).offlineStorageSummaryJson() },
-                // Offline follow-up (reqs. 13 + 22): a web access token in the
-                // ensureLocal hints is exchanged (once, with backoff) for the
-                // access-only 24-hour native session before the media download.
-                ensureNativeSession = { webToken ->
-                    (application as CmsApplication).exchangeNativeSession(webToken)
-                },
-                // Offline completion follow-up (Owner decision 10): the page's
-                // name/student-number publish for the native watermark overlay.
-                studentIdentityPublisher = { identityJson ->
-                    (application as CmsApplication).publishStudentIdentity(identityJson)
-                }
-            )
+        // SECURE MESSAGE BRIDGE (Owner decision 2026-12): the privileged
+        // addJavascriptInterface surface (window.CmsNative) is REPLACED by the
+        // narrowly scoped androidx.webkit WebMessageListener channel
+        // (window.cmsNativeSecure): typed envelope, explicit capability
+        // allowlist, size caps, exact-origin + main-frame validation on every
+        // message, and NO method surface exposed to JavaScript. The capability
+        // backend is the SAME audited service as before (CmsJsBridge's
+        // methods — its per-call origin guard stays as defense in depth).
+        //
+        // The backend is constructed exactly as the old injected bridge was;
+        // only the TRANSPORT changed. Registration is feature-detected at RUNTIME
+        // (WebView PROVIDER support — never assumed from the OS API level):
+        // when the provider lacks WebMessageListener the channel is simply
+        // absent — ordinary browsing continues, the web offline controls show
+        // the honest Arabic unsupported message, and there is NO automatic
+        // fallback to any weaker JavaScript interface (owner decision).
+        val secureBridgeBackend = CmsJsBridge(
+            urlPolicy = urlPolicy,
+            currentUrl = { bridgeCurrentUrl.current() },
+            installationId = {
+                (application as CmsApplication).installationIdProvider().installationId()
+            },
+            appVersion = { resolveAppVersion() },
+            cacheApi = (application as CmsApplication).mediaCache(),
+            packageApi = (application as CmsApplication).offlinePackageBridge(),
+            courseApi = (application as CmsApplication).offlineCourseBridge(),
+            tokenSeal = (application as CmsApplication).webTokenSeal(),
+            // Phase P (containment): the web session ended inside THIS shell —
+            // the offline stores wipe per the Phase P policy.
+            webSessionEnd = (application as CmsApplication).webSessionEndApi(),
+            // Offline follow-up (Owner decision, req. 25): truthful per-type
+            // storage totals (media / episodes / packages) + the shared 10 GiB
+            // cap for the offline panel's storage summary.
+            storageSummary = { (application as CmsApplication).offlineStorageSummaryJson() },
+            // Offline follow-up (reqs. 13 + 22): a web access token in the
+            // ensureLocal hints is exchanged (once, with backoff) for the
+            // access-only 24-hour native session before the media download.
+            ensureNativeSession = { webToken ->
+                (application as CmsApplication).exchangeNativeSession(webToken)
+            },
+            // Offline completion follow-up (Owner decision 10): the page's
+            // name/student-number publish for the native watermark overlay.
+            studentIdentityPublisher = { identityJson ->
+                (application as CmsApplication).publishStudentIdentity(identityJson)
+            }
         )
+        val secureOrigin = secureBridgeOrigin()
+        if (secureOrigin != null) {
+            host.attachSecureBridge(secureBridgeBackend, secureOrigin)
+        }
+        // secureOrigin == null → the base URL is not a usable HTTPS origin:
+        // the shell already shows its honest configuration error (loadHome
+        // failed), and no bridge of any kind is attached.
 
         findViewById<Button>(R.id.shell_retry_button).setOnClickListener {
             hideError()
@@ -117,6 +121,14 @@ class ShellActivity : AppCompatActivity() {
         // error screen carries an entry to the native offline catalog «وضع بدون إنترنت»
         // listing every cached object that can still open under the durable offline policy.
         findViewById<Button>(R.id.shell_offline_catalog_button).setOnClickListener {
+            runCatching { startActivity(Intent(this, OfflineCatalogActivity::class.java)) }
+        }
+
+        // Offline learning entry point (2026-12): the ALWAYS-available bridge-free
+        // native entry — usable on every device, including WebView providers without
+        // WebMessageListener support (where the web CTAs show the honest Arabic
+        // unsupported message instead of silently hiding the feature).
+        findViewById<Button>(R.id.shell_offline_entry_button).setOnClickListener {
             runCatching { startActivity(Intent(this, OfflineCatalogActivity::class.java)) }
         }
 
@@ -137,6 +149,22 @@ class ShellActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         host.resume()
+    }
+
+    /**
+     * The EXACT https origin (scheme+host+port) allowed to talk to the secure
+     * message channel — derived from the build-config base URL the same way
+     * [ShellUrlPolicy.fromBaseUrl] derives the navigation allowlist. Null when
+     * the base URL is unusable (the configuration error path already covers it).
+     */
+    private fun secureBridgeOrigin(): android.net.Uri? {
+        val base = BuildConfig.STUDENT_WEB_BASE_URL.trim()
+        val uri = runCatching { java.net.URI(base) }.getOrNull() ?: return null
+        if (!uri.scheme.equals(ShellUrlPolicy.SCHEME_HTTPS, ignoreCase = true)) return null
+        val host = uri.host?.lowercase() ?: return null
+        val port = if (uri.port == -1) ShellUrlPolicy.DEFAULT_HTTPS_PORT else uri.port
+        val authority = if (port == ShellUrlPolicy.DEFAULT_HTTPS_PORT) host else "$host:$port"
+        return android.net.Uri.parse("https://$authority")
     }
 
     override fun onDestroy() {

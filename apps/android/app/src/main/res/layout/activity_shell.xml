@@ -8,6 +8,26 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Offline learning entry point (2026-12, offline question-bank scope):
+         ALWAYS visible, bridge-FREE native navigation to the offline catalog.
+         The web CTA path needs the secure message channel (feature-detected);
+         this button stays usable on EVERY device regardless of WebView provider
+         support — the owner-approved "clear offline entry points" requirement.
+         Discreet: small, semi-transparent, end-gravity (RTL-aware). -->
+    <Button
+        android:id="@+id/shell_offline_entry_button"
+        style="?android:attr/borderlessButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="end|top"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="8dp"
+        android:alpha="0.72"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:textSize="13sp"
+        android:text="@string/shell_offline_catalog" />
+
     <LinearLayout
         android:id="@+id/shell_error_overlay"
         android:layout_width="match_parent"

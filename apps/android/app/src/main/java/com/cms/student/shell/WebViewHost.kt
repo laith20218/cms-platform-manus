@@ -125,9 +125,8 @@ class WebViewHost(
      * addJavascriptInterface ever runs against it (the W3 exam WebView is a
      * different view, see [attachExamBridge]).
      */
-    fun attachJsBridge(bridge: CmsJsBridge) {
-        webView.addJavascriptInterface(bridge, CmsJsBridge.JS_NAME)
-    }
+    fun attachSecureBridge(backend: CmsJsBridge, allowedOrigin: android.net.Uri): Boolean =
+        com.cms.student.bridge.secure.SecureMessageBridge.attach(webView, allowedOrigin, backend)
 
     /**
      * W3 (UX 2A): exposes the DEDICATED offline-exam bridge of the exam WebView as
