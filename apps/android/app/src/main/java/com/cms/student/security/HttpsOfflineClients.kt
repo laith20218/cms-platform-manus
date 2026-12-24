@@ -169,9 +169,9 @@ class HttpsOfflinePackageClient(
      * simply never fires — the caller keeps its honest indeterminate state.
      */
     /**
-     * The student's ENTITLED subject list (GET subjects/my-subjects) — the
-     * practice-package download entry point. Bearer-only (no X-Entitlement):
-     * the API derives the scopes from the student's active subscriptions.
+     * The student's ENTITLED subject list (GET subjects/my-subjects), used by
+     * practice-package and library batch-download entry points. Bearer-only
+     * (no X-Entitlement): the API derives scopes from active subscriptions.
      * Returns id + Arabic name pairs, newest-auth contract only — never tokens.
      */
     fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
@@ -507,24 +507,6 @@ class HttpsOfflinePackageClient(
             throw OfflineTransportException(cause = error, message = "Favorites HTTPS transport failed")
         } finally {
             connection.disconnect()
-        }
-    }
-
-    /**
-     * Offline library batch-download — the student's ENTITLED subject list
-     * (GET subjects/my-subjects). Bearer-only (no X-Entitlement): the API
-     * derives the scopes from the student's active subscriptions. Returns
-     * id + Arabic name pairs, newest-auth contract only — never tokens.
-     */
-    fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
-        val response = request("GET", "subjects/my-subjects", session, null, emptyMap())
-        val items = response.getAsJsonArray("items") ?: return emptyList()
-        return items.mapNotNull { element ->
-            runCatching {
-                val obj = element.asJsonObject
-                val id = java.util.UUID.fromString(obj.get("id").asString)
-                id to (obj.get("nameAr")?.takeUnless { it.isJsonNull }?.asString ?: "")
-            }.getOrNull()
         }
     }
 
