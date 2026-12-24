@@ -1,8 +1,12 @@
 package com.cms.student.security
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.cms.student.media.batch.NativeLibraryFileRow
+import com.cms.student.media.batch.NativeLibraryFilePage
+import com.cms.student.media.batch.NativeLibraryFileDetail
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -164,6 +168,134 @@ class HttpsOfflinePackageClient(
      * integer percent of the reported length. Without Content-Length the callback
      * simply never fires — the caller keeps its honest indeterminate state.
      */
+    /**
+     * The student's ENTITLED subject list (GET subjects/my-subjects), used by
+     * practice-package and library batch-download entry points. Bearer-only
+     * (no X-Entitlement): the API derives scopes from active subscriptions.
+     * Returns id + Arabic name pairs, newest-auth contract only — never tokens.
+     */
+    fun mySubjects(session: OfflineSession): List<Pair<java.util.UUID, String>> {
+        val response = request("GET", "subjects/my-subjects", session, null, emptyMap())
+        val items = response.getAsJsonArray("items") ?: return emptyList()
+        return items.mapNotNull { element ->
+            runCatching {
+                val obj = element.asJsonObject
+                val id = java.util.UUID.fromString(obj.get("id").asString)
+                id to (obj.get("nameAr")?.takeUnless { it.isJsonNull }?.asString ?: "")
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * contentVersion 3 — the offline PRACTICE package download: same transport,
+     * headers, and envelope contract as [downloadWithProgress], scoped to
+     * SUBJECT-ONLY practice issuance (POST offline/practice/download). The
+     * practice payload carries the offline answer key + explanations; its
+     * synced activity lands in PRACTICE history only (never an official exam
+     * record) — the practice sync endpoint, not offline/sync, handles it.
+     */
+    override fun downloadPracticeWithProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        subjectId: java.util.UUID,
+        devicePublicKeySpkiBase64: String,
+        onProgress: (Int) -> Unit
+    ): OfflinePackageEnvelope {
+        require(entitlementToken.isNotBlank()) { "Entitlement token is required" }
+        require(devicePublicKeySpkiBase64.isNotBlank()) { "Android package public key is required" }
+        val body = JsonObject().apply {
+            addProperty("subjectId", subjectId.toString())
+        }
+        val response = request(
+            "POST",
+            "offline/practice/download",
+            session,
+            gson.toJson(body),
+            mapOf(
+                "X-Entitlement" to entitlementToken,
+                "X-Idempotency-Key" to java.util.UUID.randomUUID().toString(),
+                "X-Offline-Package-Public-Key" to devicePublicKeySpkiBase64
+            ),
+            onProgress = onProgress
+        )
+        return parseEnvelope(response)
+    }
+
+    /**
+     * Offline practice-history sync (Owner decision 2026-12): posts the
+     * package's answers to the PRACTICE sync endpoint — the records land in
+     * PracticeSession/PracticeAnswer ONLY (the API contract isolates them from
+     * every official exam/grade surface). Per-answer acknowledgments in
+     * submission order; the same OfflineAnswer structured payloads the legacy
+     * exam sync carries, serialized here in the ONLINE practice wire shape
+     * (single id / JSON array / JSON pairs / essay text / ordered array).
+     */
+    override fun syncPractice(
+        session: OfflineSession,
+        packageId: java.util.UUID,
+        answers: List<OfflineAnswer>
+    ): OfflinePracticeSyncResult {
+        val answersArray = JsonArray().apply {
+            answers.forEach { answer ->
+                add(JsonObject().apply {
+                    addProperty("questionId", answer.questionId.toString())
+                    addProperty("selectedAnswer", practiceSelectedAnswerOf(answer))
+                    addProperty("answeredAt", answer.answeredAt.toString())
+                    addProperty("durationSeconds", answer.durationSeconds)
+                    answer.attemptKey?.takeIf { it.isNotBlank() }?.let { addProperty("attemptKey", it) }
+                })
+            }
+        }
+        val body = JsonObject().apply {
+            addProperty("packageId", packageId.toString())
+            add("answers", answersArray)
+        }
+        val response = request(
+            "POST",
+            "offline/practice/sync",
+            session,
+            gson.toJson(body),
+            mapOf("X-Idempotency-Key" to java.util.UUID.randomUUID().toString())
+        )
+        return OfflinePracticeSyncResult(
+            totalSubmitted = response.requiredInt("totalSubmitted"),
+            accepted = response.requiredInt("accepted"),
+            rejected = response.requiredInt("rejected"),
+            results = response.getAsJsonArray("results")?.mapNotNull { element ->
+                if (!element.isJsonObject) null
+                else element.asJsonObject.let { result ->
+                    runCatching {
+                        OfflinePracticeAnswerAck(
+                            questionId = java.util.UUID.fromString(result.requiredString("questionId")),
+                            accepted = result.get("accepted")?.takeUnless { it.isJsonNull }?.asBoolean ?: false,
+                            isCorrect = result.get("isCorrect")?.takeUnless { it.isJsonNull }?.asBoolean,
+                            reason = result.get("reason")?.takeUnless { it.isJsonNull }?.asString
+                        )
+                    }.getOrNull()
+                }
+            } ?: emptyList()
+        )
+    }
+
+    /**
+     * Maps one stored offline answer to the ONLINE practice `selectedAnswer`
+     * wire string (exactly the shape the server grades): single option id,
+     * JSON id array (set semantics), JSON pairs array, essay text, or ordered
+     * JSON array (sequence semantics).
+     */
+    private fun practiceSelectedAnswerOf(answer: OfflineAnswer): String {
+        answer.selectedOptionId?.let { return it.toString() }
+        answer.selectedOptionIds?.let { ids -> return gson.toJson(ids.map { it.toString() }) }
+        answer.matchingPairs?.let { pairs ->
+            return gson.toJson(pairs.map { pair ->
+                mapOf("promptId" to pair.promptId.toString(), "targetId" to pair.targetId.toString())
+            })
+        }
+        answer.essayText?.let { return it }
+        answer.orderedOptionIds?.let { ids -> return gson.toJson(ids.map { it.toString() }) }
+        return ""
+    }
+
     override fun downloadWithProgress(
         session: OfflineSession,
         entitlementToken: String,
@@ -192,6 +324,255 @@ class HttpsOfflinePackageClient(
             onProgress = onProgress
         )
         return parseEnvelope(response)
+    }
+
+    /**
+     * Offline audio players — the server's saved listening position for one
+     * media asset (GET media/{assetType}/{assetId}/progress). Requires the
+     * signed-entitlement header pair; 204 (no progress yet) answers null.
+     * Offline/transport failures answer null — the local saved position stays
+     * authoritative.
+     */
+    fun mediaServerPosition(session: OfflineSession, entitlementToken: String, assetType: String, assetId: java.util.UUID): Int? {
+        val response = mediaRequestOrNull(session, entitlementToken, "GET", "media/$assetType/$assetId/progress", null)
+            ?: return null
+        return response.get("lastPositionSeconds")?.takeUnless { it.isJsonNull }?.asInt
+    }
+
+    /**
+     * Offline audio players — pushes the saved listening position
+     * (POST media/{assetType}/{assetId}/progress, body
+     * `{ positionSeconds, durationSeconds }`). Honest failure: false keeps
+     * the LOCAL position authoritative; the next online pass retries.
+     */
+    fun mediaSaveProgress(
+        session: OfflineSession,
+        entitlementToken: String,
+        assetType: String,
+        assetId: java.util.UUID,
+        positionSeconds: Int,
+        durationSeconds: Int
+    ): Boolean {
+        val body = JsonObject().apply {
+            addProperty("positionSeconds", positionSeconds.coerceAtLeast(0))
+            if (durationSeconds > 0) addProperty("durationSeconds", durationSeconds)
+        }
+        return mediaRequestOrNull(session, entitlementToken, "POST", "media/$assetType/$assetId/progress", gson.toJson(body)) != null
+    }
+
+    /**
+     * Offline audio players — pushes ONE local bookmark
+     * (POST media/{assetType}/{assetId}/bookmarks, body
+     * `{ startSeconds, endSeconds, label }`). True only on the server's 2xx
+     * — the caller flips its synced flag EXACTLY then (never before).
+     */
+    fun mediaCreateBookmark(
+        session: OfflineSession,
+        entitlementToken: String,
+        assetType: String,
+        assetId: java.util.UUID,
+        startSeconds: Int,
+        endSeconds: Int,
+        label: String
+    ): Boolean {
+        val body = JsonObject().apply {
+            addProperty("startSeconds", startSeconds.coerceAtLeast(0))
+            addProperty("endSeconds", endSeconds.coerceAtLeast(startSeconds.coerceAtLeast(0)))
+            addProperty("label", label)
+        }
+        return mediaRequestOrNull(session, entitlementToken, "POST", "media/$assetType/$assetId/bookmarks", gson.toJson(body)) != null
+    }
+
+    /**
+     * Shared transport for the media progress/bookmarks calls. Unlike
+     * [request] this path TOLERATES an empty 204 (the GET-progress contract)
+     * and returns null for it; any non-2xx also answers null (honest failure,
+     * the caller keeps its local state).
+     */
+    private fun mediaRequestOrNull(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        body: String?
+    ): JsonObject? {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) return null
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Media playback transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body) }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code == 204) return null
+            if (code !in 200..299) return null
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            anchorFromServerResponse(connection)
+            if (text.isBlank()) return null
+            return runCatching {
+                JsonParser.parseString(text).takeIf { it.isJsonObject }?.asJsonObject
+            }.getOrNull()
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Media playback HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Offline question-bank — adds one QUESTION favorite server-side
+     * (POST favorites, body `{questionId}`). Requires the signed-entitlement
+     * header pair (X-Entitlement + X-Installation-Id, validated against the
+     * student). Idempotent by contract: 201 (new) or 200 (already present)
+     * both answer true; a transport/4xx/5xx failure answers false and the
+     * caller keeps its local desired-op queued (honest retry).
+     */
+    fun addQuestionFavorite(session: OfflineSession, entitlementToken: String, questionId: java.util.UUID): Boolean =
+        favoriteRequest(session, entitlementToken, "POST", "favorites", questionId)
+
+    /**
+     * Offline question-bank — removes one QUESTION favorite server-side
+     * (DELETE favorites/questions/{id}). Idempotent by contract (204 both when
+     * present and when already gone). Same honest-failure semantics as
+     * [addQuestionFavorite].
+     */
+    fun removeQuestionFavorite(session: OfflineSession, entitlementToken: String, questionId: java.util.UUID): Boolean =
+        favoriteRequest(session, entitlementToken, "DELETE", "favorites/questions/$questionId", questionId)
+
+    /**
+     * Shared transport for the two favorites ops. Unlike [request] this path
+     * TOLERATES an empty 204 response (the DELETE contract) and never tries
+     * to parse a JSON body — only the status decides. 2xx = confirmed;
+     * anything else keeps the caller's queued op untouched.
+     */
+    private fun favoriteRequest(
+        session: OfflineSession,
+        entitlementToken: String,
+        method: String,
+        path: String,
+        questionId: java.util.UUID
+    ): Boolean {
+        if (session.accessToken.isBlank() || session.installationId.isBlank() || entitlementToken.isBlank()) {
+            return false
+        }
+        val url = baseUri.resolve(path).toURL()
+        val connection = (url.openConnection() as? HttpsURLConnection)
+            ?: throw OfflineTransportException(message = "Favorites transport requires HTTPS")
+        try {
+            connection.requestMethod = method
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
+            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.useCaches = false
+            connection.setRequestProperty("Accept", "application/json")
+            OfflineCertificatePinning.applyTo(connection, pinnedSocketFactory)
+            OfflineRequestHeaders.authenticated(session).forEach { (name, value) ->
+                connection.setRequestProperty(name, value)
+            }
+            connection.setRequestProperty("X-Entitlement", entitlementToken)
+            if (method == "POST") {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use {
+                    it.write(gson.toJson(JsonObject().apply { addProperty("questionId", questionId.toString()) }))
+                }
+            }
+            val code = connection.responseCode
+            connection.errorStream?.close()
+            if (code !in 200..299) return false
+            // F12 — a confirmed favorites call is a successful server response:
+            // re-anchor the trusted clock.
+            anchorFromServerResponse(connection)
+            return true
+        } catch (error: OfflineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw OfflineTransportException(cause = error, message = "Favorites HTTPS transport failed")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Offline library batch-download — one subject's LIBRARY FILE LIST
+     * (GET library/subject/{subjectId}?page&pageSize, X-Entitlement gated
+     * against that subject). Returns the paged rows the batch screen
+     * renders: id / PascalCase type / title / bytes / pagesCount.
+     */
+    fun librarySubjectFiles(
+        session: OfflineSession,
+        entitlementToken: String,
+        subjectId: java.util.UUID,
+        page: Int,
+        pageSize: Int
+    ): NativeLibraryFilePage {
+        val response = request(
+            "GET",
+            "library/subject/$subjectId?page=$page&pageSize=$pageSize",
+            session,
+            null,
+            mapOf("X-Entitlement" to entitlementToken)
+        )
+        val items = response.getAsJsonArray("items") ?: java.util.Collections.emptyList()
+        val rows = items.mapNotNull { element ->
+            runCatching {
+                val obj = element.asJsonObject
+                NativeLibraryFileRow(
+                    id = java.util.UUID.fromString(obj.get("id").asString),
+                    apiType = obj.get("type")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                    title = obj.get("title")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                    bytes = obj.get("fileSize")?.takeUnless { it.isJsonNull }?.asLong
+                )
+            }.getOrNull()
+        }
+        val total = response.get("total")?.takeUnless { it.isJsonNull }?.asInt ?: rows.size
+        return NativeLibraryFilePage(rows, total)
+    }
+
+    /**
+     * Offline library batch-download — one file's DETAIL (GET library/{id},
+     * X-Entitlement gated) — the batch screen resolves the file's MIME
+     * (`fileFormat`) so the cache downloads under the RIGHT MediaKind, exactly
+     * the way the web bulk flow resolves types before ensureLocal.
+     */
+    fun libraryFileDetail(
+        session: OfflineSession,
+        entitlementToken: String,
+        fileId: java.util.UUID
+    ): NativeLibraryFileDetail? {
+        val response = runCatching {
+            request(
+                "GET",
+                "library/$fileId",
+                session,
+                null,
+                mapOf("X-Entitlement" to entitlementToken)
+            )
+        }.getOrNull() ?: return null
+        return NativeLibraryFileDetail(
+            id = fileId,
+            title = response.get("title")?.takeUnless { it.isJsonNull }?.asString,
+            mime = response.get("fileFormat")?.takeUnless { it.isJsonNull }?.asString,
+            subjectId = response.get("subjectId")?.takeUnless { it.isJsonNull }?.asString
+                ?.let { runCatching { java.util.UUID.fromString(it) }.getOrNull() }
+        )
     }
 
     override fun sync(session: OfflineSession, request: OfflineSyncRequest): OfflineSyncResult {

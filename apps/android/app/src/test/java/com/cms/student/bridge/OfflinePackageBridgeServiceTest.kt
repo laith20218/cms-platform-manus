@@ -564,6 +564,7 @@ class OfflinePackageBridgeServiceTest {
         assertEquals(listOf(subjectId.toString()), row.get("subjectIds").asJsonArray.map { it.asString })
         assertEquals("active", row.get("status").asString)
         assertEquals(now.plusSeconds(3600).toString(), row.get("expiresAt").asString)
+        assertEquals(1, row.get("contentVersion").asInt)
         assertEquals(1, row.get("questionCount").asInt)
         assertEquals(1, row.get("pendingAnswerCount").asInt)
         assertEquals(now.minusSeconds(60).toString(), row.get("downloadedAt").asString)

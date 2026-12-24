@@ -391,6 +391,23 @@ public class FavoriteList : AuditableEntity
     }
 
     /// <summary>
+    /// Offline lists sync (Owner decision 2026-12): creates the row with the
+    /// CLIENT's stable list id (generated offline, applied verbatim on sync)
+    /// so offline-created lists keep one identity across the offline/online
+    /// boundary. The id must be a client-generated GUID — ownership is still
+    /// enforced on every later op, and a colliding id is handled honestly by
+    /// the sync handler (idempotent ack / revive / reject), never a silent
+    /// overwrite.
+    /// </summary>
+    public static FavoriteList CreateWithId(Guid id, Guid studentId, string name, string? description, string? color)
+    {
+        var list = Create(studentId, name, description, color);
+        if (id != Guid.Empty)
+            list.Id = id;
+        return list;
+    }
+
+    /// <summary>
     /// Partial update (rename / re-color): null fields stay unchanged; a name must stay
     /// non-empty. Empty strings clear Description/Color back to null.
     /// </summary>

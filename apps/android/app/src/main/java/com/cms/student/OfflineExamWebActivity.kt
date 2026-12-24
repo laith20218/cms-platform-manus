@@ -15,10 +15,12 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.cms.student.bridge.OfflineExamBridge
+import com.cms.student.bridge.OfflineExamLaunchPolicy
 import com.cms.student.bridge.OfflineExamSessionRunner
 import com.cms.student.bridge.OfflineOpenDecisions
 import com.cms.student.security.OfflineSyncDisposition
 import com.cms.student.security.OfflineSyncOutcome
+import com.cms.student.shell.BridgeCurrentUrlHolder
 import com.cms.student.shell.ShellError
 import com.cms.student.shell.ShellUrlPolicy
 import com.cms.student.shell.WatermarkOverlay
@@ -56,10 +58,28 @@ class OfflineExamWebActivity : AppCompatActivity() {
     private lateinit var host: WebViewHost
     private lateinit var packageId: UUID
 
+    /**
+     * Main-frame URL snapshot for the `CmsOfflineExam` bridge — same threading
+     * fix as ShellActivity: `@JavascriptInterface` methods run on the
+     * JavaBridge thread, so they read this holder (fed on the UI thread from
+     * [WebViewHost]'s onPageStarted callback, cleared on destroy) instead of
+     * `webView.url` (a UI-thread API that crashed the equivalent
+     * `hasNativeShell()` call on the shell bridge).
+     */
+    private val bridgeCurrentUrl = BridgeCurrentUrlHolder()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Block screenshots and recents thumbnails — same protection as the shell.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        if (!OfflineExamLaunchPolicy.canLaunchOfficialExamOffline()) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setMessage(R.string.offline_official_exam_requires_internet)
+                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+            return
+        }
         packageId = intent.getStringExtra(EXTRA_PACKAGE_ID)?.let(UUID::fromString) ?: run { finish(); return }
         buildContentView()
         // Offline completion follow-up (Owner decision 10): the published
@@ -71,7 +91,7 @@ class OfflineExamWebActivity : AppCompatActivity() {
         // load then shows the honest configuration error instead of loading.
         val urlPolicy = ShellUrlPolicy.fromBaseUrl(BuildConfig.STUDENT_WEB_BASE_URL)
             ?: ShellUrlPolicy.allowNothing()
-        host = WebViewHost(webView, urlPolicy, ::showError)
+        host = WebViewHost(webView, urlPolicy, ::showError, onPageUrlChanged = { bridgeCurrentUrl.update(it) })
         host.attach()
 
         // W3 (UX 2A): the exam webview's runtime facade — the SAME coordinator
@@ -126,7 +146,7 @@ class OfflineExamWebActivity : AppCompatActivity() {
         // the hardening settings, exactly like the shell's CmsNative injection.
         host.attachExamBridge(
             OfflineExamBridge(
-                currentUrl = { webView.url },
+                currentUrl = { bridgeCurrentUrl.current() },
                 urlPolicy = urlPolicy,
                 payloadProvider = { runner.stateSnapshot() },
                 answerCapture = { questionId, optionId, durationSeconds ->
@@ -183,6 +203,9 @@ class OfflineExamWebActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         executor.shutdownNow()
+        // Clear the bridge URL snapshot BEFORE the WebView dies — a stale
+        // allowed-origin URL must never authorize a late bridge call.
+        bridgeCurrentUrl.clear()
         host.destroy()
         super.onDestroy()
     }
