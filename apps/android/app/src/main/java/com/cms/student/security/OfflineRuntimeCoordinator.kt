@@ -558,7 +558,7 @@ class OfflineRuntimeCoordinator(
             val envelope = runCatching {
                 gson.fromJson(text, OfflinePracticeEnvelopeWire::class.java)
             }.getOrNull() ?: return null
-            if (!envelope.isPractice) return null
+            if (!envelope.hasSupportedSchema) return null
             envelope.questions ?: return null
         } else {
             gson.fromJson(text, object : TypeToken<List<OfflineQuestion>>() {}.type) ?: return null

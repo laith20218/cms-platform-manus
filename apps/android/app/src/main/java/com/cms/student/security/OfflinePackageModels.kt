@@ -200,6 +200,7 @@ data class OfflinePracticeEnvelopeWire(
     }
 
     val isPractice: Boolean get() = kind == KIND_PRACTICE
+    val hasSupportedSchema: Boolean get() = isPractice && schemaVersion == SCHEMA_VERSION
 }
 
 /** One prompt→target pair of a Matching (وصل) offline answer (the F4 structured capture payload). */

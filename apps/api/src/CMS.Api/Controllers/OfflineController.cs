@@ -109,6 +109,49 @@ public class OfflineController : ControllerBase
     }
 
     /// <summary>
+    /// Download an offline PRACTICE package (contentVersion 3 — the offline
+    /// question-bank learning contract): the full published practice bank of
+    /// the subject with the answer key + explanations inside the SAME
+    /// AES-256-GCM encrypted envelope, anchored to the subject's practice
+    /// anchor exam. Correctness feedback is IMMEDIATE on the device; the
+    /// synced activity lands in PRACTICE history only — never an official
+    /// exam attempt, grade, or score.
+    /// </summary>
+    [HttpPost("practice/download")]
+    public async Task<IActionResult> DownloadPracticePackage(
+        [FromBody] DownloadPracticePackageRequestDto request, CancellationToken ct)
+    {
+        var studentId = GetStudentId();
+        if (request.SubjectId == Guid.Empty) return BadRequest("SubjectId is required");
+        var installationId = Request.Headers["X-Installation-Id"].FirstOrDefault()
+            ?? Request.Headers["X-Device-Fingerprint"].FirstOrDefault();
+        var idempotencyKey = Request.Headers["X-Idempotency-Key"].FirstOrDefault();
+        var offlinePackagePublicKeySpki = Request.Headers["X-Offline-Package-Public-Key"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(installationId) || string.IsNullOrWhiteSpace(idempotencyKey))
+            return BadRequest("X-Installation-Id and X-Idempotency-Key are required");
+        var rejection = await RequireEntitlementAsync(studentId, request.SubjectId, ct);
+        if (rejection is not null) return rejection;
+        var result = await _mediator.Send(new DownloadOfflinePracticePackageCommand(
+            studentId, request.SubjectId, idempotencyKey, installationId, offlinePackagePublicKeySpki), ct);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Sync offline PRACTICE answers into practice history ONLY —
+    /// PracticeSession/PracticeAnswer upserts (latest-wins per question when
+    /// newer than the stored answer). NEVER an official exam attempt, grade,
+    /// or score write; the tests prove the isolation.
+    /// </summary>
+    [HttpPost("practice/sync")]
+    public async Task<ActionResult<SyncOfflinePracticeResultDto>> SyncPracticeAnswers(
+        [FromBody] SyncOfflinePracticeDto request, CancellationToken ct)
+    {
+        var result = await _mediator.Send(new SyncOfflinePracticeCommand(
+            GetStudentId(), request.PackageId, request.Answers), ct);
+        return Ok(result);
+    }
+
+    /// <summary>
     /// Sync offline answers when back online.
     /// Server verifies each answer and records attempt logs.
     /// </summary>
@@ -153,6 +196,9 @@ public class OfflineController : ControllerBase
         return NoContent();
     }
 }
+
+/// <summary>Request DTO for downloading an offline PRACTICE package (subject-scoped).</summary>
+public record DownloadPracticePackageRequestDto(Guid SubjectId);
 
 /// <summary>
 /// Request DTO for downloading an offline package.

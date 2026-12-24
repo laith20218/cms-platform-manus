@@ -384,17 +384,19 @@ class OfflineExamSessionRunnerTest {
     }
 
     @Test
-    fun `openOnline null falls back to continueOffline and still publishes ready`() {
+    fun `official exam is denied when online opening fails and offline fallback is never called`() {
         val store = FakeStore(listOf(storedPackage()))
         val fakes = RuntimeFakes(questions(), emptyList())
         fakes.openOnlineResult = null
         fakes.continueOfflineResult = questions()
         val runner = runner(store, session, fakes)
         runner.start()
-        val ready = runner.stateSnapshot() as ExamPayloadState.Ready
-        assertTrue(ready.json.contains("\"pendingAnswers\":[]"))
+        assertEquals(
+            OfflineExamSessionRunner.DENIED_ONLINE_REQUIRED,
+            (runner.stateSnapshot() as ExamPayloadState.Denied).code
+        )
         assertEquals(1, fakes.openOnlineCalls)
-        assertEquals(1, fakes.continueOfflineCalls)
+        assertEquals(0, fakes.continueOfflineCalls)
     }
 
     @Test
@@ -419,16 +421,16 @@ class OfflineExamSessionRunnerTest {
     }
 
     @Test
-    fun `both open paths null deny with denied_package`() {
+    fun `online package rejection denies without trying a locally cached official exam`() {
         val store = FakeStore(listOf(storedPackage()))
         val fakes = RuntimeFakes(questions(), emptyList())
         fakes.openOnlineResult = null
         fakes.continueOfflineResult = null
         val runner = runner(store, session, fakes)
         runner.start()
-        assertEquals(OfflineExamSessionRunner.DENIED_PACKAGE, (runner.stateSnapshot() as ExamPayloadState.Denied).code)
+        assertEquals(OfflineExamSessionRunner.DENIED_ONLINE_REQUIRED, (runner.stateSnapshot() as ExamPayloadState.Denied).code)
         assertEquals(1, fakes.openOnlineCalls)
-        assertEquals(1, fakes.continueOfflineCalls)
+        assertEquals(0, fakes.continueOfflineCalls)
     }
 
     @Test

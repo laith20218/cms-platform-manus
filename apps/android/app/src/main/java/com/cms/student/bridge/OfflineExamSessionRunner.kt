@@ -117,12 +117,12 @@ class OfflineExamSessionRunner(
         // honest denied_clock code — the device clock cannot be trusted yet.
         val trustedNow = clock() ?: return ExamPayloadState.Denied(DENIED_CLOCK)
         if (!manifest.expiresAt.isAfter(trustedNow)) return ExamPayloadState.Denied(DENIED_PACKAGE)
-        // Online opening refreshes revocation. If disconnected, only an
-        // already-confirmed ACTIVE package inside the policy window may continue;
-        // no retry loop is created (same contract as OfflineExamActivity).
+        // Official examinations are online-only by product policy. A locally
+        // cached exam package must never become an offline exam merely because
+        // the online request failed; offline learning uses the dedicated v3
+        // practice player instead.
         val questions = runCatching { openOnline(packageId, subjectId) }.getOrNull()
-            ?: runCatching { continueOffline(packageId, subjectId) }.getOrNull()
-            ?: return ExamPayloadState.Denied(DENIED_PACKAGE)
+            ?: return ExamPayloadState.Denied(DENIED_ONLINE_REQUIRED)
         val pending = runCatching { pendingAnswers(packageId) }.getOrDefault(emptyList())
         return ExamPayloadState.Ready(payload(manifest, questions, pending))
     }
@@ -275,6 +275,7 @@ class OfflineExamSessionRunner(
 
         /** F3 — the stored package's content contract is newer than this build can parse. */
         const val DENIED_UNSUPPORTED_VERSION = "unsupported_version"
+        const val DENIED_ONLINE_REQUIRED = OfflineExamLaunchPolicy.DENIED_CODE
 
         /** The exam player understands the v2 exam contract ONLY (v3 = practice). */
         const val EXAM_SUPPORTED_CONTENT_VERSION = 2

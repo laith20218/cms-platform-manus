@@ -205,10 +205,10 @@ class OfflineExamActivity : AppCompatActivity() {
             return
         }
         executor.execute {
-            // Online opening refreshes revocation. If disconnected, only an already-confirmed
-            // active package inside the policy window may continue; no retry loop is created.
+            // Official examinations are online-only. Cached question-bank study
+            // is provided by the separate contentVersion-3 practice player.
             val openedOnline = runCatching { runtime.openOnline(packageId, subjectId) }.getOrNull()
-            val opened = openedOnline ?: runtime.continueOffline(packageId, subjectId)
+            val opened = openedOnline
             val savedAnswers = runtime.pendingAnswers(packageId)
             // F12 — resolve the trusted-clock uncertainty on the background thread
             // (the encrypted anchor store must never be touched on the UI thread).
@@ -222,7 +222,7 @@ class OfflineExamActivity : AppCompatActivity() {
                     status.text = if (clockUncertain) {
                         getString(R.string.offline_exam_denied_clock)
                     } else {
-                        getString(R.string.offline_exam_rejected)
+                        getString(R.string.offline_official_exam_requires_internet)
                     }
                 } else {
                     questions = opened

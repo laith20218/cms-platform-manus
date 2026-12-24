@@ -147,6 +147,20 @@ class OfflineCatalogActivity : MediaViewerActivity() {
             }
             visibility = View.GONE
         }
+        // Offline library batch-download: the native multi-file flow — the files
+        // tab header carries the entry so the student never has to download
+        // library files one by one manually again.
+        rootLayout.addView(Button(this).apply {
+            setText(R.string.batch_catalog_entry)
+            setOnClickListener {
+                runCatching {
+                    startActivity(
+                        com.cms.student.media.batch.OfflineLibraryBatchActivity.intent(this@OfflineCatalogActivity)
+                    )
+                }
+            }
+        })
+
         loginRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         loginRow?.addView(loginHint)
         loginRow?.addView(loginButton)
@@ -304,8 +318,25 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         pendingOperations.add(operation)
     }
 
-    /** Offline completion follow-up — a stored package opens the NATIVE exam player. */
+    /** Saved practice packages open the offline bank; official exam packages stay online-only. */
     private fun openPackage(row: CatalogPackageRow) {
+        if (com.cms.student.bridge.OfflineExamLaunchPolicy.isOfflinePracticePackage(row.contentVersion)) {
+            val subjectId = row.subjectId
+            if (subjectId == null) {
+                Toast.makeText(this, R.string.offline_catalog_package_unavailable, Toast.LENGTH_LONG).show()
+                return
+            }
+            runCatching {
+                startActivity(com.cms.student.bank.OfflineBankActivity.intent(this, row.packageId, subjectId))
+            }.onFailure {
+                Toast.makeText(this, R.string.offline_catalog_package_unavailable, Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        if (!com.cms.student.bridge.OfflineExamLaunchPolicy.canLaunchOfficialExamOffline()) {
+            Toast.makeText(this, R.string.offline_official_exam_requires_internet, Toast.LENGTH_LONG).show()
+            return
+        }
         val application = application as CmsApplication
         when (val decision = application.storedPackageOpenDecision(row.packageId)) {
             is OfflineOpenDecisions.StoredPackageOpenFallback.OpenOffline -> runCatching {
@@ -444,6 +475,8 @@ class OfflineCatalogActivity : MediaViewerActivity() {
         val packageId: UUID,
         /** The FIRST allowed subject id — the native bank's per-subject scope (null → no bank button). */
         val subjectId: UUID?,
+        /** Manifest content version; v3 is practice, older versions are official exam packages. */
+        val contentVersion: Int?,
         val expiresAt: Instant,
         val questionCount: Int?,
         val pendingAnswerCount: Int
@@ -532,6 +565,9 @@ class OfflineCatalogActivity : MediaViewerActivity() {
                     CatalogPackageRow(
                         packageId = packageId,
                         subjectId = subjectId,
+                        contentVersion = obj.get("contentVersion")?.takeUnless { it.isJsonNull }
+                            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+                            ?.asInt,
                         expiresAt = expiresAt,
                         questionCount = obj.get("questionCount")?.takeUnless { it.isJsonNull }?.asInt,
                         pendingAnswerCount = obj.get("pendingAnswerCount")?.takeUnless { it.isJsonNull }?.asInt ?: 0

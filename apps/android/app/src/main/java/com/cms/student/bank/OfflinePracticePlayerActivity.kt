@@ -196,12 +196,14 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
     // One question at a time — render, confirm, retry, navigate
     // =====================================================================
 
-    private fun renderQuestion() {
+    private fun renderQuestion(preserveDraft: Boolean = false) {
         val current = questions.getOrNull(questionIndex) ?: return
         content.removeAllViews()
-        questionStartedAt = Instant.now()
-        lastVerdict = null
-        resetDraft()
+        if (!preserveDraft) {
+            questionStartedAt = Instant.now()
+            lastVerdict = null
+            resetDraft()
+        }
 
         content.addView(TextView(this).apply {
             text = getString(R.string.offline_exam_progress_fmt, questionIndex + 1, questions.size)
@@ -287,7 +289,9 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
     private fun renderOrdering(current: OfflineQuestion) {
         val optionIds = current.options.map { it.id }
         if (optionIds.isEmpty()) return
-        orderingArrangement = OrderingArrangement.initialDisplayOrder(current.id, optionIds)
+        if (orderingArrangement.size != optionIds.size || orderingArrangement.toSet() != optionIds.toSet()) {
+            orderingArrangement = OrderingArrangement.initialDisplayOrder(current.id, optionIds)
+        }
         val optionsById = current.options.associateBy { it.id }
         orderingArrangement.forEachIndexed { index, optionId ->
             val option = optionsById[optionId] ?: return@forEachIndexed
@@ -314,7 +318,7 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
 
     private fun moveOrdering(position: Int, delta: Int) {
         orderingArrangement = OrderingArrangement.moveOption(orderingArrangement, position, delta)
-        renderQuestion()
+        renderQuestion(preserveDraft = true)
     }
 
     private fun renderMatching(current: OfflineQuestion) {
