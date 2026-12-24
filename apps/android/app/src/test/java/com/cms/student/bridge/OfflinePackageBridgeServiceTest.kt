@@ -133,10 +133,11 @@ class OfflinePackageBridgeServiceTest {
         pkgId: UUID = packageId,
         owner: UUID = userId,
         subjects: List<UUID> = listOf(subjectId),
+        contentVersion: Int = 1,
         issuedAt: Instant = now.minusSeconds(60),
         expiresAt: Instant = now.plusSeconds(3600)
     ) = com.cms.student.security.OfflinePackageEnvelope(
-        com.cms.student.security.OfflinePackageManifest(pkgId, owner, installation, 1, subjects, issuedAt, expiresAt, "nonce", "aad", "signature"),
+        com.cms.student.security.OfflinePackageManifest(pkgId, owner, installation, contentVersion, subjects, issuedAt, expiresAt, "nonce", "aad", "signature"),
         "ciphertext", "tag", "wrapped", "release-token"
     )
 
@@ -147,10 +148,11 @@ class OfflinePackageBridgeServiceTest {
         questionIds: List<UUID> = emptyList(),
         answers: List<OfflineAnswer> = emptyList(),
         /** W3 — the persisted omitted-image aggregate; null (default) = legacy/not-yet-parsed record. */
-        omittedImageCount: Int? = null
+        omittedImageCount: Int? = null,
+        contentVersion: Int = 1
     ): StoredOfflinePackage = StoredOfflinePackage(
         version = 1,
-        envelope = envelope(pkgId = pkgId, expiresAt = expiresAt),
+        envelope = envelope(pkgId = pkgId, contentVersion = contentVersion, expiresAt = expiresAt),
         lastConfirmedStatus = status,
         lastConfirmedAt = now,
         answers = answers,
@@ -188,6 +190,7 @@ class OfflinePackageBridgeServiceTest {
         executor: Executor = Executor { it.run() },
         listMax: Int = 200,
         examLauncher: (String) -> Unit = {},
+        practiceLauncher: ((String, String) -> Unit)? = null,
         combinedUsedBytes: () -> Long = { -1L },
         availableDiskBytes: () -> Long = { Long.MAX_VALUE },
         sharedQuota: com.cms.student.media.SharedQuotaLedger? = null,
@@ -200,6 +203,7 @@ class OfflinePackageBridgeServiceTest {
         executor = executor,
         clock = { now },
         examLauncher = examLauncher,
+        practiceLauncher = practiceLauncher,
         packageListMax = listMax,
         combinedUsedBytes = combinedUsedBytes,
         availableDiskBytes = availableDiskBytes,
@@ -234,6 +238,29 @@ class OfflinePackageBridgeServiceTest {
             service.downloadOfflinePackage(requestJson(subjectId))
         )
         assertTrue(executor.runnables.isEmpty())
+    }
+
+    @Test
+    fun `practice download uses its dedicated facade and cannot enter through generic endpoint`() {
+        var practiceSubject: UUID? = null
+        var genericCalls = 0
+        val facade = object : AuthenticatedOfflineRuntimeFacade {
+            override fun download(session: OfflineSession, subjectId: UUID?, examId: UUID?): UUID? {
+                genericCalls++
+                return packageId
+            }
+
+            override fun downloadPractice(session: OfflineSession, subjectId: UUID, onProgress: (Int) -> Unit): UUID? {
+                practiceSubject = subjectId
+                return packageId
+            }
+        }
+        val service = service(runtime = { facade }, nativeSession = OfflineSession(userId, "native-token", installation))
+        val request = """{"subjectId":"$subjectId","practice":true}"""
+        assertEquals(OfflinePackageBridgeService.INVALID_ARGS, service.downloadOfflinePackage(request))
+        assertEquals(OfflinePackageBridgeService.QUEUED, service.downloadOfflinePracticePackage(request))
+        assertEquals(subjectId, practiceSubject)
+        assertEquals(0, genericCalls)
     }
 
     @Test
@@ -754,6 +781,32 @@ class OfflinePackageBridgeServiceTest {
         )
         assertEquals(OfflinePackageBridgeService.OPENING, service.openOfflineExam(packageId.toString()))
         assertEquals(listOf(packageId.toString()), launches)
+    }
+
+    @Test
+    fun `contentVersion 3 opens practice player while v2 stays on the existing player`() {
+        val examLaunches = mutableListOf<String>()
+        val practiceLaunches = mutableListOf<Pair<String, String>>()
+        val session = OfflineSession(userId, "native-token", installation)
+        val practiceService = service(
+            store = FakeStore(listOf(storedPackage(contentVersion = OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION))),
+            nativeSession = session,
+            examLauncher = { examLaunches += it },
+            practiceLauncher = { package, subject -> practiceLaunches += package to subject }
+        )
+        assertEquals(OfflinePackageBridgeService.OPENING, practiceService.openOfflineExam(packageId.toString()))
+        assertEquals(listOf(packageId.toString() to subjectId.toString()), practiceLaunches)
+        assertTrue(examLaunches.isEmpty())
+
+        val legacyService = service(
+            store = FakeStore(listOf(storedPackage(pkgId = otherSubjectId, contentVersion = 2))),
+            nativeSession = session,
+            examLauncher = { examLaunches += it },
+            practiceLauncher = { package, subject -> practiceLaunches += package to subject }
+        )
+        assertEquals(OfflinePackageBridgeService.OPENING, legacyService.openOfflineExam(otherSubjectId.toString()))
+        assertEquals(listOf(otherSubjectId.toString()), examLaunches)
+        assertEquals(1, practiceLaunches.size)
     }
 
     @Test

@@ -86,10 +86,6 @@ class WebViewHost(
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
 
-            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                urlSnapshot.publish(url)
-            }
-
             override fun onPageFinished(view: WebView, url: String) {
                 urlSnapshot.publish(url)
             }
@@ -109,6 +105,7 @@ class WebViewHost(
                 // holder BEFORE any page script can call the bridges. Note this is
                 // a NAVIGATION-POLICY guard only — it does not authenticate the
                 // calling frame (see BridgeCurrentUrlHolder for the threat model).
+                urlSnapshot.publish(url)
                 onPageUrlChanged?.invoke(url)
                 super.onPageStarted(view, url, favicon)
             }

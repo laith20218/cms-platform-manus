@@ -69,7 +69,7 @@ class SecureMessageBridgeInstrumentationTest {
           var results = { secure: typeof window.cmsNativeSecure,
                           legacy: typeof window.CmsNative,
                           reply: 'unreported', malformed: 'unreported',
-                          oversized: 'unreported', iframe: 'unreported' };
+                          oversized: 'unreported', practice: 'unreported', iframe: 'unreported' };
           window.__probe = results;
 
           // Cross-origin IFRAME: the injected object must NOT exist inside a
@@ -91,12 +91,16 @@ class SecureMessageBridgeInstrumentationTest {
                   results.malformed = (env.ok === false && env.code) ? env.code : 'bad';
                 } else if (env.id === 'probe-big-1') {
                   results.oversized = (env.ok === false && env.code === 'oversized') ? 'ok' : 'bad';
+                } else if (env.id === 'probe-practice-1') {
+                  results.practice = (env.ok === true && env.result === 'practice-routed') ? 'ok' : 'bad';
                 }
               } catch (err) { results.reply = 'parse-error'; }
             };
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-ok-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('not json at all');
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-big-1","cap":"persistence.seal","args":{"plaintext":"' + 'a'.repeat(17000) + '"}}');
+            var practiceRequest = JSON.stringify({ subjectId: '11111111-2222-4333-8444-555555555555', practice: true });
+            window.cmsNativeSecure.postMessage(JSON.stringify({ v: 1, id: 'probe-practice-1', cap: 'packages.downloadPractice', args: { requestJson: practiceRequest } }));
           }
         })();
     """.trimIndent()
@@ -121,6 +125,8 @@ class SecureMessageBridgeInstrumentationTest {
                 override fun listOfflinePackages(): String = "[]"
                 override fun listOfflineAdminRevocations(): String = "[]"
                 override fun downloadOfflinePackage(requestJson: String?): String = "invalid_args"
+                override fun downloadOfflinePracticePackage(requestJson: String?): String =
+                    if (requestJson?.contains("11111111-2222-4333-8444-555555555555") == true) "practice-routed" else "invalid_args"
                 override fun offlinePackageStatus(packageId: String?): String = "absent"
                 override fun removeOfflinePackage(packageId: String?): String = "absent"
                 override fun removeOfflinePackageConfirmed(packageId: String?): String = "absent"
@@ -273,6 +279,8 @@ class SecureMessageBridgeInstrumentationTest {
                     malformed == "not_json" || malformed == "bad_version" || malformed == "not_object" || malformed == "bad_args")
                 // (4) oversized payload → the oversized code.
                 assertEquals_or("oversized", awaitProbe(probe, "oversized"), "ok")
+                // The new training download is reachable through this channel, not a legacy JS interface.
+                assertEquals_or("practice", awaitProbe(probe, "practice"), "ok")
                 // (5) the cross-origin iframe never received the object.
                 assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20), "undefined")
 

@@ -178,6 +178,10 @@ class SecureMessageBridge(
             val requestJson = SecureBridgeProtocol.stringArg(request, "requestJson") ?: return SecuredArgs.INVALID
             backend.downloadOfflinePackage(requestJson)
         }
+        SecureBridgeProtocol.Capabilities.PACKAGES_DOWNLOAD_PRACTICE -> {
+            val requestJson = SecureBridgeProtocol.stringArg(request, "requestJson") ?: return SecuredArgs.INVALID
+            backend.downloadOfflinePracticePackage(requestJson)
+        }
         SecureBridgeProtocol.Capabilities.PACKAGES_STATUS -> {
             val packageId = SecureBridgeProtocol.stringArg(request, "packageId") ?: return SecuredArgs.INVALID
             backend.offlinePackageStatus(packageId)

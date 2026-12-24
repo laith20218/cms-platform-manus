@@ -594,6 +594,7 @@ class OfflinePracticePlayerActivity : AppCompatActivity() {
 
         fun intent(context: Context, packageId: UUID, subjectId: UUID): Intent =
             Intent(context, OfflinePracticePlayerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(EXTRA_PACKAGE_ID, packageId.toString())
                 putExtra(EXTRA_SUBJECT_ID, subjectId.toString())
             }

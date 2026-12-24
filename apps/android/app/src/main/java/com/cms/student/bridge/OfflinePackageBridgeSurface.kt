@@ -16,6 +16,10 @@ interface OfflinePackageBridgeSurface {
     /** Starts (or answers) a package download from the serialized web request JSON. */
     fun downloadOfflinePackage(requestJson: String?): String
 
+    /** Starts a subject-scoped contentVersion-3 PRACTICE download, never an official exam package. */
+    fun downloadOfflinePracticePackage(requestJson: String?): String =
+        OfflinePackageBridgeService.DENIED_DISABLED
+
     /** `absent | queued | downloading | ready | revoked | denied_auth | error:<code>`. */
     fun offlinePackageStatus(packageId: String?): String
 

@@ -29,6 +29,7 @@ import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
 interface CmsNativePackageBridge {
   listOfflinePackages(): string;
   downloadOfflinePackage(requestJson: string): string;
+  downloadOfflinePracticePackage?(requestJson: string): string;
   offlinePackageStatus(packageId: string): string;
   removeOfflinePackage(packageId: string): string;
   /**
@@ -96,6 +97,8 @@ export interface NativeOfflinePackageRow {
    * to the PRE-W3 row shape, never a fake count).
    */
   omittedImageCount?: number;
+  /** Manifest format version; v3 denotes offline training-bank content. */
+  contentVersion?: number;
 }
 
 /** Request payload for downloadOfflinePackage — serialized by the wrapper itself. */
@@ -108,6 +111,8 @@ export interface NativeOfflinePackageDownloadInput {
   accessToken?: string;
   /** Display hint the native list echoes back. */
   title?: string;
+  /** Set only for a subject-scoped offline training-bank package. */
+  practice?: boolean;
 }
 
 const PACKAGE_STATUSES: ReadonlyArray<NativeOfflinePackageRow['status']> = ['active', 'unknown', 'revoked'];
@@ -189,6 +194,7 @@ export function nativeListOfflinePackages(): NativeOfflinePackageRow[] | null {
         // W3: bounded optional count — undefined when the native row omits it or
         // sends junk (never coerced to 0; the panel only warns on a real > 0).
         omittedImageCount: validCount(row.omittedImageCount),
+        contentVersion: validCount(row.contentVersion),
       });
     }
     return rows;
@@ -219,6 +225,23 @@ export function nativeDownloadOfflinePackage(input: NativeOfflinePackageDownload
   if (title) request.title = title.slice(0, MAX_PACKAGE_TITLE_LENGTH);
   try {
     const code = bridge.downloadOfflinePackage(JSON.stringify(request));
+    return typeof code === 'string' && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Starts a subject-only contentVersion-3 training download through its dedicated API. */
+export function nativeDownloadOfflinePracticePackage(input: NativeOfflinePackageDownloadInput): string | null {
+  const bridge = readPackageBridge();
+  if (!bridge || typeof bridge.downloadOfflinePracticePackage !== 'function') return null;
+  const subjectId = input.subjectId?.trim();
+  if (!subjectId || input.examId?.trim()) return null;
+  const request: Record<string, string | boolean> = { subjectId, practice: true };
+  const accessToken = input.accessToken?.trim();
+  if (accessToken) request.accessToken = accessToken;
+  try {
+    const code = bridge.downloadOfflinePracticePackage(JSON.stringify(request));
     return typeof code === 'string' && code.length > 0 ? code : null;
   } catch {
     return null;
@@ -281,9 +304,10 @@ export function nativeOfflinePackageRequestStatus(input: NativeOfflinePackageDow
   const subjectId = input.subjectId?.trim();
   const examId = input.examId?.trim();
   if (!subjectId && !examId) return 'unsupported';
-  const request: Record<string, string> = {};
+  const request: Record<string, string | boolean> = {};
   if (subjectId) request.subjectId = subjectId;
   if (examId) request.examId = examId;
+  if (input.practice) request.practice = true;
   const accessToken = input.accessToken?.trim();
   if (accessToken) request.accessToken = accessToken;
   try {

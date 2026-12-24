@@ -22,7 +22,7 @@ import {
   nativeListOfflinePackages,
   nativeOpenOfflineExam,
   nativePackageDenyMessage,
-  nativeDownloadOfflinePackage,
+  nativeDownloadOfflinePracticePackage,
   nativeRemoveOfflinePackage,
   nativeRemoveOfflinePackageConfirmed,
   type NativeAdminRevocationNotice,
@@ -585,7 +585,7 @@ function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflin
 
   const requestPackage = (subject: MySubjectEntry) => {
     const token = readSession()?.accessToken;
-    const code = nativeDownloadOfflinePackage({ subjectId: subject.id, accessToken: token, title: subject.nameAr });
+    const code = nativeDownloadOfflinePracticePackage({ subjectId: subject.id, accessToken: token });
     if (code === 'queued' || code === 'started' || code === 'downloading') {
       setStates((current) => ({ ...current, [subject.id]: { phase: 'downloading' } }));
       toast.message(code === 'downloading' ? 'الحزمة قيد التنزيل بالفعل؛ لم يبدأ تنزيل مكرر.' : `بدأ تنزيل حزمة «${subject.nameAr}».`);
@@ -613,7 +613,7 @@ function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflin
         <div className="mt-0.5 rounded-xl bg-[var(--c-primary-50)] p-2 text-[var(--c-primary-700)]"><PackageOpen className="h-5 w-5" aria-hidden="true" /></div>
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-extrabold text-[var(--c-text)]">تنزيل حزمة مادة</h3>
-          <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">اختر مادة مخوّلًا بها لتنزيل أسئلتها وامتحاناتها.</p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--c-text-muted)]">نزّل بنك التدريب للمادة مع الإجابات والشروح؛ الامتحانات الرسمية تتطلب اتصالًا بالإنترنت.</p>
         </div>
         <button type="button" onClick={() => void refetch()} aria-label="تحديث المواد المصرح بها" data-testid="offline-subjects-refresh" className="rounded-lg p-2 text-[var(--c-text-muted)] hover:bg-[var(--c-bg-hover)]"><RefreshCw className="h-4 w-4" /></button>
       </div>
@@ -629,7 +629,7 @@ function SubjectPackageManager({ packages, onRefresh }: { packages: NativeOfflin
       ) : (
         <ul className="divide-y divide-[var(--c-border)]" data-testid="offline-subjects-list">
           {eligible.map((subject) => {
-            const saved = packages?.some((item) => item.status === 'active' && Date.parse(item.expiresAt) > Date.now() && item.subjectIds.includes(subject.id));
+            const saved = packages?.some((item) => item.contentVersion === 3 && item.status === 'active' && Date.parse(item.expiresAt) > Date.now() && item.subjectIds.includes(subject.id));
             const state = states[subject.id];
             return (
               <li key={subject.id} className="flex flex-wrap items-center gap-3 py-3" data-testid={`offline-subject-${subject.id}`}>
