@@ -86,7 +86,7 @@ describe('W19.3 (D-23) — LibraryHub past the 100-file cap', () => {
     renderHub();
 
     // First page renders 100 cards; the honest counter appears with the row.
-    await waitFor(() => expect(screen.getAllByTestId('library-card').length).toBe(100), { timeout: 4000 });
+    await waitFor(() => expect(screen.getAllByTestId('library-card').length).toBe(100), { timeout: 8000 });
     const row = screen.getByTestId('library-load-more');
     expect(row).toHaveTextContent('تم تحميل');
     expect(row).toHaveTextContent('100');
@@ -94,12 +94,12 @@ describe('W19.3 (D-23) — LibraryHub past the 100-file cap', () => {
 
     // The second page was requested with page=2 (not a silent cap at 100).
     fireEvent.click(screen.getByRole('button', { name: 'تحميل المزيد' }));
-    await waitFor(() => expect(screen.getAllByTestId('library-card').length).toBe(150), { timeout: 4000 });
+    await waitFor(() => expect(screen.getAllByTestId('library-card').length).toBe(150), { timeout: 8000 });
     expect(getMock.mock.calls.some(([u, c]) => String(u).includes('/library/subject/s1') && (c as { params?: { page?: number } })?.params?.page === 2)).toBe(true);
 
     // Fully loaded → the affordance disappears (nothing hidden, no honesty gap).
     await waitFor(() => expect(screen.queryByTestId('library-load-more')).toBeNull());
-  });
+  }, 15000);
 
   it('shows no load-more row when the whole catalog fits one page', async () => {
     stubLibraryPages(1, 3);

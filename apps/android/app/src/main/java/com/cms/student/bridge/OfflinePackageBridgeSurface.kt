@@ -10,7 +10,7 @@ package com.cms.student.bridge
  * apps/student-web/src/utils/native-packages.ts and must stay exact.
  */
 interface OfflinePackageBridgeSurface {
-    /** JSON array of safe package rows (packageId/subjectIds/status/expiresAt/counts). */
+    /** JSON array of safe package rows (identity, subject scope, status, content version and counts). */
     fun listOfflinePackages(): String
 
     /** Starts (or answers) a package download from the serialized web request JSON. */

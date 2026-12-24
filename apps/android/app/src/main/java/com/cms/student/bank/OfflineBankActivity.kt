@@ -146,6 +146,23 @@ class OfflineBankActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
+        // Offline practice (contentVersion 3): the interactive practice player
+        // over the package's questions — visible only for practice packages.
+        practicePracticeButton = Button(this).apply {
+            setText(R.string.practice_start_button)
+            visibility = View.GONE
+        }
+        header.addView(practicePracticeButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        practiceLegacyNotice = TextView(this).apply {
+            text = getString(R.string.practice_legacy_package_notice)
+            textSize = 12f
+            visibility = View.GONE
+            setPadding(0, 6, 0, 6)
+        }
+        header.addView(practiceLegacyNotice)
+
         searchInput = EditText(this).apply {
             hint = getString(R.string.bank_search_hint)
             setSingleLine(true)
@@ -328,10 +345,38 @@ class OfflineBankActivity : AppCompatActivity() {
                 return@openQuestions
             }
             questions = loaded
+            practicePackage = loaded.any { it.answerKey?.hasPayload() == true }
             rebuildFilters()
+            renderPracticeEntry()
             loadDerivedState()
         }
     }
+
+    /**
+     * contentVersion 3 practice packages carry the offline answer key — the
+     * bank offers the interactive PRACTICE player (immediate feedback, retry,
+     * practice-history sync). A v2 exam package (no keys) shows the honest
+     * legacy notice instead: the offline-exam flow is retired, and the
+     * student's unsynced answers still sync through the LEGACY path.
+     */
+    private var practicePackage: Boolean = false
+
+    private fun renderPracticeEntry() {
+        if (practicePracticeButton == null) return
+        if (practicePackage) {
+            practicePracticeButton?.visibility = View.VISIBLE
+            practiceLegacyNotice?.visibility = View.GONE
+            practicePracticeButton?.setOnClickListener {
+                runCatching { startActivity(OfflinePracticePlayerActivity.intent(this, packageId, subjectId)) }
+            }
+        } else {
+            practicePracticeButton?.visibility = View.GONE
+            practiceLegacyNotice?.visibility = View.VISIBLE
+        }
+    }
+
+    private var practicePracticeButton: Button? = null
+    private var practiceLegacyNotice: TextView? = null
 
     /** Pending drafts + accepted acks + favorites — the honest row state. */
     private fun loadDerivedState() {
@@ -359,6 +404,25 @@ class OfflineBankActivity : AppCompatActivity() {
 
     private fun syncAnswers() {
         val activeRuntime = runtime ?: return
+        // contentVersion 3 — practice packages sync through the PRACTICE
+        // endpoint (practice-history records ONLY); v2 exam packages keep the
+        // legacy path for their pending answers.
+        if (practicePackage) {
+            syncButton.isEnabled = false
+            statusLine.text = getString(R.string.practice_syncing)
+            (application as CmsApplication).practiceRepository()
+                .syncPractice(activeRuntime, packageId) { result ->
+                    if (isDestroyed || isFinishing) return@syncPractice
+                    syncButton.isEnabled = true
+                    statusLine.text = when {
+                        result == null -> getString(R.string.practice_sync_nothing_pending)
+                        result.rejected > 0 -> getString(R.string.practice_sync_rejected_fmt, result.accepted, result.rejected)
+                        else -> getString(R.string.practice_sync_accepted_fmt, result.accepted)
+                    }
+                    loadDerivedState()
+                }
+            return
+        }
         syncButton.isEnabled = false
         statusLine.text = getString(R.string.offline_exam_sync_checking)
         repository.syncPackage(activeRuntime, packageId) { result ->

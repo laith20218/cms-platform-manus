@@ -81,7 +81,14 @@
         <activity
             android:name=".bank.OfflineQuestionReviewActivity"
             android:exported="false" />
-        <!-- Offline library batch download: the native multi-file flow —
+            <!-- Offline practice player (contentVersion 3): the immediate-feedback
+                 practice experience over a practice package. -->
+            <activity
+                android:name=".bank.OfflinePracticePlayerActivity"
+                android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+                android:exported="false"
+                android:noHistory="true" />
+<!-- Offline library batch download: the native multi-file flow —
              entitled subjects → multi-select → one batch start with
              independent per-file states. In-app only, never exported. -->
         <activity
