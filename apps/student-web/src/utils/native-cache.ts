@@ -9,7 +9,6 @@
  * helpers surface as-is so the caller can fall back to the web path.
  */
 
-import { hasNativeShell } from './native-bridge';
 import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 // Offline follow-up (reqs. 13 + 22): the page's own web access token rides the
 // ensureLocal hints so the shell can EXCHANGE it (once, server-side) for the
@@ -27,11 +26,6 @@ interface CmsNativeCacheBridge {
   cacheStatus(contentId: string): string;
   /** Offline follow-up: cancellation of an in-flight media download (newer shells only). */
   cancelDownload?(contentId: string): string;
-}
-
-/** Offline follow-up (Owner decision) — the shared per-type storage summary surface. */
-interface CmsNativeStorageSummaryBridge {
-  getOfflineStorageSummary(): string;
 }
 
 /** Night Task 3 — the catalog surface (listCached/removeCached) the Batch-4
@@ -95,8 +89,7 @@ function readCacheBridge(): CmsNativeCacheBridge | null {
  */
 export function isNativeMediaCacheActive(): boolean {
   if (hasSecureNativeBridge()) return true;
-  if (!hasNativeShell()) return false;
-  return readCacheBridge() !== null;
+  return false;
 }
 
 /** Maps a DocumentViewer kind onto the native cache type; null when not cacheable. */
@@ -143,18 +136,18 @@ export interface NativeCacheHints {
 }
 
 // ---------------------------------------------------------------------------
-// SECURE BRIDGE MIGRATION (2026-12) — the dual transport (same routing as
-// native-packages.ts): secure channel first, legacy sync surface second for
-// OLD production shells, honest null outside the shell. The status-string
-// contract is identical across both transports.
+// SECURE-ONLY BRIDGE (2026-12): native cache operations require the secure
+// channel; the legacy callback remains in signatures only for call-site
+// compatibility and is intentionally never invoked.
 // ---------------------------------------------------------------------------
 
 /** Dual transport for one cache capability round-trip. */
 async function cacheTransport(
   cap: string,
   args: Record<string, unknown>,
-  legacy: () => string | null
+  _legacy: () => string | null
 ): Promise<string | null> {
+  void _legacy;
   if (hasSecureNativeBridge()) {
     try {
       const result = await callSecureNative(cap, args);
@@ -163,14 +156,7 @@ async function cacheTransport(
       return null; // timeout / native rejection — fail closed
     }
   }
-  const bridge = readCacheBridge();
-  if (!bridge) return null;
-  try {
-    const code = legacy();
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /**
@@ -191,14 +177,7 @@ export async function nativeEnsureLocal(contentId: string, type: NativeCacheType
     if (hintsJson) args.hintsJson = hintsJson;
     return cacheTransport(SecureCapabilities.CACHE_ENSURE, args, () => null);
   }
-  const bridge = readCacheBridge();
-  if (!bridge) return null;
-  try {
-    const code = bridge.ensureLocal(id, type, hintsJson);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Calls openLocal(contentId); returns the native code or null outside the shell. */
@@ -251,8 +230,7 @@ export const UNCACHEABLE_OFFLINE_NOTE =
 /** True when the shell can enumerate + delete cached objects (Batch-4 catalog). */
 export function isNativeCatalogActive(): boolean {
   if (hasSecureNativeBridge()) return true; // cache.list / cache.remove allowlisted
-  if (!hasNativeShell()) return false;
-  return readCatalogBridge() !== null;
+  return false;
 }
 
 // ===== Offline follow-up (Owner decision) — shared storage summary + cancellation =====
@@ -268,10 +246,7 @@ export interface NativeStorageSummary {
 /** True when the shell exposes the truthful storage-summary surface. */
 export function isNativeStorageSummaryActive(): boolean {
   if (hasSecureNativeBridge()) return true; // packages.storageSummary allowlisted
-  if (!hasNativeShell()) return false;
-  const candidate = (globalThis as unknown as Record<string, unknown>)[NATIVE_BRIDGE_NAME];
-  if (!candidate || typeof candidate !== 'object') return false;
-  return typeof (candidate as Record<string, unknown>).getOfflineStorageSummary === 'function';
+  return false;
 }
 
 /** Parses + validates the summary payload (shared by BOTH transports). */
@@ -307,14 +282,7 @@ export async function nativeStorageSummary(): Promise<NativeStorageSummary | nul
       return null;
     }
   }
-  const candidate = (globalThis as unknown as Record<string, unknown>)[NATIVE_BRIDGE_NAME] as CmsNativeStorageSummaryBridge;
-  try {
-    const raw = candidate.getOfflineStorageSummary();
-    if (typeof raw !== 'string' || raw.length === 0) return null;
-    return parseStorageSummary(raw);
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /**
@@ -371,13 +339,7 @@ export async function nativeListCached(): Promise<NativeCachedItem[] | null> {
       return null;
     }
   }
-  const bridge = readCatalogBridge();
-  if (!bridge) return null;
-  try {
-    return parseCachedRows(bridge.listCached());
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Deletes one cached object; returns the native code or null outside the shell. */

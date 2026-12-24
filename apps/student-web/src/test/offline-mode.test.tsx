@@ -21,9 +21,11 @@ import type { ReactElement } from 'react';
  */
 
 type MutableGlobal = Record<string, unknown>;
+import { installSecureNativeLegacyAdapter } from './secure-native-legacy-adapter';
+import { removeSecureNativeFixture } from './secure-native-fixture';
 
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
+  installSecureNativeLegacyAdapter({
     hasNativeShell: () => true,
     getPlatform: () => 'android',
     getAppVersion: () => '0.2.0',
@@ -36,11 +38,12 @@ function installFullBridge(overrides: Record<string, unknown> = {}): void {
     removeCached: () => 'removed',
     clearCache: () => 'cleared',
     ...overrides,
-  };
+  });
 }
 
 function removeBridge(): void {
   delete (globalThis as unknown as MutableGlobal).CmsNative;
+  removeSecureNativeFixture();
 }
 
 const CONTENT_A = 'aaaaaaaa-1111-4222-8333-444444444444';

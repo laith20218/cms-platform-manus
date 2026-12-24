@@ -15,7 +15,6 @@
  * null/false and the UI explains itself instead of faking an empty list.
  */
 
-import { hasNativeShell } from './native-bridge';
 import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
 import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 
@@ -91,22 +90,22 @@ function readCourseBridge(): CmsNativeCourseBridge | null {
  *  production shells' legacy injected interface. */
 export function isNativeCoursesSurfaceActive(): boolean {
   if (hasSecureNativeBridge()) return true;
-  if (!hasNativeShell()) return false;
-  return readCourseBridge() !== null;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
-// SECURE BRIDGE MIGRATION (2026-12) — the dual transport (same routing as
-// native-packages.ts / native-cache.ts): secure channel first, legacy sync
-// surface second for OLD production shells, honest null outside the shell.
+// SECURE-ONLY BRIDGE (2026-12): course operations require the secure channel;
+// the legacy callback stays in the signature for call-site compatibility and
+// is intentionally never invoked.
 // ---------------------------------------------------------------------------
 
 /** Dual transport for one courses capability round-trip. */
 async function courseTransport(
   cap: string,
   args: Record<string, unknown>,
-  legacy: () => string | null
+  _legacy: () => string | null
 ): Promise<string | null> {
+  void _legacy;
   if (hasSecureNativeBridge()) {
     try {
       const result = await callSecureNative(cap, args);
@@ -115,14 +114,7 @@ async function courseTransport(
       return null; // timeout / native rejection — fail closed
     }
   }
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
-  try {
-    const code = legacy();
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Validates one opaque id: non-blank, trimmed, length-capped. */
@@ -184,13 +176,7 @@ export async function nativeListOfflineCourseEpisodes(): Promise<NativeOfflineCo
       return null;
     }
   }
-  const bridge = readCourseBridge();
-  if (!bridge) return null;
-  try {
-    return parseEpisodeRows(bridge.listOfflineCourseEpisodes());
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Serializes the episode download request (shared by BOTH transports). */

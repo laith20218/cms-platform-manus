@@ -12,9 +12,8 @@ import { nativeListOfflinePackages } from './native-packages';
 /**
  * SECURE BRIDGE MIGRATION (2026-12) — the WebMessageListener client's own
  * contract tests: envelope round-trip, correlation-id matching, bounded wait,
- * junk tolerance, the shell.info warm-up cache, and THE security property of
- * the dual transport: when the secure object is present, the legacy injected
- * interface is NEVER touched (no automatic weaker-interface fallback).
+ * junk tolerance, the shell.info warm-up cache, and the security property that
+ * neither secure calls nor the legacy injected interface are used as fallback.
  */
 
 type MutableGlobal = Record<string, unknown>;
@@ -194,7 +193,7 @@ describe('dual transport routing (the no-fallback security property)', () => {
     expect(legacyProbe).not.toHaveBeenCalled();
   });
 
-  it('falls back to the legacy surface ONLY when the secure object is absent (old APK)', async () => {
+  it('fails closed when only the legacy shell exists and never invokes it', async () => {
     const legacyProbe = vi.fn(() =>
       JSON.stringify([{ packageId: 'pkg-legacy', subjectIds: ['sub-1'], status: 'active', expiresAt: '2999-01-01T00:00:00Z' }]),
     );
@@ -210,8 +209,8 @@ describe('dual transport routing (the no-fallback security property)', () => {
       openOfflineExam: () => 'opening',
     };
     const rows = await nativeListOfflinePackages();
-    expect(rows![0].packageId).toBe('pkg-legacy');
-    expect(legacyProbe).toHaveBeenCalledTimes(1);
+    expect(rows).toBeNull();
+    expect(legacyProbe).not.toHaveBeenCalled();
   });
 
   it('answers null honestly when neither transport exists (plain browser)', async () => {

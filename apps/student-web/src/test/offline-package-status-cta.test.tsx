@@ -41,40 +41,43 @@ import {
   needsMimeResolutionForNativeCache,
 } from '@/utils/native-cache';
 import { OfflineDownloadCta } from '@/features/offline/OfflineDownloadCta';
-
-type MutableGlobal = { CmsNative?: Record<string, unknown> };
-const globalRef = globalThis as unknown as MutableGlobal;
+import { installSecureNativeFixture, removeSecureNativeFixture } from './secure-native-fixture';
 
 const SUB_ID = '11111111-2222-4333-8444-555555555555';
 const PKG_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  globalRef.CmsNative = {
-    hasNativeShell: () => true,
-    getPlatform: () => 'android',
-    getAppVersion: () => '0.3.0',
-    getInstallationId: () => '11111111-2222-4333-8444-555555555555',
-    listCached: () => '[]',
-    ensureLocal: () => 'ready',
-    openLocal: () => 'opened',
-    cacheStatus: () => 'ready',
-    removeCached: () => 'removed',
-    listOfflinePackages: () => '[]',
-    downloadOfflinePackage: () => 'started',
-    offlinePackageStatus: () => 'absent',
-    removeOfflinePackage: () => 'removed',
-    openOfflineExam: () => 'opening',
-    listOfflineCourseEpisodes: () => '[]',
-    ensureCourseEpisodeLocal: () => 'started',
-    courseEpisodeStatus: () => 'absent',
-    removeOfflineCourseEpisode: () => 'removed',
-    openOfflineCourseEpisode: () => 'opening',
-    ...overrides,
+  const call = (name: string, args: Record<string, unknown> = {}, fallback = 'ready') => {
+    const handler = overrides[name];
+    return typeof handler === 'function'
+      ? (handler as (...values: unknown[]) => string)(
+          args.requestJson ?? args.subjectId ?? args.packageId ?? args.contentId,
+        )
+      : fallback;
   };
+  installSecureNativeFixture({
+    'packages.list': () => call('listOfflinePackages', {}, '[]'),
+    'packages.download': args => call('downloadOfflinePackage', args, 'started'),
+    'packages.status': args => call('offlinePackageStatus', args, 'absent'),
+    'packages.requestStatus': args => call('offlinePackageRequestStatus', args, 'absent'),
+    'packages.remove': args => call('removeOfflinePackage', args, 'removed'),
+    'packages.removeConfirmed': args => call('removeOfflinePackageConfirmed', args, 'removed'),
+    'packages.open': args => call('openOfflineExam', args, 'opening'),
+    'cache.list': () => call('listCached', {}, '[]'),
+    'cache.ensure': args => call('ensureLocal', args, 'ready'),
+    'cache.open': args => call('openLocal', args, 'opened'),
+    'cache.status': args => call('cacheStatus', args, 'ready'),
+    'cache.remove': args => call('removeCached', args, 'removed'),
+    'courses.list': () => call('listOfflineCourseEpisodes', {}, '[]'),
+    'courses.ensure': args => call('ensureCourseEpisodeLocal', args, 'started'),
+    'courses.status': args => call('courseEpisodeStatus', args, 'absent'),
+    'courses.remove': args => call('removeOfflineCourseEpisode', args, 'removed'),
+    'courses.open': args => call('openOfflineCourseEpisode', args, 'opening'),
+  });
 }
 
 function removeBridge(): void {
-  delete globalRef.CmsNative;
+  removeSecureNativeFixture();
 }
 
 function renderSubjectCta() {
@@ -110,7 +113,7 @@ describe('nativeOfflinePackageRequestStatus (read-only scope status)', () => {
     expect(isNativePackageRequestStatusActive()).toBe(false);
     expect(await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
 
-    installFullBridge({}); // full core surface, no offlinePackageRequestStatus
+    (globalThis as Record<string, unknown>).CmsNative = { hasNativeShell: () => true };
     expect(isNativePackageRequestStatusActive()).toBe(false);
     expect(await nativeOfflinePackageRequestStatus({ subjectId: SUB_ID })).toBe('unsupported');
   });
@@ -175,8 +178,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
   it('downloading: shows live progress with the reported percent and no download button', async () => {
     installFullBridge({ offlinePackageRequestStatus: () => 'downloading:63' });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    const progress = screen.getByTestId('subject-offline-package-progress');
+    const progress = await screen.findByTestId('subject-offline-package-progress');
     expect(progress.textContent).toContain('جارٍ تنزيل حزمة الأسئلة');
     expect(progress.textContent).toContain('63%');
     expect(screen.queryByTestId('subject-offline-download-cta')).toBeNull();
@@ -185,8 +187,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
   it('downloading without a percent stays honestly indeterminate', async () => {
     installFullBridge({ offlinePackageRequestStatus: () => 'downloading' });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    const progress = screen.getByTestId('subject-offline-package-progress');
+    const progress = await screen.findByTestId('subject-offline-package-progress');
     expect(progress.textContent).toContain('جارٍ تنزيل حزمة الأسئلة');
     expect(progress.textContent).not.toContain('%');
   });
@@ -209,8 +210,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    expect(screen.getByTestId('subject-offline-package-saved')).toBeTruthy();
+    await screen.findByTestId('subject-offline-package-saved');
     fireEvent.click(screen.getByTestId('subject-offline-open-cta'));
     expect(openSpy).toHaveBeenCalledWith(PKG_ID);
     // Never a duplicate download while a valid package is saved.
@@ -230,8 +230,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    const chip = screen.getByTestId('subject-offline-package-incomplete');
+    const chip = await screen.findByTestId('subject-offline-package-incomplete');
     expect(chip.textContent).toContain('4');
   });
 
@@ -248,8 +247,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    expect(screen.getByTestId('subject-offline-package-expired')).toBeTruthy();
+    await screen.findByTestId('subject-offline-package-expired');
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
@@ -265,8 +263,7 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       }]),
     });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    expect(screen.getByTestId('subject-offline-package-revoked').textContent)
+    expect((await screen.findByTestId('subject-offline-package-revoked')).textContent)
       .toContain('أُلغيت هذه الحزمة');
   });
 
@@ -277,22 +274,23 @@ describe('SubjectPackageCta (inline states at the point of intent)', () => {
       offlinePackageRequestStatus: () => 'error:network',
     });
     renderSubjectCta();
-    await act(async () => {}); // flush the async bridge round-trip before asserting state
-    const box = screen.getByTestId('subject-offline-package-error');
+    const box = await screen.findByTestId('subject-offline-package-error');
     expect(box.textContent).toContain('تحقّق من اتصالك بالإنترنت');
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('older shell (no request-status surface): falls back to the toast-only contract', async () => {
+  it('older shell without secure messaging never starts a download through CmsNative', async () => {
     const downloadSpy = vi.fn(() => 'started');
-    installFullBridge({ downloadOfflinePackage: downloadSpy, offlinePackageRequestStatus: undefined });
+    (globalThis as Record<string, unknown>).CmsNative = {
+      hasNativeShell: () => true,
+      downloadOfflinePackage: downloadSpy,
+    };
     renderSubjectCta();
     await act(async () => {}); // flush the async bridge round-trip before asserting state
-    // The fallback keeps the plain download button; clicking keeps the toast flow.
     fireEvent.click(screen.getByTestId('subject-offline-download-cta'));
-    expect(downloadSpy).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
+    expect(downloadSpy).not.toHaveBeenCalled();
+    expect(toastMessageMock).toHaveBeenCalledWith('تحميل الحزم دون اتصال يتوفر بعد تحديث التطبيق.');
   });
 });
 

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { installSecureNativeFixture, removeSecureNativeFixture } from './secure-native-fixture';
 
 const { subjectsGetMock } = vi.hoisted(() => ({ subjectsGetMock: vi.fn() }));
 vi.mock('@/services/api-client', () => ({
@@ -19,11 +20,8 @@ vi.mock('@/services/api-client', () => ({
  *
  * Locks:
  *  1. Packages wrapper (native-packages.ts): 'confirm_required' surfaces
- *     VERBATIM from the plain remove (never swallowed into a generic error);
- *     the optional removeOfflinePackageConfirmed bridge method is
- *     feature-detected per call with an honest plain-remove fallback for
- *     pre-W2 shells; the surface stays ACTIVE on a bridge that predates the
- *     confirmed method.
+ *     VERBATIM from the secure remove response; confirmed removal uses its
+ *     distinct capability and never falls back to plain removal.
  *  2. OfflinePanel packages tab: a row with pendingAnswerCount > 0 opens the
  *     destructive CenteredDialog on trash click — NO bridge removal happens
  *     yet; cancel / backdrop / Escape close the dialog without any removal
@@ -36,44 +34,35 @@ vi.mock('@/services/api-client', () => ({
  *     tests: dismissal never mutates anything).
  */
 
-type MutableGlobal = Record<string, unknown>;
-
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
-    hasNativeShell: () => true,
-    getPlatform: () => 'android',
-    getAppVersion: () => '0.5.0',
-    getInstallationId: () => '11111111-2222-4333-8444-555555555555',
-    // Batch-4 media cache + Night Task 3 catalog (the panel reads both tabs).
-    listCached: () => '[]',
-    ensureLocal: () => 'ready',
-    openLocal: () => 'opened',
-    cacheStatus: () => 'ready',
-    removeCached: () => 'removed',
-    // Wave 2 packages contract + the W2 revocation-confirm addition.
-    listOfflinePackages: () => '[]',
-    downloadOfflinePackage: () => 'started',
-    offlinePackageStatus: () => 'absent',
-    removeOfflinePackage: () => 'removed',
-    removeOfflinePackageConfirmed: () => 'removed',
-    openOfflineExam: () => 'opened',
-    // Wave 5 courses contract (the panel reads the tab on mount).
-    listOfflineCourseEpisodes: () => '[]',
-    ensureCourseEpisodeLocal: () => 'started',
-    courseEpisodeStatus: () => 'absent',
-    removeOfflineCourseEpisode: () => 'removed',
-    openOfflineCourseEpisode: () => 'opened',
-    ...overrides,
+  const call = (name: string, arg?: unknown, fallback = 'ready') => {
+    const handler = overrides[name];
+    return typeof handler === 'function' ? (handler as (...args: unknown[]) => string)(arg) : fallback;
   };
+  installSecureNativeFixture({
+    'cache.list': () => '[]', 'cache.ensure': () => 'ready', 'cache.open': () => 'opened',
+    'cache.status': () => 'ready', 'cache.remove': () => 'removed',
+    'packages.list': () => call('listOfflinePackages', undefined, '[]'),
+    'packages.download': args => call('downloadOfflinePackage', args.requestJson, 'started'),
+    'packages.status': args => call('offlinePackageStatus', args.packageId, 'absent'),
+    'packages.remove': args => call('removeOfflinePackage', args.packageId, 'removed'),
+    'packages.removeConfirmed': args => call('removeOfflinePackageConfirmed', args.packageId, 'removed'),
+    'packages.open': args => call('openOfflineExam', args.packageId, 'opened'),
+    'courses.list': () => '[]', 'courses.ensure': () => 'started', 'courses.status': () => 'absent',
+    'courses.remove': () => 'removed', 'courses.open': () => 'opened',
+  });
 }
 
 /** A pre-W2 shell: the five CORE package methods, no confirmed remove. */
 function installPreW2PackagesBridge(overrides: Record<string, unknown> = {}): void {
-  installFullBridge({ removeOfflinePackageConfirmed: undefined, ...overrides });
+  installFullBridge({
+    ...overrides,
+    removeOfflinePackageConfirmed: () => { throw new Error('confirmed removal capability unavailable'); },
+  });
 }
 
 function removeBridge(): void {
-  delete (globalThis as unknown as MutableGlobal).CmsNative;
+  removeSecureNativeFixture();
 }
 
 const PACKAGE_ID = 'pkg-11111111-2222-4333-8444-555555555555';
@@ -119,15 +108,16 @@ describe('offline packages wrapper (native-packages.ts) — W2 revocation-confir
     expect(plainSpy).not.toHaveBeenCalled();
   });
 
-  it('falls back to the plain remove on a pre-W2 shell (method absent, surface still active)', async () => {
-    installPreW2PackagesBridge({ removeOfflinePackage: () => 'removed' });
+  it('fails closed when the secure channel rejects confirmed removal and never calls plain remove', async () => {
+    const plainSpy = vi.fn(() => 'removed');
+    installPreW2PackagesBridge({ removeOfflinePackage: plainSpy });
     const {
       isNativePackagesSurfaceActive,
       nativeRemoveOfflinePackageConfirmed,
     } = await import('@/utils/native-packages');
-    // The five core methods are intact: the surface stays active for the panel.
     expect(isNativePackagesSurfaceActive()).toBe(true);
-    expect(await nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBe('removed');
+    expect(await nativeRemoveOfflinePackageConfirmed(PACKAGE_ID)).toBeNull();
+    expect(plainSpy).not.toHaveBeenCalled();
   });
 
   it('maps a null/throwing confirmed call to null (never propagates)', async () => {
@@ -367,9 +357,9 @@ describe('OfflinePanel packages tab — W2 revocation-confirm dialog', () => {
     expect(removeSpy).toHaveBeenCalledWith(PACKAGE_ID);
   });
 
-  it('a pre-W2 shell confirm falls back to the plain remove (the student just confirmed)', async () => {
+  it('a rejected secure confirmation does not fall back to plain removal after explicit confirmation', async () => {
     const plainSpy = vi.fn(() => 'removed');
-    let list = [packageRow()];
+    const list = [packageRow()];
     installPreW2PackagesBridge({
       removeOfflinePackage: plainSpy,
       listOfflinePackages: () => JSON.stringify(list),
@@ -379,8 +369,8 @@ describe('OfflinePanel packages tab — W2 revocation-confirm dialog', () => {
     fireEvent.click(screen.getByTestId(`offline-package-remove-${PACKAGE_ID}`));
     expect(screen.getByTestId('offline-package-remove-confirm')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('offline-package-remove-confirm-delete'));
-    expect(plainSpy).toHaveBeenCalledWith(PACKAGE_ID);
-    list = [];
-    await waitFor(() => expect(screen.getByTestId('offline-packages-empty')).toBeInTheDocument());
+    expect(plainSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalled());
+    expect(await screen.findByTestId(`offline-package-remove-${PACKAGE_ID}`)).toBeInTheDocument();
   });
 });

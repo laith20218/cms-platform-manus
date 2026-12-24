@@ -75,12 +75,14 @@ import { AuthProvider } from '@/app/providers/AuthProvider';
 import { AuthContext } from '@/app/providers/auth-context';
 import { StudyPage } from '@/features/study/pages/StudyPage';
 import { readSession } from '@/services/session-store';
+import { installSecureNativeLegacyAdapter } from './secure-native-legacy-adapter';
+import { removeSecureNativeFixture } from './secure-native-fixture';
 
 type MutableGlobal = { CmsNative?: Record<string, unknown> };
 const globalRef = globalThis as unknown as MutableGlobal;
 
 function installBridge(overrides: Record<string, unknown> = {}): void {
-  globalRef.CmsNative = {
+  installSecureNativeLegacyAdapter({
     hasNativeShell: () => true,
     getPlatform: () => 'android',
     getAppVersion: () => '0.2.0',
@@ -103,11 +105,12 @@ function installBridge(overrides: Record<string, unknown> = {}): void {
     removeOfflineCourseEpisode: () => 'removed',
     openOfflineCourseEpisode: () => 'opening',
     ...overrides,
-  };
+  });
 }
 
 function removeBridge(): void {
   delete globalRef.CmsNative;
+  removeSecureNativeFixture();
 }
 
 beforeEach(() => {
@@ -125,13 +128,13 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('nativeStorageSummary (req. 25 — truthful combined meter)', () => {
-  it('is inactive in a plain browser and on shells without the surface', async () => {
+  it('is inactive in a plain browser and fails closed when the secure capability is unavailable', async () => {
     removeBridge();
     expect(isNativeStorageSummaryActive()).toBe(false);
     expect(await nativeStorageSummary()).toBeNull();
 
     installBridge({}); // no getOfflineStorageSummary
-    expect(isNativeStorageSummaryActive()).toBe(false);
+    expect(isNativeStorageSummaryActive()).toBe(true); // secure channel is present; unsupported reply still fails closed
     expect(await nativeStorageSummary()).toBeNull();
   });
 

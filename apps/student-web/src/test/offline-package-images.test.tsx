@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { installSecureNativeFixture, removeSecureNativeFixture } from './secure-native-fixture';
 
 const { subjectsGetMock } = vi.hoisted(() => ({ subjectsGetMock: vi.fn() }));
 vi.mock('@/services/api-client', () => ({
@@ -24,32 +25,22 @@ vi.mock('@/services/api-client', () => ({
  *     of it downloaded), but it must never read as content-complete.
  */
 
-type MutableGlobal = Record<string, unknown>;
-
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
-    hasNativeShell: () => true,
-    getPlatform: () => 'android',
-    getAppVersion: () => '0.3.0',
-    getInstallationId: () => '11111111-2222-4333-8444-555555555555',
-    // Batch-4 media cache + Night Task 3 catalog
-    listCached: () => '[]',
-    ensureLocal: () => 'ready',
-    openLocal: () => 'opened',
-    cacheStatus: () => 'ready',
-    removeCached: () => 'removed',
-    // Wave 2 packages contract
-    listOfflinePackages: () => '[]',
-    downloadOfflinePackage: () => 'started',
-    offlinePackageStatus: () => 'absent',
-    removeOfflinePackage: () => 'removed',
-    openOfflineExam: () => 'opened',
-    ...overrides,
+  const responder = (name: string, args: Record<string, unknown>, fallback: string) => {
+    const candidate = overrides[name];
+    return typeof candidate === 'function' ? (candidate as (arg: unknown) => string)(args.packageId) : fallback;
   };
+  installSecureNativeFixture({
+    'packages.list': args => responder('listOfflinePackages', args, '[]'),
+    'packages.download': args => responder('downloadOfflinePackage', args, 'started'),
+    'packages.status': args => responder('offlinePackageStatus', args, 'absent'),
+    'packages.remove': args => responder('removeOfflinePackage', args, 'removed'),
+    'packages.open': args => responder('openOfflineExam', args, 'opened'),
+  });
 }
 
 function removeBridge(): void {
-  delete (globalThis as unknown as MutableGlobal).CmsNative;
+  removeSecureNativeFixture();
 }
 
 const COMPLETE_PACKAGE_ID = 'pkg-11111111-2222-4333-8444-555555555555';

@@ -13,16 +13,10 @@
  * machine-readable codes — this client mirrors that contract and NEVER
  * interprets a failure as data.
  *
- * Migration posture (documented, deliberate):
- *  - `window.cmsNativeSecure` present (the new APK) → the async secure channel;
- *  - `window.CmsNative` present (OLD production APK 0.2.0 shells) → the
- *    legacy synchronous surface, wrapped as promises — version compatibility
- *    for live production installs, NOT a security fallback of the new app
- *    (the new APK contains no injected interface at all);
- *  - neither (plain browser, or a shell on an unsupported WebView provider) →
- *    absent: every helper answers null and the offline CTAs show the honest
- *    Arabic unsupported message. NO automatic weaker-interface fallback ever
- *    runs inside the NEW app.
+ * Migration posture: `window.cmsNativeSecure` is the only accepted native
+ * transport. A legacy `window.CmsNative` object is never used as fallback;
+ * without the secure channel every privileged helper fails closed and offline
+ * functionality stays unavailable with an explicit unsupported state.
  */
 
 /** The injected object name (the native side owns this name). */

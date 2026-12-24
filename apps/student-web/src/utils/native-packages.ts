@@ -22,7 +22,6 @@
  * origin allowlist per call; deny/absent codes surface as-is.
  */
 
-import { hasNativeShell } from './native-bridge';
 import { OFFLINE_NOT_DOWNLOADED_MESSAGES } from './native-cache';
 import { SecureCapabilities, callSecureNative, hasSecureNativeBridge } from './native-secure-bridge';
 
@@ -131,8 +130,7 @@ function readPackageBridge(): CmsNativePackageBridge | null {
  */
 export function isNativePackagesSurfaceActive(): boolean {
   if (hasSecureNativeBridge()) return true;
-  if (!hasNativeShell()) return false;
-  return readPackageBridge() !== null;
+  return false;
 }
 
 /** Validates one opaque id: non-blank, trimmed, length-capped. */
@@ -163,16 +161,17 @@ function validCount(value: unknown): number | undefined {
 // The NEW APK exposes the packages surface ONLY through the async secure
 // channel (no injected interface exists at all); OLD production shells keep
 // the legacy synchronous methods. Every round-trip helper below routes through
-// this ONE dispatcher: secure channel first, legacy sync second, honest null
-// outside the shell. The per-call JSON parsing/validation is shared between
-// both transports (the raw string contract is identical).
+// this ONE dispatcher: secure channel only, honest null when unsupported.
+// The legacy callback stays in the signature for call-site compatibility and
+// is intentionally never invoked.
 // ---------------------------------------------------------------------------
 
 /** The legacy sync call, pre-checked against the bridge presence. */
 type LegacyCall = () => string | null;
 
-/** Dual transport for one capability: secure (async) → legacy (sync) → null. */
-async function transport(cap: string, args: Record<string, unknown>, legacy: LegacyCall): Promise<string | null> {
+/** Secure-only transport for one capability. */
+async function transport(cap: string, args: Record<string, unknown>, _legacy: LegacyCall): Promise<string | null> {
+  void _legacy;
   if (hasSecureNativeBridge()) {
     try {
       const result = await callSecureNative(cap, args);
@@ -181,13 +180,7 @@ async function transport(cap: string, args: Record<string, unknown>, legacy: Leg
       return null; // timeout / native rejection / malformed reply — fail closed
     }
   }
-  if (!readPackageBridge()) return null;
-  try {
-    const code = legacy();
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Parses + validates the safe package rows (shared by BOTH transports). */
@@ -335,14 +328,7 @@ export async function nativeOfflinePackageRequestStatus(input: NativeOfflinePack
       return 'unsupported';
     }
   }
-  const bridge = readPackageBridge();
-  if (!bridge || typeof bridge.offlinePackageRequestStatus !== 'function') return 'unsupported';
-  try {
-    const code = bridge.offlinePackageRequestStatus(requestJson);
-    return typeof code === 'string' && code.length > 0 ? code : 'absent';
-  } catch {
-    return 'unsupported';
-  }
+  return 'unsupported';
 }
 
 /**
@@ -383,16 +369,7 @@ export async function nativeRemoveOfflinePackageConfirmed(packageId: string): Pr
       return null;
     }
   }
-  const bridge = readPackageBridge();
-  if (!bridge) return null;
-  try {
-    const code = typeof bridge.removeOfflinePackageConfirmed === 'function'
-      ? bridge.removeOfflinePackageConfirmed(id)
-      : bridge.removeOfflinePackage(id);
-    return typeof code === 'string' && code.length > 0 ? code : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Opens the offline exam player for a downloaded package; native code or null. */
@@ -420,10 +397,7 @@ export interface NativeAdminRevocationNotice {
 /** True when the shell exposes the admin-revocation notices surface. */
 export function isNativeAdminRevocationNoticesActive(): boolean {
   if (hasSecureNativeBridge()) return true; // packages.revocations is allowlisted
-  if (!hasNativeShell()) return false;
-  const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'];
-  if (!candidate || typeof candidate !== 'object') return false;
-  return typeof (candidate as Record<string, unknown>).listOfflineAdminRevocations === 'function';
+  return false;
 }
 
 /**
@@ -442,15 +416,8 @@ export async function nativeAdminRevocationNotices(): Promise<NativeAdminRevocat
     } catch {
       raw = null;
     }
-  } else {
-    const candidate = (globalThis as unknown as Record<string, unknown>)['CmsNative'] as CmsNativePackageBridge;
-    try {
-      const result = candidate.listOfflineAdminRevocations!();
-      raw = typeof result === 'string' && result.length > 0 ? result : null;
-    } catch {
-      raw = null;
-    }
   }
+
   if (raw === null) return null;
   try {
     const parsed: unknown = JSON.parse(raw);

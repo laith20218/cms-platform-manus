@@ -24,9 +24,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
  */
 
 type MutableGlobal = Record<string, unknown>;
+import { installSecureNativeLegacyAdapter } from './secure-native-legacy-adapter';
+import { removeSecureNativeFixture } from './secure-native-fixture';
 
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
+  installSecureNativeLegacyAdapter({
     hasNativeShell: () => true,
     getPlatform: () => 'android',
     getAppVersion: () => '0.3.0',
@@ -50,27 +52,17 @@ function installFullBridge(overrides: Record<string, unknown> = {}): void {
     removeOfflineCourseEpisode: () => 'removed',
     openOfflineCourseEpisode: () => 'opened',
     ...overrides,
-  };
+  });
 }
 
 /** An older app build: shell + media cache, but NEITHER new surface (pre-Wave-2/5). */
 function installOlderShell(): void {
-  installFullBridge({
-    listOfflinePackages: undefined,
-    downloadOfflinePackage: undefined,
-    offlinePackageStatus: undefined,
-    removeOfflinePackage: undefined,
-    openOfflineExam: undefined,
-    listOfflineCourseEpisodes: undefined,
-    ensureCourseEpisodeLocal: undefined,
-    courseEpisodeStatus: undefined,
-    removeOfflineCourseEpisode: undefined,
-    openOfflineCourseEpisode: undefined,
-  });
+  (globalThis as unknown as MutableGlobal).CmsNative = { hasNativeShell: () => true };
 }
 
 function removeBridge(): void {
   delete (globalThis as unknown as MutableGlobal).CmsNative;
+  removeSecureNativeFixture();
 }
 
 const PACKAGE_ID = 'pkg-11111111-2222-4333-8444-555555555555';
@@ -523,15 +515,14 @@ describe('OfflinePanel hub (three tabs)', () => {
     const row = await screen.findByTestId('offline-subject-sub-1');
     expect(screen.queryByTestId('offline-subject-sub-2')).not.toBeInTheDocument();
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
-    await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', title: 'أمراض القلب' });
-    expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument();
+    await waitFor(() => expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument());
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
     await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(2);
-    expect(within(row).getByText(/حدث خطأ أثناء تجهيز الحزمة/)).toBeInTheDocument();
+    expect(await within(row).findByText(/حدث خطأ أثناء تجهيز الحزمة/)).toBeInTheDocument();
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
     await act(async () => {}); // flush the async bridge round-trip
@@ -625,8 +616,8 @@ describe('OfflineDownloadCta', () => {
   it('package CTA: serializes the request (token included) and toasts the started copy', async () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
-    window.localStorage.setItem('cms-access-token', 'tok-abc');
-    window.localStorage.setItem('cms-refresh-token', 'tok-ref');
+    window.sessionStorage.setItem('cms-access-token', 'tok-abc');
+    window.sessionStorage.setItem('cms-refresh-token', 'tok-ref');
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" examId="ex-1" title="اختبار القلب" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
     await act(async () => {}); // flush the async bridge round-trip
@@ -637,7 +628,7 @@ describe('OfflineDownloadCta', () => {
       accessToken: 'tok-abc',
       title: 'اختبار القلب',
     });
-    expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
   });
 
   it('package CTA: deny code surfaces the exact Arabic deny message as an error toast', async () => {
@@ -645,7 +636,7 @@ describe('OfflineDownloadCta', () => {
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
     await act(async () => {}); // flush the async bridge round-trip
-    expect(toastErrorMock).toHaveBeenCalledWith('محتوى غير محمّل. تحقّق من الاتصال بالإنترنت وأضِف حزمة أسئلة المادة إلى وضع اللاإنترنت من صفحة المادة.');
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith('محتوى غير محمّل. تحقّق من الاتصال بالإنترنت وأضِف حزمة أسئلة المادة إلى وضع اللاإنترنت من صفحة المادة.'));
   });
 
   it('package CTA: ready code means the package was saved earlier', async () => {
@@ -653,7 +644,7 @@ describe('OfflineDownloadCta', () => {
     render(<OfflineDownloadCta kind="package" subjectId="sub-1" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
     await act(async () => {}); // flush the async bridge round-trip
-    expect(toastMessageMock).toHaveBeenCalledWith('الحزمة محفوظة مسبقاً.');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('الحزمة محفوظة مسبقاً.'));
   });
 
   it('episode CTA: ensure request serialized, started + ready toasts', async () => {
@@ -681,7 +672,7 @@ describe('OfflineDownloadCta', () => {
       title: 'الحلقة الأولى',
       assetType: 'video',
     });
-    expect(toastMessageMock).toHaveBeenCalledWith('الحلقة محفوظة مسبقاً.');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('الحلقة محفوظة مسبقاً.'));
   });
 });
 
@@ -721,7 +712,7 @@ describe('ExamPage — «تحميل دون اتصال» CTA', () => {
     await act(async () => {}); // flush the async bridge round-trip
     // The exam CTA passes examId only (the session DTO carries no subjectId).
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({ examId: 'ex1', title: 'اختبار القلب' });
-    expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».');
+    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
   });
 });
 
@@ -774,7 +765,7 @@ describe('OfflinePanel course open (W5b-ii)', () => {
     await screen.findByTestId(`offline-course-episode-${EPISODE_ID}`);
     fireEvent.click(screen.getByTestId(`offline-course-open-${EPISODE_ID}`));
     await act(async () => {}); // flush the async bridge round-trip
-    expect(toastErrorMock).toHaveBeenCalledWith('انتهت صلاحية النسخة المحفوظة من هذه الحلقة — اتصل بالإنترنت وأعد تحميلها من صفحة الكورس.');
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith('انتهت صلاحية النسخة المحفوظة من هذه الحلقة — اتصل بالإنترنت وأعد تحميلها من صفحة الكورس.'));
   });
 
   it('open stays silent for the success-shaped opening code', async () => {

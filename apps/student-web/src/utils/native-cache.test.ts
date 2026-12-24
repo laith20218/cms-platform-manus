@@ -10,24 +10,24 @@ import {
   waitForNativeCacheReady,
 } from './native-cache';
 import { hasNativeShell } from './native-bridge';
+import { installSecureNativeFixture, removeSecureNativeFixture } from '../test/secure-native-fixture';
 
 type MutableGlobal = Record<string, unknown>;
 
 function installFullBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
-    hasNativeShell: () => true,
-    getPlatform: () => 'android',
-    getAppVersion: () => '0.2.0',
-    getInstallationId: () => '11111111-2222-4333-8444-555555555555',
-    listCached: () => '[]',
-    ensureLocal: () => 'ready',
-    openLocal: () => 'opened',
-    cacheStatus: () => 'ready',
-    cancelDownload: () => 'canceled',
-    removeCached: () => 'removed',
-    clearCache: () => 'cleared',
-    ...overrides,
+  const call = (name: string, args: unknown[], fallback: string) => {
+    const handler = overrides[name];
+    return typeof handler === 'function' ? (handler as (...values: unknown[]) => string)(...args) : fallback;
   };
+  installSecureNativeFixture({
+    'cache.list': () => call('listCached', [], '[]'),
+    'cache.ensure': args => call('ensureLocal', [args.contentId, args.type, args.hintsJson], 'ready'),
+    'cache.open': args => call('openLocal', [args.contentId], 'opened'),
+    'cache.status': args => call('cacheStatus', [args.contentId], 'ready'),
+    'cache.cancel': args => call('cancelDownload', [args.contentId], 'canceled'),
+    'cache.remove': args => call('removeCached', [args.contentId], 'removed'),
+    'cache.clear': () => call('clearCache', [], 'cleared'),
+  });
 }
 
 /** Batch-3-only shell: the four identity methods, no cache surface. */
@@ -41,7 +41,7 @@ function installBatchThreeBridge(): void {
 }
 
 function removeBridge(): void {
-  delete (globalThis as unknown as MutableGlobal).CmsNative;
+  removeSecureNativeFixture();
 }
 
 const CONTENT_ID = '11111111-2222-4333-8444-555555555555';
@@ -64,7 +64,7 @@ describe('native media cache helpers (Batch 4)', () => {
     expect(await nativeCacheStatus(CONTENT_ID)).toBeNull();
   });
 
-  it('is active only when the shell exposes the Batch-4 cache methods', async () => {
+  it('is active only when the secure shell channel is present', async () => {
     installBatchThreeBridge();
     expect(hasNativeShell()).toBe(true);
     expect(isNativeMediaCacheActive()).toBe(false);
@@ -73,7 +73,7 @@ describe('native media cache helpers (Batch 4)', () => {
     expect(isNativeMediaCacheActive()).toBe(true);
   });
 
-  it('treats a throwing bridge as absent (fail closed, never propagate)', async () => {
+  it('treats a failed secure capability reply as absent data (fail closed)', async () => {
     installFullBridge({
       hasNativeShell: () => {
         throw new Error('bridge unavailable');
@@ -85,7 +85,7 @@ describe('native media cache helpers (Batch 4)', () => {
         throw new Error('bridge unavailable');
       },
     });
-    expect(isNativeMediaCacheActive()).toBe(false);
+    expect(isNativeMediaCacheActive()).toBe(true);
     expect(await nativeEnsureLocal(CONTENT_ID, 'pdf')).toBeNull();
     expect(await nativeCacheStatus(CONTENT_ID)).toBeNull();
   });
