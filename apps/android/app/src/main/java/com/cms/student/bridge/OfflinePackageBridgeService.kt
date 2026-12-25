@@ -43,6 +43,9 @@ fun interface AuthenticatedOfflineRuntimeFacade {
      */
     fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? =
         download(session, subjectId, examId)
+
+    /** Dedicated subject-only practice endpoint; default rejects for legacy fakes/facades. */
+    fun downloadPractice(session: OfflineSession, subjectId: UUID, onProgress: (Int) -> Unit): UUID? = null
 }
 
 /** Download bookkeeping for one subjectId(+optional examId) request key. */
@@ -62,7 +65,7 @@ internal class PackageDownloadState(val key: PackageDownloadKey) {
 }
 
 /** Requests are keyed by subject scope exactly like MediaCacheService keys by contentId. */
-internal data class PackageDownloadKey(val subjectId: UUID?, val examId: UUID?)
+internal data class PackageDownloadKey(val subjectId: UUID?, val examId: UUID?, val practice: Boolean = false)
 
 /**
  * W2 (UX 3C) — orchestrator for the six offline-package bridge methods (the
@@ -153,7 +156,9 @@ class OfflinePackageBridgeService(
      * Offline follow-up (req. 17): the recent server-confirmed ADMIN revocation
      * notices the application recorded (package + pending answers already deleted).
      */
-    private val adminRevocationNotices: () -> List<com.cms.student.security.AdminRevocationNotice> = { emptyList() }
+    private val adminRevocationNotices: () -> List<com.cms.student.security.AdminRevocationNotice> = { emptyList() },
+    /** Starts the dedicated contentVersion-3 player from an Application context. */
+    private val practiceLauncher: ((String, String) -> Unit)? = null
 ) : OfflinePackageBridgeSurface {
 
     private val states = ConcurrentHashMap<PackageDownloadKey, PackageDownloadState>()
@@ -208,8 +213,18 @@ class OfflinePackageBridgeService(
     }
 
     override fun downloadOfflinePackage(requestJson: String?): String {
-        val request = parseDownloadRequest(requestJson) ?: return INVALID_ARGS
-        val key = PackageDownloadKey(request.subjectId, request.examId)
+        val request = parseDownloadRequest(requestJson, forcePractice = false) ?: return INVALID_ARGS
+        return startDownload(request)
+    }
+
+    override fun downloadOfflinePracticePackage(requestJson: String?): String {
+        val request = parseDownloadRequest(requestJson, forcePractice = true) ?: return INVALID_ARGS
+        return startDownload(request)
+    }
+
+    private fun startDownload(request: DownloadRequest): String {
+        if (request.practice && (request.subjectId == null || request.examId != null)) return INVALID_ARGS
+        val key = PackageDownloadKey(request.subjectId, request.examId, request.practice)
 
         states[key]?.let { state ->
             when (state.phase) {
@@ -288,14 +303,17 @@ class OfflinePackageBridgeService(
      */
     override fun offlinePackageRequestStatus(requestJson: String?): String {
         val request = parseDownloadRequest(requestJson) ?: return INVALID_ARGS
-        val key = PackageDownloadKey(request.subjectId, request.examId)
+        val key = PackageDownloadKey(request.subjectId, request.examId, request.practice)
         states[key]?.let { if (it.phase != PackageDownloadState.Phase.READY) return stateCode(it) }
         val subject = request.subjectId ?: return ABSENT // exam-only scopes cannot match a manifest
         val user = resolveSession(request.accessToken)?.studentId ?: lastWebStudentId ?: return ABSENT
         val now = clock()
         val stored = runCatching { packageStore.listAll(user, installationId()) }.getOrNull() ?: return ABSENT
         val latest = stored.asSequence()
-            .filter { subject in it.envelope.manifest.allowedSubjects }
+            .filter {
+                subject in it.envelope.manifest.allowedSubjects &&
+                    (it.envelope.manifest.contentVersion == OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION) == request.practice
+            }
             .maxWithOrNull(
                 compareBy<StoredOfflinePackage> { it.envelope.manifest.issuedAt }
                     .thenBy { it.envelope.manifest.packageId.toString() }
@@ -378,10 +396,13 @@ class OfflinePackageBridgeService(
         // explicitly confirms the destructive removal (removeOfflinePackage /
         // removeOfflinePackageConfirmed).
         if (stored.lastConfirmedStatus == RevocationStatus.REVOKED) return REVOKED
-        // W3 (UX 2A): the hardened exam webview (OfflineExamWebActivity) owns the
-        // player — the launcher seam is constructor-injected so JVM tests can
-        // freeze it. CmsApplication posts the start to the main thread.
-        examLauncher(id.toString())
+        if (stored.envelope.manifest.contentVersion == OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION) {
+            val subjectId = stored.envelope.manifest.allowedSubjects.singleOrNull() ?: return INVALID_ARGS
+            (practiceLauncher ?: return DENIED_DISABLED).invoke(id.toString(), subjectId.toString())
+        } else {
+            // Legacy v1/v2 packages stay on their existing exam player path.
+            examLauncher(id.toString())
+        }
         return OPENING
     }
 
@@ -480,7 +501,7 @@ class OfflinePackageBridgeService(
         // Pre-gate: the disk floor + the combined usage + other stores' live
         // reservations must leave headroom for the incoming envelope (the server
         // bounds package sizes — images ≤ 8 MiB + the question payload).
-        val reservationId = "package:${state.key.subjectId}:${state.key.examId ?: "all"}"
+        val reservationId = "package:${if (state.key.practice) "practice" else "general"}:${state.key.subjectId}:${state.key.examId ?: "all"}"
         val quotaLedger = sharedQuota
         if (combinedUsedBytes() >= 0) {
             if (availableDiskBytes() < CachePolicy.DISK_FLOOR_BYTES) {
@@ -495,9 +516,15 @@ class OfflinePackageBridgeService(
             }
         }
         try {
-            val packageId = facade.downloadWithProgress(session, state.key.subjectId, state.key.examId) { percent ->
+            val onProgress: (Int) -> Unit = { percent ->
                 // Only truthful 0..99 stream progress — 100 arrives with READY below.
                 state.percent = percent.coerceIn(0, 99)
+            }
+            val packageId = if (state.key.practice) {
+                val subjectId = state.key.subjectId ?: return fail(state, INVALID_ARGS)
+                facade.downloadPractice(session, subjectId, onProgress)
+            } else {
+                facade.downloadWithProgress(session, state.key.subjectId, state.key.examId, onProgress)
             } ?: return fail(state, ERROR_DOWNLOAD_FAILED)
             // F7: a session death during the facade download must not publish READY,
             // rebind the dead web session, or keep the envelope that just landed —
@@ -564,10 +591,13 @@ class OfflinePackageBridgeService(
     private fun invalidateSupersededPackages(newPackageId: UUID, session: OfflineSession) {
         val fresh = packageStore.load(newPackageId, session.studentId, session.installationId) ?: return
         val freshSubjects = fresh.envelope.manifest.allowedSubjects.toSet()
+        val freshIsPractice = fresh.envelope.manifest.contentVersion == OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION
         if (freshSubjects.isEmpty()) return
         packageStore.listAll(session.studentId, session.installationId).forEach { stored ->
             val id = stored.envelope.manifest.packageId
             if (id == newPackageId) return@forEach
+            // A training-bank refresh must not invalidate a different package contract.
+            if ((stored.envelope.manifest.contentVersion == OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION) != freshIsPractice) return@forEach
             val overlaps = stored.envelope.manifest.allowedSubjects.any { it in freshSubjects }
             if (!overlaps) return@forEach
             val pending = runCatching { packageStore.pendingAnswers(id, session.studentId, session.installationId) }
@@ -614,6 +644,7 @@ class OfflinePackageBridgeService(
         return runCatching {
             packageStore.listAll(user, installationId()).any { stored ->
                 subject in stored.envelope.manifest.allowedSubjects &&
+                    (stored.envelope.manifest.contentVersion == OfflineExamLaunchPolicy.PRACTICE_CONTENT_VERSION) == request.practice &&
                     stored.lastConfirmedStatus == RevocationStatus.ACTIVE &&
                     stored.envelope.manifest.expiresAt.isAfter(now)
             }
@@ -625,13 +656,23 @@ class OfflinePackageBridgeService(
     // optional, fail-closed on anything malformed)
     // =====================================================================
 
-    private data class DownloadRequest(val subjectId: UUID?, val examId: UUID?, val accessToken: String?)
+    private data class DownloadRequest(val subjectId: UUID?, val examId: UUID?, val accessToken: String?, val practice: Boolean)
 
-    private fun parseDownloadRequest(raw: String?): DownloadRequest? {
+    private fun parseDownloadRequest(raw: String?, forcePractice: Boolean? = null): DownloadRequest? {
         if (raw.isNullOrBlank() || raw.length > MAX_REQUEST_JSON_CHARS) return null
         val root = runCatching { JsonParser.parseString(raw) }.getOrNull() ?: return null
         if (!root.isJsonObject) return null
         val parsed = root.asJsonObject
+
+        val practice = if (parsed.has("practice")) {
+            val value = parsed.get("practice")
+            if (value.isJsonNull || !value.isJsonPrimitive || !value.asJsonPrimitive.isBoolean) return null
+            val requested = value.asBoolean
+            if (forcePractice != null && requested != forcePractice) return null
+            requested
+        } else {
+            forcePractice ?: false
+        }
 
         // F8 (recon fix): the exam-page CTA only knows the exam id — subjectId is
         // OPTIONAL when examId is present (the server derives the exam's subject
@@ -649,6 +690,7 @@ class OfflinePackageBridgeService(
         }
 
         if (subjectId == null && examId == null) return null
+        if (practice && (subjectId == null || examId != null)) return null
 
         var accessToken: String? = null
         parsed.get("accessToken")?.takeUnless { it.isJsonNull }?.let { element ->
@@ -666,7 +708,7 @@ class OfflinePackageBridgeService(
             if (element.asString.trim().length > MAX_TITLE_CHARS) return null
         }
 
-        return DownloadRequest(subjectId, examId, accessToken)
+        return DownloadRequest(subjectId, examId, accessToken, practice)
     }
 
     /**

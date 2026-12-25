@@ -40,6 +40,7 @@ function installFullBridge(overrides: Record<string, unknown> = {}): void {
     // Wave 2 packages contract
     listOfflinePackages: () => '[]',
     downloadOfflinePackage: () => 'started',
+    downloadOfflinePracticePackage: () => 'started',
     offlinePackageStatus: () => 'absent',
     removeOfflinePackage: () => 'removed',
     openOfflineExam: () => 'opened',
@@ -504,7 +505,7 @@ describe('OfflinePanel hub (three tabs)', () => {
       .mockReturnValueOnce('queued')
       .mockReturnValueOnce('error:network')
       .mockReturnValueOnce('queued');
-    installFullBridge({ downloadOfflinePackage: downloadSpy });
+    installFullBridge({ downloadOfflinePracticePackage: downloadSpy });
     renderPanel([
       { id: 'sub-1', slug: 'cardiology', nameAr: 'أمراض القلب', contentScopes: ['QuestionsExams'] },
       { id: 'sub-2', slug: 'lectures-only', nameAr: 'محاضرات فقط', contentScopes: ['LecturesText'] },
@@ -515,7 +516,7 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.queryByTestId('offline-subject-sub-2')).not.toBeInTheDocument();
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', title: 'أمراض القلب' });
+    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', practice: true });
     expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument();
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
@@ -529,8 +530,8 @@ describe('OfflinePanel hub (three tabs)', () => {
   it('does not start another download when an active package is already stored', async () => {
     const downloadSpy = vi.fn(() => 'queued');
     installFullBridge({
-      downloadOfflinePackage: downloadSpy,
-      listOfflinePackages: () => JSON.stringify([{ packageId: PACKAGE_ID, subjectIds: ['sub-1'], status: 'active', expiresAt: '2999-01-01T00:00:00Z' }]),
+      downloadOfflinePracticePackage: downloadSpy,
+      listOfflinePackages: () => JSON.stringify([{ packageId: PACKAGE_ID, subjectIds: ['sub-1'], status: 'active', expiresAt: '2999-01-01T00:00:00Z', contentVersion: 3 }]),
     });
     renderPanel([{ id: 'sub-1', slug: 'cardiology', nameAr: 'أمراض القلب', contentScopes: ['QuestionsExams'] }]);
     fireEvent.click(screen.getByTestId('offline-panel-tab-packages'));

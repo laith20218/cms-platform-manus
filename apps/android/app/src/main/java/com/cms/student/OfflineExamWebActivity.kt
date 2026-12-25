@@ -146,7 +146,9 @@ class OfflineExamWebActivity : AppCompatActivity() {
         // the hardening settings, exactly like the shell's CmsNative injection.
         host.attachExamBridge(
             OfflineExamBridge(
+
                 currentUrl = { bridgeCurrentUrl.current() },
+
                 urlPolicy = urlPolicy,
                 payloadProvider = { runner.stateSnapshot() },
                 answerCapture = { questionId, optionId, durationSeconds ->

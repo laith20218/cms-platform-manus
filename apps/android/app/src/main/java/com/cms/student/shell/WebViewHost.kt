@@ -60,6 +60,10 @@ class WebViewHost(
      */
     private val onPageUrlChanged: ((String?) -> Unit)? = null
 ) {
+    private val urlSnapshot = WebViewUrlSnapshot()
+
+    /** Safe to read from @JavascriptInterface worker threads; never accesses WebView. */
+    fun currentUrlSnapshot(): String? = urlSnapshot.current()
 
     fun attach() {
         webView.settings.apply {
@@ -82,6 +86,14 @@ class WebViewHost(
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
 
+            override fun onPageFinished(view: WebView, url: String) {
+                urlSnapshot.publish(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                urlSnapshot.publish(url)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
                 !urlPolicy.isAllowed(url)
 
@@ -93,6 +105,7 @@ class WebViewHost(
                 // holder BEFORE any page script can call the bridges. Note this is
                 // a NAVIGATION-POLICY guard only — it does not authenticate the
                 // calling frame (see BridgeCurrentUrlHolder for the threat model).
+                urlSnapshot.publish(url)
                 onPageUrlChanged?.invoke(url)
                 super.onPageStarted(view, url, favicon)
             }
@@ -150,6 +163,7 @@ class WebViewHost(
             onShellError(ShellError.InvalidConfiguration)
             return
         }
+        urlSnapshot.publish(home)
         webView.loadUrl(home)
     }
 

@@ -5,13 +5,13 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.webkit.WebViewAssetLoader
 import com.cms.student.MainActivity
 import com.cms.student.session.TokenSeal
 import com.cms.student.shell.BridgeCurrentUrlHolder
 import com.cms.student.shell.ShellUrlPolicy
 import com.cms.student.shell.WebViewHost
 import org.junit.Assert.assertEquals
-import org.junit.Assume
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -166,53 +166,51 @@ class BridgeCurrentUrlInstrumentationTest {
                 // (loadDataWithBaseURL loads never commit on the headless CI
                 // builds and its document origin can be opaque — the
                 // origin-matched secure object would never inject).
+                val probeAssets = WebViewAssetLoader.Builder()
+                    .setDomain("app.cms.example.com")
+                    .addPathHandler("/assets/", object : WebViewAssetLoader.PathHandler {
+                        override fun handle(path: String): WebResourceResponse = WebResourceResponse(
+                            "text/html", "utf-8",
+                            ByteArrayInputStream(BARE_PROBE_PAGE.toByteArray(Charsets.UTF_8))
+                        )
+                    })
+                    .build()
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
                         request: WebResourceRequest
-                    ): WebResourceResponse? {
-                        val url = request.url.toString()
-                        if (url.startsWith("https://app.cms.example.com/")) {
-                            return WebResourceResponse(
-                                "text/html; charset=utf-8", "utf-8",
-                                ByteArrayInputStream(BARE_PROBE_PAGE.toByteArray(Charsets.UTF_8))
-                            )
-                        }
-                        return null
-                    }
+                    ): WebResourceResponse? = probeAssets.shouldInterceptRequest(request.url)
 
                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                         holder.update(url)
                         super.onPageStarted(view, url, favicon)
                     }
                 }
-                webView.loadUrl(allowedUrl)
+                webView.loadUrl("https://app.cms.example.com/assets/secure-holder-probe.html")
             }
             // Give the probe page time to load: the HOST's own onPageStarted
             // callback publishes the data: url into the holder (thread-safe read
             // from THIS thread; the WebView object is never touched here).
             assertTrue("onPageStarted never reached the holder", awaitHolderValue(holder))
 
-            // Environment assumption (2026-12, three CI iterations of evidence):
-            // the headless CI emulator WebView builds do not commit offline https
-            // navigations — on those images this test SKIPS with this message and
-            // the on-device run stays the transport evidence. Never a faked pass.
-            Assume.assumeTrue(
-                "this emulator WebView never commits offline https navigations — run on a real device for the holder/bridge transport evidence",
+            assertTrue(
+                "the allowlisted bridge probe must load; instrumentation evidence is required, not skipped",
                 awaitPageLoaded(webViewRef.get()!!)
             )
 
-            // The allowlisted main frame: the secure channel answered the
-            // shell.info request (the reply proxy path) — the backend's
-            // origin guard read the holder (allowlisted) and reported the shell.
-            // Provider-support assumption: on an unsupported WebView provider
-            // the object never exists, so THIS transport section has nothing to
-            // prove here (the unsupported-provider contract — fail closed, no
-            // fallback — is pinned by SecureMessageBridgeInstrumentationTest).
-            Assume.assumeTrue(
-                "this WebView provider lacks WebMessageListener — the unsupported-provider contract is covered by SecureMessageBridgeInstrumentationTest",
-                com.cms.student.bridge.secure.SecureMessageBridge.isSupported()
-            )
+            // On providers without WebMessageListener, prove fail-closed behavior
+            // here instead of skipping. The secure-bridge contract suite also
+            // exercises the unsupported-provider path and asserts no legacy API.
+            if (!com.cms.student.bridge.secure.SecureMessageBridge.isSupported()) {
+                assertTrue(
+                    "unsupported WebView must expose no secure capability and no fallback reply",
+                    awaitSecureReply(webViewRef.get()!!, expectHasShell = false)
+                )
+                return@use
+            }
+
+            // The allowlisted main frame: secure channel answered shell.info;
+            // the backend's origin guard read the holder and reported the shell.
             scenario.onActivity { holder.update(allowedUrl) }
             assertTrue("shell.info reply never arrived", awaitSecureReply(webViewRef.get()!!, expectHasShell = true))
 
@@ -290,7 +288,15 @@ class BridgeCurrentUrlInstrumentationTest {
             }
             latch.await(3, TimeUnit.SECONDS)
             val raw = result.get()
-            if (raw != null && raw.contains("\"hasShell\":${expectHasShell}") && raw.contains("\"answered\":1")) return true
+            if (raw != null && raw != "null") {
+                val decoded = runCatching { org.json.JSONTokener(raw).nextValue() }.getOrNull()
+                val state = when (decoded) {
+                    is org.json.JSONObject -> decoded
+                    is String -> runCatching { org.json.JSONObject(decoded) }.getOrNull()
+                    else -> null
+                }
+                if (state != null && state.optBoolean("hasShell") == expectHasShell && state.optInt("answered") == 1) return true
+            }
             Thread.sleep(250)
         }
         return false
