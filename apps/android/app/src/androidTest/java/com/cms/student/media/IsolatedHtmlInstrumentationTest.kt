@@ -220,8 +220,15 @@ class IsolatedHtmlInstrumentationTest {
             val raw = value.get()
             if (raw != null && raw != "null" && raw.length > 4) {
                 try {
-                    val parsed = org.json.JSONObject(raw)
-                    if (parsed.optBoolean("earlyFetchRejected")) return parsed
+                    // evaluateJavascript JSON-encodes the string returned by
+                    // JSON.stringify, so decode that string before parsing it.
+                    val decoded = org.json.JSONTokener(raw).nextValue()
+                    val parsed = when (decoded) {
+                        is org.json.JSONObject -> decoded
+                        is String -> org.json.JSONObject(decoded)
+                        else -> null
+                    }
+                    if (parsed != null) return parsed
                 } catch (_: Exception) {
                 }
             }

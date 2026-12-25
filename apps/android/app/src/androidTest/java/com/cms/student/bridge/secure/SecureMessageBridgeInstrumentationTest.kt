@@ -194,9 +194,19 @@ class SecureMessageBridgeInstrumentationTest {
             val raw = value.get()
             if (raw != null && raw != "null" && raw.length > 4) {
                 try {
-                    val obj = org.json.JSONObject(raw)
-                    val current = obj.optString(field)
-                    if (current.isNotEmpty()) return current
+                    // evaluateJavascript JSON-encodes a returned JS string;
+                    // JSON.stringify(...) therefore arrives as a quoted JSON
+                    // string, not as a JSONObject directly.
+                    val decoded = org.json.JSONTokener(raw).nextValue()
+                    val obj = when (decoded) {
+                        is org.json.JSONObject -> decoded
+                        is String -> org.json.JSONObject(decoded)
+                        else -> null
+                    }
+                    if (obj != null) {
+                        val current = obj.optString(field)
+                        if (current.isNotEmpty()) return current
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -211,6 +221,7 @@ class SecureMessageBridgeInstrumentationTest {
             val webViewRef = AtomicReference<WebView?>()
             val holder = BridgeCurrentUrlHolder()
             val supported = AtomicReference<Boolean>()
+            val attached = AtomicReference<Boolean>()
 
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
@@ -233,7 +244,9 @@ class SecureMessageBridgeInstrumentationTest {
                     // Production used to spell the default HTTPS port explicitly
                     // while WebMessageListener reports the canonical no-port origin.
                     // Keep that exact regression case in the end-to-end test.
-                    SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder))
+                    attached.set(SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder)))
+                } else {
+                    attached.set(false)
                 }
                 // Serve probe HTML through WebViewAssetLoader. It commits a local
                 // HTTPS-origin document without DNS/TLS/network dependence, while
@@ -268,6 +281,10 @@ class SecureMessageBridgeInstrumentationTest {
             )
 
             if (supported.get() == true) {
+                assertTrue(
+                    "provider advertises WebMessageListener but secure registration failed",
+                    attached.get() == true
+                )
                 // (1) the object exists on the exact allowlisted origin.
                 val secureType = awaitProbe(probe, "secure")
                 assertTrue("secure object expected on a supported provider: $secureType", secureType == "object" || secureType == "function")

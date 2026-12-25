@@ -265,10 +265,15 @@ class SecureMessageBridge(
                     SecureMessageBridge(canonicalOrigin, backend)
                 )
                 true
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 // A provider can advertise the feature and still fail the
                 // registration (multi-process WebView, detached view …) —
                 // fail closed: no bridge, honest unsupported state.
+                android.util.Log.w(
+                    "SecureMessageBridge",
+                    "WebMessageListener registration failed; secure offline capabilities remain unavailable",
+                    error
+                )
                 false
             }
         }

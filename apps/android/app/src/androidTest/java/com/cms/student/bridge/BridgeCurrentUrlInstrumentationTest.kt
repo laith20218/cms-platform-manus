@@ -288,7 +288,15 @@ class BridgeCurrentUrlInstrumentationTest {
             }
             latch.await(3, TimeUnit.SECONDS)
             val raw = result.get()
-            if (raw != null && raw.contains("\"hasShell\":${expectHasShell}") && raw.contains("\"answered\":1")) return true
+            if (raw != null && raw != "null") {
+                val decoded = runCatching { org.json.JSONTokener(raw).nextValue() }.getOrNull()
+                val state = when (decoded) {
+                    is org.json.JSONObject -> decoded
+                    is String -> runCatching { org.json.JSONObject(decoded) }.getOrNull()
+                    else -> null
+                }
+                if (state != null && state.optBoolean("hasShell") == expectHasShell && state.optInt("answered") == 1) return true
+            }
             Thread.sleep(250)
         }
         return false
