@@ -73,13 +73,10 @@ class SecureMessageBridgeInstrumentationTest {
                           oversized: 'unreported', practice: 'unreported', iframe: 'unreported' };
           window.__probe = results;
 
-          // Cross-origin IFRAME: the injected object must NOT exist inside a
-          // data: sub-frame (opaque origin). The split-tag source keeps the
-          // inner script from terminating THIS script.
+          // Cross-origin IFRAME: a local HTTPS page on a foreign origin must
+          // not receive the privileged object.
           var frame = document.createElement('iframe');
-          frame.src = 'data:text/html,' + encodeURIComponent(
-            '<scr' + 'ipt>try { parent.__probe.iframe = (typeof cmsNativeSecure); } catch (e) { parent.__probe.iframe = "error"; }</scr' + 'ipt>'
-          );
+          frame.src = 'https://evil.example.com/assets/iframe-probe.html';
           document.body.appendChild(frame);
 
           if (typeof window.cmsNativeSecure === 'object' && window.cmsNativeSecure !== null) {
@@ -266,7 +263,14 @@ class SecureMessageBridgeInstrumentationTest {
                     .build()
                 val foreignAssets = WebViewAssetLoader.Builder()
                     .setDomain("evil.example.com")
-                    .addPathHandler("/assets/", page)
+                    .addPathHandler("/assets/", WebViewAssetLoader.PathHandler { path ->
+                        val document = if (path == "iframe-probe.html") {
+                            "<html><body><script>try { parent.__probe.iframe = typeof window.cmsNativeSecure; } catch (e) { parent.__probe.iframe = 'error'; }</script></body></html>"
+                        } else {
+                            barePage
+                        }
+                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(document.toByteArray(Charsets.UTF_8)))
+                    })
                     .build()
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
