@@ -94,6 +94,11 @@ class TextReaderActivity : MediaViewerActivity() {
                 textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                 gravity = Gravity.START
                 setText(text)
+                // Clipboard protection (Owner decision 2026-12): the protected
+                // study text is not selectable/long-pressable — no copy toolbar,
+                // no Ctrl+C, no context-menu path (paste in input fields is a
+                // different control and stays untouched).
+                ProtectedText.harden(this)
             }
             scrollView.addView(body)
             rootLayout.addView(

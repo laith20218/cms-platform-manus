@@ -454,7 +454,7 @@ describe('useAutoSubjectPackage (req. 7 — first-visit subject package)', () =>
       expect(downloadSpy).toHaveBeenCalledTimes(1);
       // The wrapper omits a null accessToken — subject-scoped, token-free when
       // no web session exists in the test environment.
-      expect(JSON.parse(downloadSpy.mock.calls[0][0] as string)).toEqual({ subjectId: 's1' });
+      expect(JSON.parse(downloadSpy.mock.calls[0][0] as string)).toEqual({ subjectId: 's1', practice: true });
     });
   });
 

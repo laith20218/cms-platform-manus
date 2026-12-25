@@ -178,6 +178,10 @@ class SecureMessageBridge(
             val requestJson = SecureBridgeProtocol.stringArg(request, "requestJson") ?: return SecuredArgs.INVALID
             backend.downloadOfflinePackage(requestJson)
         }
+        SecureBridgeProtocol.Capabilities.PACKAGES_DOWNLOAD_PRACTICE -> {
+            val requestJson = SecureBridgeProtocol.stringArg(request, "requestJson") ?: return SecuredArgs.INVALID
+            backend.downloadOfflinePracticePackage(requestJson)
+        }
         SecureBridgeProtocol.Capabilities.PACKAGES_STATUS -> {
             val packageId = SecureBridgeProtocol.stringArg(request, "packageId") ?: return SecuredArgs.INVALID
             backend.offlinePackageStatus(packageId)
@@ -261,10 +265,15 @@ class SecureMessageBridge(
                     SecureMessageBridge(canonicalOrigin, backend)
                 )
                 true
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 // A provider can advertise the feature and still fail the
                 // registration (multi-process WebView, detached view …) —
                 // fail closed: no bridge, honest unsupported state.
+                android.util.Log.w(
+                    "SecureMessageBridge",
+                    "WebMessageListener registration failed; secure offline capabilities remain unavailable",
+                    error
+                )
                 false
             }
         }

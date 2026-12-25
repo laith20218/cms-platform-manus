@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   nativeAdminRevocationNotices,
   nativeDownloadOfflinePackage,
+  nativeDownloadOfflinePracticePackage,
   nativeListOfflinePackages,
   nativeOfflinePackageRequestStatus,
   nativeRemoveOfflinePackageConfirmed,
@@ -30,6 +31,7 @@ import {
   sealForLocalPersistenceAsync,
   unsealForLocalPersistenceAsync,
 } from '@/utils/native-bridge';
+import { installSecureNativeFixture } from './secure-native-fixture';
 
 type MutableGlobal = Record<string, unknown>;
 
@@ -71,6 +73,33 @@ afterEach(() => {
 });
 
 describe('migrated native capabilities require cmsNativeSecure', () => {
+  it('sends training downloads only through packages.downloadPractice and rejects exam scopes', async () => {
+    let requestJson = '';
+    const practiceHandler = vi.fn((args: Record<string, unknown>) => {
+      requestJson = String(args.requestJson ?? '');
+      return 'queued';
+    });
+    installSecureNativeFixture({ 'packages.downloadPractice': practiceHandler });
+
+    await expect(nativeDownloadOfflinePracticePackage({
+      subjectId: '11111111-2222-4333-8444-555555555555',
+      title: 'أمراض القلب',
+      accessToken: 'session-token',
+    })).resolves.toBe('queued');
+    expect(practiceHandler).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(requestJson)).toEqual({
+      subjectId: '11111111-2222-4333-8444-555555555555',
+      practice: true,
+      accessToken: 'session-token',
+      title: 'أمراض القلب',
+    });
+    await expect(nativeDownloadOfflinePracticePackage({
+      subjectId: '11111111-2222-4333-8444-555555555555',
+      examId: '22222222-2222-4333-8444-555555555555',
+    })).resolves.toBeNull();
+    expect(practiceHandler).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps offline panels unsupported and never invokes legacy package, media, or course methods', async () => {
     (globalThis as unknown as MutableGlobal).CmsNative = legacy;
 

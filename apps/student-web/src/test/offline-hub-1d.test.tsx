@@ -516,7 +516,7 @@ describe('OfflinePanel hub (three tabs)', () => {
     expect(screen.queryByTestId('offline-subject-sub-2')).not.toBeInTheDocument();
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
     expect(downloadSpy).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', title: 'أمراض القلب' });
+    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toMatchObject({ subjectId: 'sub-1', practice: true, title: 'أمراض القلب' });
     await waitFor(() => expect(within(row).getByText(/جارٍ التنزيل/)).toBeInTheDocument());
 
     fireEvent.click(within(row).getByTestId('offline-subject-download-sub-1'));
@@ -613,20 +613,20 @@ describe('OfflineDownloadCta', () => {
     expect(toastMessageMock).toHaveBeenCalledWith('تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.');
   });
 
-  it('package CTA: serializes the request (token included) and toasts the started copy', async () => {
+  it('training package CTA: serializes the practice-only request and toasts the started copy', async () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
     window.sessionStorage.setItem('cms-access-token', 'tok-abc');
     window.sessionStorage.setItem('cms-refresh-token', 'tok-ref');
-    render(<OfflineDownloadCta kind="package" subjectId="sub-1" examId="ex-1" title="اختبار القلب" testId="cta-package" />);
+    render(<OfflineDownloadCta kind="package" subjectId="sub-1" title="أمراض القلب" testId="cta-package" />);
     fireEvent.click(screen.getByTestId('cta-package'));
     await act(async () => {}); // flush the async bridge round-trip
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({
       subjectId: 'sub-1',
-      examId: 'ex-1',
+      practice: true,
       accessToken: 'tok-abc',
-      title: 'اختبار القلب',
+      title: 'أمراض القلب',
     });
     await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
   });
@@ -693,7 +693,7 @@ function renderExamPage(): void {
   );
 }
 
-describe('ExamPage — «تحميل دون اتصال» CTA', () => {
+describe('ExamPage — official exams remain online-only', () => {
   it('hides the CTA in a plain browser (queryByTestId null)', async () => {
     renderExamPage();
     // The exam phase mounts (question text renders) and the CTA stays absent.
@@ -701,18 +701,14 @@ describe('ExamPage — «تحميل دون اتصال» CTA', () => {
     expect(screen.queryByTestId('exam-offline-download-cta')).not.toBeInTheDocument();
   });
 
-  it('carries the CTA in the exam-phase header inside the shell and starts the package download', async () => {
+  it('shows a clear connection-required note inside the shell and never requests an offline package', async () => {
     const downloadSpy = vi.fn<(requestJson: string) => string>(() => 'started');
     installFullBridge({ downloadOfflinePackage: downloadSpy });
     renderExamPage();
     expect(await screen.findByText('ألم صدري ضاغط')).toBeInTheDocument();
-    const cta = screen.getByTestId('exam-offline-download-cta');
-    expect(cta).toHaveTextContent('تحميل دون اتصال');
-    fireEvent.click(cta);
-    await act(async () => {}); // flush the async bridge round-trip
-    // The exam CTA passes examId only (the session DTO carries no subjectId).
-    expect(JSON.parse(downloadSpy.mock.calls[0][0])).toEqual({ examId: 'ex1', title: 'اختبار القلب' });
-    await waitFor(() => expect(toastMessageMock).toHaveBeenCalledWith('بدأ تحميل حزمة الأسئلة… تابع التقدم من لوحة «وضع بدون إنترنت».'));
+    expect(screen.getByTestId('exam-offline-download-cta')).toHaveTextContent('الامتحانات الرسمية تتطلب اتصالًا بالإنترنت.');
+    expect(screen.queryByRole('button', { name: /تحميل دون اتصال/ })).not.toBeInTheDocument();
+    expect(downloadSpy).not.toHaveBeenCalled();
   });
 });
 

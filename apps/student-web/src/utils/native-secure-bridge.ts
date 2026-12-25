@@ -142,6 +142,7 @@ export const SecureCapabilities = {
   PERSISTENCE_UNSEAL: 'persistence.unseal',
   PACKAGES_LIST: 'packages.list',
   PACKAGES_DOWNLOAD: 'packages.download',
+  PACKAGES_DOWNLOAD_PRACTICE: 'packages.downloadPractice',
   PACKAGES_STATUS: 'packages.status',
   PACKAGES_REQUEST_STATUS: 'packages.requestStatus',
   PACKAGES_REMOVE: 'packages.remove',

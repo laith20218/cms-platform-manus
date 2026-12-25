@@ -10,6 +10,7 @@ import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.webkit.WebViewAssetLoader
 import com.cms.student.MainActivity
 import com.cms.student.bridge.CmsJsBridge
 import com.cms.student.bridge.CmsNativeCacheApi
@@ -19,7 +20,6 @@ import com.cms.student.session.TokenSeal
 import com.cms.student.shell.BridgeCurrentUrlHolder
 import com.cms.student.shell.ShellUrlPolicy
 import org.junit.Assert.assertTrue
-import org.junit.Assume
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
@@ -70,16 +70,19 @@ class SecureMessageBridgeInstrumentationTest {
           var results = { secure: typeof window.cmsNativeSecure,
                           legacy: typeof window.CmsNative,
                           reply: 'unreported', malformed: 'unreported',
-                          oversized: 'unreported', iframe: 'unreported' };
+                          oversized: 'unreported', practice: 'unreported', iframe: 'unreported' };
           window.__probe = results;
+          window.addEventListener('message', function(event) {
+            if (event.origin === 'https://evil.example.com' &&
+                event.data && event.data.type === 'secure-iframe-probe') {
+              results.iframe = event.data.bridgeType;
+            }
+          });
 
-          // Cross-origin IFRAME: the injected object must NOT exist inside a
-          // data: sub-frame (opaque origin). The split-tag source keeps the
-          // inner script from terminating THIS script.
+          // Cross-origin IFRAME: a local HTTPS page on a foreign origin must
+          // not receive the privileged object.
           var frame = document.createElement('iframe');
-          frame.src = 'data:text/html,' + encodeURIComponent(
-            '<scr' + 'ipt>try { parent.__probe.iframe = (typeof cmsNativeSecure); } catch (e) { parent.__probe.iframe = "error"; }</scr' + 'ipt>'
-          );
+          frame.src = 'https://evil.example.com/assets/iframe-probe.html';
           document.body.appendChild(frame);
 
           if (typeof window.cmsNativeSecure === 'object' && window.cmsNativeSecure !== null) {
@@ -92,12 +95,17 @@ class SecureMessageBridgeInstrumentationTest {
                   results.malformed = (env.ok === false && env.code) ? env.code : 'bad';
                 } else if (env.id === 'probe-big-1') {
                   results.oversized = (env.ok === false && env.code === 'oversized') ? 'ok' : 'bad';
+                } else if (env.id === 'probe-practice-1') {
+                  results.practice = (env.ok === true && env.result === 'practice-routed') ? 'ok' : 'bad';
                 }
               } catch (err) { results.reply = 'parse-error'; }
             };
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-ok-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('not json at all');
+            window.cmsNativeSecure.postMessage('{"v":99,"id":"probe-bad-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-big-1","cap":"persistence.seal","args":{"plaintext":"' + 'a'.repeat(17000) + '"}}');
+            var practiceRequest = JSON.stringify({ subjectId: '11111111-2222-4333-8444-555555555555', practice: true });
+            window.cmsNativeSecure.postMessage(JSON.stringify({ v: 1, id: 'probe-practice-1', cap: 'packages.downloadPractice', args: { requestJson: practiceRequest } }));
           }
         })();
     """.trimIndent()
@@ -122,6 +130,8 @@ class SecureMessageBridgeInstrumentationTest {
                 override fun listOfflinePackages(): String = "[]"
                 override fun listOfflineAdminRevocations(): String = "[]"
                 override fun downloadOfflinePackage(requestJson: String?): String = "invalid_args"
+                override fun downloadOfflinePracticePackage(requestJson: String?): String =
+                    if (requestJson?.contains("11111111-2222-4333-8444-555555555555") == true) "practice-routed" else "invalid_args"
                 override fun offlinePackageStatus(packageId: String?): String = "absent"
                 override fun removeOfflinePackage(packageId: String?): String = "absent"
                 override fun removeOfflinePackageConfirmed(packageId: String?): String = "absent"
@@ -152,7 +162,12 @@ class SecureMessageBridgeInstrumentationTest {
      * A loadUrl + shouldInterceptRequest navigation keeps the true https
      * document origin AND needs no network.
      */
-    private fun awaitPageLoaded(webView: WebView, baseUrl: String, timeoutSeconds: Long = 25): Boolean {
+    private fun awaitPageLoaded(
+        webView: WebView,
+        baseUrl: String,
+        expectedTitle: String = "secure-probe",
+        timeoutSeconds: Long = 25
+    ): Boolean {
         webView.post { webView.loadUrl(baseUrl) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
@@ -165,15 +180,20 @@ class SecureMessageBridgeInstrumentationTest {
                 }
             }
             latch.await(3, TimeUnit.SECONDS)
-            if (title.get()?.replace("\"", "") == "secure-probe") return true
+            if (title.get()?.replace("\"", "") == expectedTitle) return true
             Thread.sleep(250)
         }
         return false
     }
 
-    /** Installs the probe (post-load) and polls one field until it leaves the unreported state. */
-    private fun awaitProbe(webView: WebView, field: String, timeoutSeconds: Long = 25): String? {
-        webView.post { webView.evaluateJavascript(probeInstaller) { } }
+    /** Installs the probe once per document and polls a field until it leaves the unreported state. */
+    private fun awaitProbe(
+        webView: WebView,
+        field: String,
+        timeoutSeconds: Long = 25,
+        installProbe: Boolean = true
+    ): String? {
+        if (installProbe) webView.post { webView.evaluateJavascript(probeInstaller) { } }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
             val latch = CountDownLatch(1)
@@ -188,9 +208,19 @@ class SecureMessageBridgeInstrumentationTest {
             val raw = value.get()
             if (raw != null && raw != "null" && raw.length > 4) {
                 try {
-                    val obj = org.json.JSONObject(raw)
-                    val current = obj.optString(field)
-                    if (current.isNotEmpty()) return current
+                    // evaluateJavascript JSON-encodes a returned JS string;
+                    // JSON.stringify(...) therefore arrives as a quoted JSON
+                    // string, not as a JSONObject directly.
+                    val decoded = org.json.JSONTokener(raw).nextValue()
+                    val obj = when (decoded) {
+                        is org.json.JSONObject -> decoded
+                        is String -> org.json.JSONObject(decoded)
+                        else -> null
+                    }
+                    if (obj != null) {
+                        val current = obj.optString(field)
+                        if (current.isNotEmpty() && current != "unreported") return current
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -205,6 +235,7 @@ class SecureMessageBridgeInstrumentationTest {
             val webViewRef = AtomicReference<WebView?>()
             val holder = BridgeCurrentUrlHolder()
             val supported = AtomicReference<Boolean>()
+            val attached = AtomicReference<Boolean>()
 
             scenario.onActivity { activity ->
                 val webView = WebView(activity)
@@ -227,25 +258,35 @@ class SecureMessageBridgeInstrumentationTest {
                     // Production used to spell the default HTTPS port explicitly
                     // while WebMessageListener reports the canonical no-port origin.
                     // Keep that exact regression case in the end-to-end test.
-                    SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder))
+                    attached.set(SecureMessageBridge.attach(webView, Uri.parse("$baseOrigin:443"), buildBackend(holder)))
+                } else {
+                    attached.set(false)
                 }
-                // CI-emulator fix (2026-12): serve the probe page OFFLINE through
-                // the request interceptor so loadUrl() commits a REAL https
-                // navigation with the true document origin (no
-                // loadDataWithBaseURL — its loads never commit on the headless
-                // CI builds and its origin can be opaque). The holder wiring
-                // mirrors the host's own onPageStarted contract.
-                webView.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                        val url = request.url.toString()
-                        if (url.startsWith("$baseOrigin/") || url.startsWith("https://evil.example.com/")) {
-                            return WebResourceResponse(
-                                "text/html; charset=utf-8", "utf-8",
-                                ByteArrayInputStream(barePage.toByteArray(Charsets.UTF_8))
-                            )
+                // Serve probe HTML through WebViewAssetLoader. It commits a local
+                // HTTPS-origin document without DNS/TLS/network dependence, while
+                // preserving the exact origin semantics required by the listener.
+                val page = WebViewAssetLoader.PathHandler {
+                    WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(barePage.toByteArray(Charsets.UTF_8)))
+                }
+                val trustedAssets = WebViewAssetLoader.Builder()
+                    .setDomain("app.cms.example.com")
+                    .addPathHandler("/assets/", page)
+                    .build()
+                val foreignAssets = WebViewAssetLoader.Builder()
+                    .setDomain("evil.example.com")
+                    .addPathHandler("/assets/", WebViewAssetLoader.PathHandler { path ->
+                        val document = when (path) {
+                            "iframe-probe.html" -> "<html><body><script>parent.postMessage({type:'secure-iframe-probe',bridgeType:typeof window.cmsNativeSecure},'https://app.cms.example.com');</script></body></html>"
+                            "foreign-probe.html" -> "<html><head><title>foreign-probe</title></head><body>foreign probe</body></html>"
+                            else -> barePage
                         }
-                        return null
-                    }
+                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(document.toByteArray(Charsets.UTF_8)))
+                    })
+                    .build()
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                        trustedAssets.shouldInterceptRequest(request.url)
+                            ?: foreignAssets.shouldInterceptRequest(request.url)
 
                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                         holder.update(url)
@@ -255,49 +296,53 @@ class SecureMessageBridgeInstrumentationTest {
             }
 
             val probe = webViewRef.get()!!
-            // Environment assumption (2026-12, three CI iterations of evidence):
-            // the headless CI emulator WebView builds do not complete https
-            // navigations offline (loadUrl + shouldInterceptRequest included) —
-            // on those images this test SKIPS with this message and the on-device
-            // run remains the transport evidence. Never a faked pass: a skip is
-            // recorded with this exact reason in the results.
-            Assume.assumeTrue(
-                "this emulator WebView never commits offline https navigations (loadUrl + interceptor) — run on a real device for the secure-channel transport evidence",
-                awaitPageLoaded(probe, "$baseOrigin/probe")
+            assertTrue(
+                "the secure bridge probe page must load; instrumentation evidence is required, not skipped",
+                awaitPageLoaded(probe, "$baseOrigin/assets/secure-probe.html")
             )
 
             if (supported.get() == true) {
+                assertTrue(
+                    "provider advertises WebMessageListener but secure registration failed",
+                    attached.get() == true
+                )
                 // (1) the object exists on the exact allowlisted origin.
                 val secureType = awaitProbe(probe, "secure")
                 assertTrue("secure object expected on a supported provider: $secureType", secureType == "object" || secureType == "function")
                 // The native reply arrived end to end (shell.info answers platform "android").
-                assertEquals_or("reply", awaitProbe(probe, "reply"), "ok")
+                assertEquals_or("reply", awaitProbe(probe, "reply", installProbe = false), "ok")
                 // (2) the OLD injected interface is GONE.
-                assertEquals_or("legacy", awaitProbe(probe, "legacy"), "undefined")
+                assertEquals_or("legacy", awaitProbe(probe, "legacy", installProbe = false), "undefined")
                 // (3) malformed payload → fail-closed error envelope (a code came back).
-                val malformed = awaitProbe(probe, "malformed")
+                val malformed = awaitProbe(probe, "malformed", installProbe = false)
                 assertTrue("malformed must be a rejection code: $malformed",
                     malformed == "not_json" || malformed == "bad_version" || malformed == "not_object" || malformed == "bad_args")
                 // (4) oversized payload → the oversized code.
-                assertEquals_or("oversized", awaitProbe(probe, "oversized"), "ok")
+                assertEquals_or("oversized", awaitProbe(probe, "oversized", installProbe = false), "ok")
+                // The new training download is reachable through this channel, not a legacy JS interface.
+                assertEquals_or("practice", awaitProbe(probe, "practice", installProbe = false), "ok")
                 // (5) the cross-origin iframe never received the object.
-                assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20), "undefined")
+                assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20, installProbe = false), "undefined")
 
                 // (6) a page on a FOREIGN origin gets no object either.
                 scenario.onActivity { _ ->
                     holder.update("https://evil.example.com/attack")
                     probe.post {
-                        probe.loadUrl("https://evil.example.com/attack")
+                        probe.loadUrl("https://evil.example.com/assets/foreign-probe.html")
                     }
                 }
-                Assume.assumeTrue(
-                    "foreign-origin navigation never committed on this emulator WebView — run on a real device",
-                    awaitPageLoaded(probe, "https://evil.example.com/attack")
+                assertTrue(
+                    "the foreign-origin probe must load; origin-guard evidence is required, not skipped",
+                    awaitPageLoaded(
+                        probe,
+                        "https://evil.example.com/assets/foreign-probe.html",
+                        expectedTitle = "foreign-probe"
+                    )
                 )
                 val foreignSecure = awaitProbe(probe, "secure", timeoutSeconds = 20)
                 assertTrue("no secure object may exist on a foreign origin: $foreignSecure",
                     foreignSecure == null || foreignSecure == "undefined")
-                val foreignLegacy = awaitProbe(probe, "legacy", timeoutSeconds = 15)
+                val foreignLegacy = awaitProbe(probe, "legacy", timeoutSeconds = 15, installProbe = false)
                 assertTrue("no legacy interface may exist anywhere: $foreignLegacy",
                     foreignLegacy == null || foreignLegacy == "undefined")
             } else {
@@ -306,7 +351,7 @@ class SecureMessageBridgeInstrumentationTest {
                 // JSON itself proves ordinary browsing continues).
                 val secureType = awaitProbe(probe, "secure")
                 assertTrue("secure object must be absent: $secureType", secureType == null || secureType == "undefined")
-                val legacyType = awaitProbe(probe, "legacy")
+                val legacyType = awaitProbe(probe, "legacy", installProbe = false)
                 assertTrue("no legacy interface may exist on any device: $legacyType", legacyType == null || legacyType == "undefined")
             }
 

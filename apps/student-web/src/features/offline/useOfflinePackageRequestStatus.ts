@@ -50,6 +50,7 @@ export function useOfflineSubjectPackageStatus(subjectId: string | undefined) {
       nativeListOfflinePackages(),
       nativeOfflinePackageRequestStatus({
         subjectId,
+        practice: true,
         accessToken: readSession()?.accessToken,
       }),
     ]);

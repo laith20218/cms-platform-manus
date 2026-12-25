@@ -244,6 +244,7 @@ object SecureBridgeProtocol {
         const val PERSISTENCE_UNSEAL = "persistence.unseal"
         const val PACKAGES_LIST = "packages.list"
         const val PACKAGES_DOWNLOAD = "packages.download"
+        const val PACKAGES_DOWNLOAD_PRACTICE = "packages.downloadPractice"
         const val PACKAGES_STATUS = "packages.status"
         const val PACKAGES_REQUEST_STATUS = "packages.requestStatus"
         const val PACKAGES_REMOVE = "packages.remove"
@@ -272,6 +273,7 @@ object SecureBridgeProtocol {
             PERSISTENCE_UNSEAL to mapOf("sealed" to ArgType.STRING),
             PACKAGES_LIST to emptyMap(),
             PACKAGES_DOWNLOAD to mapOf("requestJson" to ArgType.STRING),
+            PACKAGES_DOWNLOAD_PRACTICE to mapOf("requestJson" to ArgType.STRING),
             PACKAGES_STATUS to mapOf("packageId" to ArgType.STRING),
             PACKAGES_REQUEST_STATUS to mapOf("requestJson" to ArgType.STRING),
             PACKAGES_REMOVE to mapOf("packageId" to ArgType.STRING),

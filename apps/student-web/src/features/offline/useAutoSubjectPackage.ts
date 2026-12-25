@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { readSession } from '@/services/session-store';
 import {
   isNativePackagesSurfaceActive,
-  nativeDownloadOfflinePackage,
+  nativeDownloadOfflinePracticePackage,
   nativeListOfflinePackages,
 } from '@/utils/native-packages';
 
@@ -102,7 +102,7 @@ export function useAutoSubjectPackage(subjectId: string | null | undefined): Aut
 
       markAttempted(subjectId); // record BEFORE the call: one attempt, ever, per subject
       const session = readSession();
-      const code = await nativeDownloadOfflinePackage({
+      const code = await nativeDownloadOfflinePracticePackage({
         subjectId,
         accessToken: session?.accessToken,
       });

@@ -34,6 +34,12 @@ export function installSecureNativeLegacyAdapter(legacy: LegacyStub): void {
     'cache.clear': () => invoke('clearCache', [], 'cleared'),
     'packages.list': () => invoke('listOfflinePackages', [], '[]'),
     'packages.download': args => invoke('downloadOfflinePackage', [typeof args.requestJson === 'string' ? args.requestJson : JSON.stringify(args)], 'started'),
+    'packages.downloadPractice': args => {
+      const requestJson = typeof args.requestJson === 'string' ? args.requestJson : JSON.stringify(args);
+      return method('downloadOfflinePracticePackage')
+        ? invoke('downloadOfflinePracticePackage', [requestJson], 'started')
+        : invoke('downloadOfflinePackage', [requestJson], 'started');
+    },
     'packages.status': args => invoke('offlinePackageStatus', [typeof args.requestJson === 'string' ? args.requestJson : JSON.stringify(args)], 'absent'),
     'packages.requestStatus': args => invoke('offlinePackageRequestStatus', [typeof args.requestJson === 'string' ? args.requestJson : JSON.stringify(args)], 'absent'),
     'packages.remove': args => invoke('removeOfflinePackage', [arg(args, 'packageId')], 'removed'),

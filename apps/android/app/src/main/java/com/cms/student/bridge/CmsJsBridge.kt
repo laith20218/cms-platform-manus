@@ -300,6 +300,13 @@ class CmsJsBridge(
             else guarded({ packageApi.downloadOfflinePackage(requestJson) }, OfflinePackageBridgeService.ERROR)
         } else CacheStatus.DENIED_ORIGIN
 
+    /** Backend method invoked only by SecureMessageBridge's packages.downloadPractice capability. */
+    fun downloadOfflinePracticePackage(requestJson: String?): String =
+        if (isOriginAllowed()) {
+            if (requestJson.isNullOrBlank() || requestJson.length > MAX_PACKAGE_REQUEST_JSON_CHARS) OfflinePackageBridgeService.INVALID_ARGS
+            else guarded({ packageApi.downloadOfflinePracticePackage(requestJson) }, OfflinePackageBridgeService.ERROR)
+        } else CacheStatus.DENIED_ORIGIN
+
     /** `absent | queued | downloading | ready | revoked | denied_auth | error:<code>` for one packageId. */
     @JavascriptInterface
     fun offlinePackageStatus(packageId: String?): String =

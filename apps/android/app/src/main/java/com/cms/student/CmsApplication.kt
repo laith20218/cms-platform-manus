@@ -20,6 +20,7 @@ import com.cms.student.bridge.HttpsCourseEpisodeDownloadFacade
 import com.cms.student.bridge.OfflineCourseBridgeService
 import com.cms.student.bridge.OfflinePackageBridgeService
 import com.cms.student.bridge.WebSessionEndApi
+import com.cms.student.bank.OfflinePracticePlayerActivity
 import com.cms.student.security.AndroidKeystorePackageKeyProvider
 import com.cms.student.security.AndroidOfflineBuildConfiguration
 import com.cms.student.security.AuthenticatedOfflinePackageStatusApi
@@ -820,6 +821,9 @@ class CmsApplication : Application() {
 
                         override fun downloadWithProgress(session: OfflineSession, subjectId: UUID?, examId: UUID?, onProgress: (Int) -> Unit): UUID? =
                             coordinator.download(session, subjectId, examId, onProgress)
+
+                        override fun downloadPractice(session: OfflineSession, subjectId: UUID, onProgress: (Int) -> Unit): UUID? =
+                            coordinator.downloadPractice(session, subjectId, onProgress)
                     }
                 }
             },
@@ -847,6 +851,14 @@ class CmsApplication : Application() {
                 Handler(Looper.getMainLooper()).post {
                     runCatching {
                         startActivity(OfflineExamWebActivity.intent(this, UUID.fromString(packageId)))
+                    }
+                }
+            },
+            // contentVersion 3 is training-bank content, never an official exam.
+            practiceLauncher = { packageId, subjectId ->
+                Handler(Looper.getMainLooper()).post {
+                    runCatching {
+                        startActivity(OfflinePracticePlayerActivity.intent(this, UUID.fromString(packageId), UUID.fromString(subjectId)))
                     }
                 }
             },

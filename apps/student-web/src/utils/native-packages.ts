@@ -87,6 +87,8 @@ export interface NativeOfflinePackageRow {
   questionCount?: number;
   pendingAnswerCount?: number;
   downloadedAt?: string;
+  /** Manifest format version; v3 denotes an offline training-bank package. */
+  contentVersion?: number;
   /**
    * W3 (incomplete images) — the package-level aggregate of images the server
    * omitted from the package (unfetchable/oversized/blank). Optional: the native
@@ -108,6 +110,8 @@ export interface NativeOfflinePackageDownloadInput {
   accessToken?: string;
   /** Display hint the native list echoes back. */
   title?: string;
+  /** Set only for a subject-scoped offline training-bank request or status lookup. */
+  practice?: boolean;
 }
 
 const PACKAGE_STATUSES: ReadonlyArray<NativeOfflinePackageRow['status']> = ['active', 'unknown', 'revoked'];
@@ -209,6 +213,7 @@ function parsePackageRows(raw: string): NativeOfflinePackageRow[] | null {
       questionCount: validCount(row.questionCount),
       pendingAnswerCount: validCount(row.pendingAnswerCount),
       downloadedAt: typeof row.downloadedAt === 'string' ? row.downloadedAt : undefined,
+      contentVersion: validCount(row.contentVersion),
       // W3: bounded optional count — undefined when the native row omits it or
       // sends junk (never coerced to 0; the panel only warns on a real > 0).
       omittedImageCount: validCount(row.omittedImageCount),
@@ -239,13 +244,14 @@ export async function nativeListOfflinePackages(): Promise<NativeOfflinePackageR
 /** Serializes the download request scope (shared by BOTH transports):
  *  at least one scope id is required — a scopeless request is our own bug,
  *  fail closed instead of bothering the native side. */
-function serializePackageRequest(input: NativeOfflinePackageDownloadInput): Record<string, string> | null {
+function serializePackageRequest(input: NativeOfflinePackageDownloadInput): Record<string, string | boolean> | null {
   const subjectId = input.subjectId?.trim();
   const examId = input.examId?.trim();
   if (!subjectId && !examId) return null;
-  const request: Record<string, string> = {};
+  const request: Record<string, string | boolean> = {};
   if (subjectId) request.subjectId = subjectId;
   if (examId) request.examId = examId;
+  if (input.practice) request.practice = true;
   const accessToken = input.accessToken?.trim();
   if (accessToken) request.accessToken = accessToken;
   const title = input.title?.trim();
@@ -266,6 +272,25 @@ export async function nativeDownloadOfflinePackage(input: NativeOfflinePackageDo
     if (!bridge) return null;
     return bridge.downloadOfflinePackage(JSON.stringify(request));
   });
+}
+
+/** Starts an offline training-bank package through the practice-only secure capability. */
+export async function nativeDownloadOfflinePracticePackage(input: NativeOfflinePackageDownloadInput): Promise<string | null> {
+  const subjectId = input.subjectId?.trim();
+  if (!subjectId || input.examId?.trim()) return null;
+  const request: Record<string, string | boolean> = {
+    subjectId,
+    practice: true,
+  };
+  const accessToken = input.accessToken?.trim();
+  if (accessToken) request.accessToken = accessToken;
+  const title = input.title?.trim();
+  if (title) request.title = title.slice(0, MAX_PACKAGE_TITLE_LENGTH);
+  return transport(
+    SecureCapabilities.PACKAGES_DOWNLOAD_PRACTICE,
+    { requestJson: JSON.stringify(request) },
+    () => null,
+  );
 }
 
 /** Reads offlinePackageStatus(packageId): "absent | queued | downloading | ready | deny codes…". */

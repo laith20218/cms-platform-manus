@@ -32,6 +32,8 @@ vi.mock('sonner', () => ({
 }));
 
 import {
+  nativeDownloadOfflinePracticePackage,
+  nativeListOfflinePackages,
   nativeOfflinePackageRequestStatus,
   nativePackagePercent,
   isNativePackageRequestStatusActive,
@@ -58,6 +60,9 @@ function installFullBridge(overrides: Record<string, unknown> = {}): void {
   installSecureNativeFixture({
     'packages.list': () => call('listOfflinePackages', {}, '[]'),
     'packages.download': args => call('downloadOfflinePackage', args, 'started'),
+    'packages.downloadPractice': args => overrides.downloadOfflinePracticePackage
+      ? call('downloadOfflinePracticePackage', args, 'started')
+      : call('downloadOfflinePackage', args, 'started'),
     'packages.status': args => call('offlinePackageStatus', args, 'absent'),
     'packages.requestStatus': args => call('offlinePackageRequestStatus', args, 'absent'),
     'packages.remove': args => call('removeOfflinePackage', args, 'removed'),
@@ -142,6 +147,33 @@ describe('nativeOfflinePackageRequestStatus (read-only scope status)', () => {
     expect(nativePackagePercent('downloading')).toBeNull();
     expect(nativePackagePercent('ready')).toBeNull();
     expect(nativePackagePercent('downloading:abc')).toBeNull();
+  });
+});
+
+describe('offline practice package contract', () => {
+  it('uses the dedicated secure capability and parses manifest contentVersion', async () => {
+    const genericDownload = vi.fn<(requestJson: string) => string>(() => 'wrong-endpoint');
+    const practiceDownload = vi.fn<(requestJson: string) => string>(() => 'queued');
+    installFullBridge({
+      downloadOfflinePackage: genericDownload,
+      downloadOfflinePracticePackage: practiceDownload,
+      listOfflinePackages: () => JSON.stringify([{
+        packageId: PKG_ID,
+        subjectIds: [SUB_ID],
+        status: 'active',
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        contentVersion: 3,
+      }]),
+    });
+    await expect(nativeDownloadOfflinePracticePackage({ subjectId: SUB_ID, accessToken: 'tok-abc' })).resolves.toBe('queued');
+    expect(practiceDownload).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(practiceDownload.mock.calls[0][0] as string)).toEqual({
+      subjectId: SUB_ID,
+      practice: true,
+      accessToken: 'tok-abc',
+    });
+    expect(genericDownload).not.toHaveBeenCalled();
+    expect((await nativeListOfflinePackages())?.[0]?.contentVersion).toBe(3);
   });
 });
 

@@ -36,7 +36,10 @@ class NativeMediaOpener(private val context: Context) : MediaOpener {
         val intent = when (entry.kind) {
             MediaKind.PDF -> MediaOpenContract.newTaskIntent(context, PdfViewActivity::class.java, entry)
             MediaKind.TEXT -> MediaOpenContract.newTaskIntent(context, TextReaderActivity::class.java, entry)
-            MediaKind.HTML -> MediaOpenContract.newTaskIntent(context, TextReaderActivity::class.java, entry)
+            // Owner decision (2026-12 offline learning): cached HTML lessons open
+            // in the ISOLATED viewer — JS-on offline interactivity, network
+            // blocked, no bridge, CSP + the Arabic offline-requirement shim.
+            MediaKind.HTML -> MediaOpenContract.newTaskIntent(context, IsolatedHtmlActivity::class.java, entry)
             MediaKind.IMAGE -> MediaOpenContract.newTaskIntent(context, ImageViewerActivity::class.java, entry)
             MediaKind.VIDEO -> MediaOpenContract.newTaskIntent(context, VideoPlayerActivity::class.java, entry)
             MediaKind.AUDIO -> MediaOpenContract.newTaskIntent(context, AudioPlayerActivity::class.java, entry)
