@@ -75,12 +75,14 @@ import { AuthProvider } from '@/app/providers/AuthProvider';
 import { AuthContext } from '@/app/providers/auth-context';
 import { StudyPage } from '@/features/study/pages/StudyPage';
 import { readSession } from '@/services/session-store';
+import { installSecureNativeLegacyAdapter } from './secure-native-legacy-adapter';
+import { removeSecureNativeFixture } from './secure-native-fixture';
 
 type MutableGlobal = { CmsNative?: Record<string, unknown> };
 const globalRef = globalThis as unknown as MutableGlobal;
 
 function installBridge(overrides: Record<string, unknown> = {}): void {
-  globalRef.CmsNative = {
+  installSecureNativeLegacyAdapter({
     hasNativeShell: () => true,
     getPlatform: () => 'android',
     getAppVersion: () => '0.2.0',
@@ -103,11 +105,12 @@ function installBridge(overrides: Record<string, unknown> = {}): void {
     removeOfflineCourseEpisode: () => 'removed',
     openOfflineCourseEpisode: () => 'opening',
     ...overrides,
-  };
+  });
 }
 
 function removeBridge(): void {
   delete globalRef.CmsNative;
+  removeSecureNativeFixture();
 }
 
 beforeEach(() => {
@@ -125,23 +128,23 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('nativeStorageSummary (req. 25 — truthful combined meter)', () => {
-  it('is inactive in a plain browser and on shells without the surface', () => {
+  it('is inactive in a plain browser and fails closed when the secure capability is unavailable', async () => {
     removeBridge();
     expect(isNativeStorageSummaryActive()).toBe(false);
-    expect(nativeStorageSummary()).toBeNull();
+    expect(await nativeStorageSummary()).toBeNull();
 
     installBridge({}); // no getOfflineStorageSummary
-    expect(isNativeStorageSummaryActive()).toBe(false);
-    expect(nativeStorageSummary()).toBeNull();
+    expect(isNativeStorageSummaryActive()).toBe(true); // secure channel is present; unsupported reply still fails closed
+    expect(await nativeStorageSummary()).toBeNull();
   });
 
-  it('parses the native per-type summary and validates every field', () => {
+  it('parses the native per-type summary and validates every field', async () => {
     installBridge({
       getOfflineStorageSummary: () =>
         JSON.stringify({ mediaBytes: 1000, episodeBytes: 2000, packageBytes: 3000, capBytes: 10737418240 }),
     });
     expect(isNativeStorageSummaryActive()).toBe(true);
-    expect(nativeStorageSummary()).toEqual({
+    expect(await nativeStorageSummary()).toEqual({
       mediaBytes: 1000,
       episodeBytes: 2000,
       packageBytes: 3000,
@@ -149,13 +152,13 @@ describe('nativeStorageSummary (req. 25 — truthful combined meter)', () => {
     });
   });
 
-  it('returns null for malformed payloads (never a faked total)', () => {
+  it('returns null for malformed payloads (never a faked total)', async () => {
     installBridge({ getOfflineStorageSummary: () => 'not-json' });
-    expect(nativeStorageSummary()).toBeNull();
+    expect(await nativeStorageSummary()).toBeNull();
     installBridge({ getOfflineStorageSummary: () => JSON.stringify({ mediaBytes: 1 }) });
-    expect(nativeStorageSummary()).toBeNull();
+    expect(await nativeStorageSummary()).toBeNull();
     installBridge({ getOfflineStorageSummary: () => JSON.stringify({ mediaBytes: 'x', episodeBytes: 1, packageBytes: 1, capBytes: 1 }) });
-    expect(nativeStorageSummary()).toBeNull();
+    expect(await nativeStorageSummary()).toBeNull();
   });
 
   it('surfaces the combined meter with the per-type breakdown in the OfflinePanel', async () => {
@@ -451,7 +454,7 @@ describe('useAutoSubjectPackage (req. 7 — first-visit subject package)', () =>
       expect(downloadSpy).toHaveBeenCalledTimes(1);
       // The wrapper omits a null accessToken — subject-scoped, token-free when
       // no web session exists in the test environment.
-      expect(JSON.parse(downloadSpy.mock.calls[0][0] as string)).toEqual({ subjectId: 's1' });
+      expect(JSON.parse(downloadSpy.mock.calls[0][0] as string)).toEqual({ subjectId: 's1', practice: true });
     });
   });
 
@@ -561,17 +564,17 @@ describe('logout guard (req. 15 — unsent offline answers)', () => {
 // ---------------------------------------------------------------------------
 
 describe('admin-revocation notices (req. 17 — server-confirmed admin revocation)', () => {
-  it('parses notices and is feature-detected', () => {
+  it('parses notices and is feature-detected', async () => {
     removeBridge();
     expect(isNativeAdminRevocationNoticesActive()).toBe(false);
-    expect(nativeAdminRevocationNotices()).toBeNull();
+    expect(await nativeAdminRevocationNotices()).toBeNull();
 
     installBridge({
       listOfflineAdminRevocations: () =>
         JSON.stringify([{ packageId: 'p1', title: 'حزمة الباطنة', occurredAt: '2026-12-07T09:00:00Z', removedPendingAnswers: 4 }]),
     });
     expect(isNativeAdminRevocationNoticesActive()).toBe(true);
-    expect(nativeAdminRevocationNotices()).toEqual([
+    expect(await nativeAdminRevocationNotices()).toEqual([
       { packageId: 'p1', title: 'حزمة الباطنة', occurredAt: '2026-12-07T09:00:00Z', removedPendingAnswers: 4 },
     ]);
   });
@@ -594,17 +597,17 @@ describe('admin-revocation notices (req. 17 — server-confirmed admin revocatio
 // ---------------------------------------------------------------------------
 
 describe('cancellation + watermark fallbacks', () => {
-  it('nativeCancelDownload is feature-detected and length-guarded', () => {
+  it('nativeCancelDownload is feature-detected and length-guarded', async () => {
     removeBridge();
-    expect(nativeCancelDownload('c1')).toBeNull();
+    expect(await nativeCancelDownload('c1')).toBeNull();
     installBridge({ cancelDownload: () => 'canceled' });
-    expect(nativeCancelDownload('c1')).toBe('canceled');
-    expect(nativeCancelDownload('   ')).toBeNull();
+    expect(await nativeCancelDownload('c1')).toBe('canceled');
+    expect(await nativeCancelDownload('   ')).toBeNull();
   });
 });
 
 describe('session reading (context)', () => {
-  it('the harness has no stored web session in tests (readSession is null)', () => {
+  it('the harness has no stored web session in tests (readSession is null)', async () => {
     expect(readSession()).toBeNull();
   });
 });

@@ -262,11 +262,8 @@ export default function ExamPage() {
           <span lang="en" aria-hidden="true">{String(minutes).padStart(2, '0')}:{String(seconds).padStart(2, '0')}</span>
           <span className="sr-only" aria-live="polite">{isTimeLow ? `وقت حرج — متبقٍ ${minutes} دقيقة` : `متبقٍ ${minutes} دقيقة`}</span>
         </div>
-        {/* W1 (UX 1D) — «تحميل دون اتصال» (exam phase only): pre-bakes this
-            exam's question package while online so the student can retake it
-            offline. The ExamSession/ExamQuestion DTOs carry no subject
-            identifier and the route is exam-scoped, so the request passes
-            examId only (subjectId genuinely unavailable — omitted). */}
+        {/* Official exam sessions remain online-only; offline downloads are
+            available for subject training banks, not formal exam attempts. */}
         <OfflineDownloadCta
           kind="package"
           examId={examId ?? undefined}

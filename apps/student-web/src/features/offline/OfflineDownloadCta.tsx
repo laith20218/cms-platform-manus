@@ -3,7 +3,7 @@ import { toast } from 'sonner';
 import { hasNativeShell } from '@/utils/native-bridge';
 import {
   isNativePackagesSurfaceActive,
-  nativeDownloadOfflinePackage,
+  nativeDownloadOfflinePracticePackage,
   nativeOpenOfflineExam,
   nativePackageDenyMessage,
   nativePackageDownloadToast,
@@ -78,6 +78,12 @@ export function OfflineDownloadCta(props: OfflineDownloadCtaProps) {
   // Zero chrome outside the Android shell (W1 honesty contract).
   if (!hasNativeShell()) return null;
 
+  // Official exam sessions are always online-only; offline packages are for
+  // subject training banks, never for a formal exam attempt.
+  if (props.kind === 'package' && props.examId) {
+    return <span data-testid={props.testId} role="note" className="text-xs font-semibold text-[var(--c-text-muted)]">الامتحانات الرسمية تتطلب اتصالًا بالإنترنت.</span>;
+  }
+
   // The stateful inline widget applies to the SUBJECT-scoped package CTA
   // (button variant): the exam-page CTA carries no subjectId and keeps the
   // toast contract — its scope cannot be matched against stored manifests.
@@ -94,35 +100,37 @@ export function OfflineDownloadCta(props: OfflineDownloadCtaProps) {
         toast.message('تحميل الحزم دون اتصال يتوفر بعد تحديث التطبيق.');
         return;
       }
-      // The web session token rides the request so the native side can call
-      // the package-build API once; readSession returns null when logged out
-      // and the native side answers denied_native_session.
+      if (!props.subjectId) {
+        toast.message('الامتحانات الرسمية تتطلب اتصالًا بالإنترنت.');
+        return;
+      }
       const session = readSession();
-      const code = nativeDownloadOfflinePackage({
+      void nativeDownloadOfflinePracticePackage({
         subjectId: props.subjectId,
-        examId: props.examId,
         title: props.title,
         accessToken: session?.accessToken,
+      }).then((code) => {
+        const copy = nativePackageDownloadToast(code);
+        if (copy.kind === 'error') toast.error(copy.message);
+        else toast.message(copy.message);
       });
-      const copy = nativePackageDownloadToast(code);
-      if (copy.kind === 'error') toast.error(copy.message);
-      else toast.message(copy.message);
       return;
     }
     if (!isNativeCoursesSurfaceActive()) {
       toast.message('تحميل حلقات الكورس دون اتصال يتوفر بعد تحديث التطبيق.');
       return;
     }
-    const code = nativeEnsureCourseEpisodeLocal({
+    void nativeEnsureCourseEpisodeLocal({
       episodeId: props.episodeId,
       courseId: props.courseId,
       subjectId: props.subjectId,
       title: props.title,
       assetType: props.assetType,
+    }).then((code) => {
+      const copy = nativeCourseDownloadToast(code);
+      if (copy.kind === 'error') toast.error(copy.message);
+      else toast.message(copy.message);
     });
-    const copy = nativeCourseDownloadToast(code);
-    if (copy.kind === 'error') toast.error(copy.message);
-    else toast.message(copy.message);
   };
 
   if (variant === 'icon') {
@@ -164,27 +172,28 @@ function SubjectPackageCta(props: { testId: string; subjectId: string; examId?: 
       return;
     }
     const session = readSession();
-    const code = nativeDownloadOfflinePackage({
+    void nativeDownloadOfflinePracticePackage({
       subjectId: props.subjectId,
-      examId: props.examId,
       title: props.title,
       accessToken: session?.accessToken,
+    }).then((code) => {
+      const copy = nativePackageDownloadToast(code);
+      if (copy.kind === 'error') toast.error(copy.message);
+      else toast.message(copy.message);
     });
-    const copy = nativePackageDownloadToast(code);
-    if (copy.kind === 'error') toast.error(copy.message);
-    else toast.message(copy.message);
     poke();
   };
 
   const openSaved = (packageId: string) => {
-    const code = nativeOpenOfflineExam(packageId);
-    if (code === null) {
-      toast.error('تعذّر بدء الامتحان دون اتصال — أعد المحاولة.');
-      return;
-    }
-    if (code === 'opening') return;
-    const message = nativePackageDenyMessage(code);
-    if (message) toast.error(message);
+    void nativeOpenOfflineExam(packageId).then((code) => {
+      if (code === null) {
+        toast.error('تعذّر بدء الامتحان دون اتصال — أعد المحاولة.');
+        return;
+      }
+      if (code === 'opening') return;
+      const message = nativePackageDenyMessage(code);
+      if (message) toast.error(message);
+    });
   };
 
   // Older shell: keep the established toast-only contract.

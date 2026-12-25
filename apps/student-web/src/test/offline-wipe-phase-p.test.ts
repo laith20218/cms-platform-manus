@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { installSecureNativeFixture, removeSecureNativeFixture } from './secure-native-fixture';
 
 /**
  * Phase P (containment) — wipe-on-logout / wipe-on-401 regression suite.
@@ -6,8 +7,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
  * clearSession() (src/services/session-store.ts) is the SINGLE choke point the
  * logout button and the api-client 401 verdict (isSessionEndingFailure →
  * clearSession, src/services/api-client.ts) both route through. Phase P adds
- * one best-effort call to the native shell — window.CmsNative.notifyWebSessionEnded()
- * (bridge method #19) — so the offline stores wipe with the web session.
+ * one best-effort `session.webEnded` message over the secure native channel so
+ * the offline stores wipe with the web session.
  *
  * Path coverage note: the 401-verdict path is covered by calling clearSession()
  * directly — the same function the api-client interceptor invokes at its
@@ -25,20 +26,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
  *  4. The hook never resurrects tokens: both stores + the flag end up empty.
  */
 
-type MutableGlobal = Record<string, unknown>;
-
-function removeBridge(): void {
-  delete (globalThis as unknown as MutableGlobal).CmsNative;
-}
+function removeBridge(): void { removeSecureNativeFixture(); }
 
 function installWipeBridge(overrides: Record<string, unknown> = {}): void {
-  (globalThis as unknown as MutableGlobal).CmsNative = {
-    hasNativeShell: () => true,
-    getPlatform: () => 'android',
-    getAppVersion: () => '0.4.0',
-    getInstallationId: () => '11111111-2222-4333-8444-555555555555',
-    ...overrides,
-  };
+  const notify = overrides.notifyWebSessionEnded;
+  installSecureNativeFixture({
+    'session.webEnded': () => typeof notify === 'function' ? (notify as () => string)() : new Error('unsupported'),
+    'persistence.seal': args => `v1:${String(args.plaintext)}`,
+    'persistence.unseal': args => String(args.sealed).slice(3),
+  });
 }
 
 beforeEach(() => {
@@ -64,7 +60,7 @@ describe('Phase P — clearSession notifies the native shell (wipe hook)', () =>
 
     clearSession();
 
-    expect(notifySpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
     expect(readSession()).toBeNull();
     expect(isRememberMeEnabled()).toBe(false);
     expect(window.sessionStorage.getItem('cms-access-token')).toBeNull();
@@ -83,12 +79,12 @@ describe('Phase P — clearSession notifies the native shell (wipe hook)', () =>
     writeSession({ accessToken: 'A2', refreshToken: 'R2' }, false);
 
     expect(() => clearSession()).not.toThrow();
-    expect(notifySpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
     expect(readSession()).toBeNull();
 
     // Idempotent: a second verdict/logout call notifies exactly once again.
     clearSession();
-    expect(notifySpy).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(2));
   });
 
   it('without any bridge (plain browser / older shell) clearSession still works and never throws', async () => {

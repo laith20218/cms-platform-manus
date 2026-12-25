@@ -20,7 +20,7 @@ import { countPendingOfflineAnswers } from '@/features/offline/offlineLogoutGuar
 import { clearAutoPackageMarkers } from '@/features/offline/useAutoSubjectPackage';
 // Offline completion follow-up (Owner decision 10): publish the logged-in
 // student's name + number to the shell for the NATIVE watermark overlay.
-import { nativePublishStudentIdentity } from '@/utils/native-bridge';
+import { nativePublishStudentIdentityAsync } from '@/utils/native-bridge';
 import { CenteredDialog } from '@/components/ui/Overlays';
 import { AuthContext, type User } from './auth-context';
 
@@ -38,10 +38,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Offline completion follow-up (Owner decision 10): whenever an
   // authenticated user is present (instant hydration, login, or /me verify),
-  // publish the watermark identity to the shell. Feature-detected and
-  // fail-closed — older shells no-op, and the publish never blocks the UI.
+  // publish the watermark identity to the shell. Dual transport: the async
+  // twin routes the new APK's secure channel and falls back to the legacy sync
+  // surface for old shells — fail-closed everywhere, never blocks the UI.
   useEffect(() => {
-    if (user) nativePublishStudentIdentity(user);
+    if (user) void nativePublishStudentIdentityAsync(user);
   }, [user]);
 
   useEffect(() => {
@@ -157,7 +158,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    */
   const [logoutGuardPending, setLogoutGuardPending] = useState<number | null>(null);
   const logout = async () => {
-    const pending = countPendingOfflineAnswers();
+    // Secure-bridge migration: the pending-answer count crosses the dual
+    // transport (async in the new APK) — await it before deciding whether
+    // the destructive confirmation dialog must open.
+    const pending = await countPendingOfflineAnswers();
     if (pending > 0) {
       setLogoutGuardPending(pending);
       return;

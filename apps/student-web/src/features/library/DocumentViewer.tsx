@@ -572,8 +572,8 @@ function useNativeMediaCache({ file, kind, decisionPending, youtubeVideoId }: {
     if (!type || !isNativeMediaCacheActive()) return;
 
     let cancelled = false;
-    const finishWithOpen = () => {
-      const openCode = nativeOpenLocal(file.id);
+    const finishWithOpen = async () => {
+      const openCode = await nativeOpenLocal(file.id);
       if (cancelled) return;
       if (openCode === 'opened') {
         setPhase('handled');
@@ -584,33 +584,36 @@ function useNativeMediaCache({ file, kind, decisionPending, youtubeVideoId }: {
       setPhase('inactive');
     };
 
-    const code = nativeEnsureLocal(file.id, type, { title: file.title });
-    if (code == null) return; // bridge unavailable — the web path is the fallback
-    if (code === 'ready') {
-      finishWithOpen();
-      return;
-    }
-    if (code === 'started' || code === 'downloading') {
-      setPhase('downloading');
-      void waitForNativeCacheReady(file.id, {
-        shouldStop: () => cancelled,
-        onProgress: (pct) => { if (!cancelled) setPercent(pct); },
-      }).then((result) => {
-        if (cancelled) return;
-        if (result === 'ready') {
-          finishWithOpen();
-          return;
-        }
-        // Canceled/absent downloads and transient errors: honest Arabic note, web fallback.
-        const message = nativeCacheDenyMessage(result === 'timeout' ? 'error' : result === 'absent' ? 'denied_offline' : result);
-        if (message) toast.error(message);
-        setPhase('inactive');
-      });
-      return;
-    }
-    // Synchronous deny (denied_native_session / denied_offline / denied_auth / quota / …)
-    const message = nativeCacheDenyMessage(code);
-    if (message) toast.error(message);
+    void (async () => {
+      const code = await nativeEnsureLocal(file.id, type, { title: file.title });
+      if (cancelled) return;
+      if (code == null) return; // bridge unavailable — the web path is the fallback
+      if (code === 'ready') {
+        void finishWithOpen();
+        return;
+      }
+      if (code === 'started' || code === 'downloading') {
+        setPhase('downloading');
+        void waitForNativeCacheReady(file.id, {
+          shouldStop: () => cancelled,
+          onProgress: (pct) => { if (!cancelled) setPercent(pct); },
+        }).then((result) => {
+          if (cancelled) return;
+          if (result === 'ready') {
+            void finishWithOpen();
+            return;
+          }
+          // Canceled/absent downloads and transient errors: honest Arabic note, web fallback.
+          const message = nativeCacheDenyMessage(result === 'timeout' ? 'error' : result === 'absent' ? 'denied_offline' : result);
+          if (message) toast.error(message);
+          setPhase('inactive');
+        });
+        return;
+      }
+      // Synchronous deny (denied_native_session / denied_offline / denied_auth / quota / …)
+      const message = nativeCacheDenyMessage(code);
+      if (message) toast.error(message);
+    })();
     return () => { cancelled = true; };
   }, [decisionPending, kind, file.id, file.title, youtubeVideoId]);
 
