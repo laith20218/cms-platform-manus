@@ -62,6 +62,7 @@ class IsolatedHtmlInstrumentationTest {
             hasSecure: (typeof cmsNativeSecure),
             localScriptRan: false,
             noticeShown: false,
+            noticeChecked: false,
             fetchRejected: false,
             imageLoaded: false,
             formWorks: false,
@@ -100,6 +101,7 @@ class IsolatedHtmlInstrumentationTest {
           setTimeout(function() {
             var notice = document.querySelector('[data-cms-offline-notice]');
             window.__probe.noticeShown = !!notice;
+            window.__probe.noticeChecked = true;
           }, 250);
         </script>
         </body></html>
@@ -228,7 +230,7 @@ class IsolatedHtmlInstrumentationTest {
                         is String -> org.json.JSONObject(decoded)
                         else -> null
                     }
-                    if (parsed != null) return parsed
+                    if (parsed != null && parsed.optBoolean("noticeChecked")) return parsed
                 } catch (_: Exception) {
                 }
             }

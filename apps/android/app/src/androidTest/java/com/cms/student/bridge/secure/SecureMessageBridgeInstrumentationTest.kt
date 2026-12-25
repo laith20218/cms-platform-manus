@@ -99,6 +99,7 @@ class SecureMessageBridgeInstrumentationTest {
             };
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-ok-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('not json at all');
+            window.cmsNativeSecure.postMessage('{"v":99,"id":"probe-bad-1","cap":"shell.info","args":{}}');
             window.cmsNativeSecure.postMessage('{"v":1,"id":"probe-big-1","cap":"persistence.seal","args":{"plaintext":"' + 'a'.repeat(17000) + '"}}');
             var practiceRequest = JSON.stringify({ subjectId: '11111111-2222-4333-8444-555555555555', practice: true });
             window.cmsNativeSecure.postMessage(JSON.stringify({ v: 1, id: 'probe-practice-1', cap: 'packages.downloadPractice', args: { requestJson: practiceRequest } }));
