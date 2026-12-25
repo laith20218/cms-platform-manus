@@ -72,6 +72,12 @@ class SecureMessageBridgeInstrumentationTest {
                           reply: 'unreported', malformed: 'unreported',
                           oversized: 'unreported', practice: 'unreported', iframe: 'unreported' };
           window.__probe = results;
+          window.addEventListener('message', function(event) {
+            if (event.origin === 'https://evil.example.com' &&
+                event.data && event.data.type === 'secure-iframe-probe') {
+              results.iframe = event.data.bridgeType;
+            }
+          });
 
           // Cross-origin IFRAME: a local HTTPS page on a foreign origin must
           // not receive the privileged object.
@@ -265,7 +271,7 @@ class SecureMessageBridgeInstrumentationTest {
                     .setDomain("evil.example.com")
                     .addPathHandler("/assets/", WebViewAssetLoader.PathHandler { path ->
                         val document = if (path == "iframe-probe.html") {
-                            "<html><body><script>try { parent.__probe.iframe = typeof window.cmsNativeSecure; } catch (e) { parent.__probe.iframe = 'error'; }</script></body></html>"
+                            "<html><body><script>parent.postMessage({type:'secure-iframe-probe',bridgeType:typeof window.cmsNativeSecure},'https://app.cms.example.com');</script></body></html>"
                         } else {
                             barePage
                         }
