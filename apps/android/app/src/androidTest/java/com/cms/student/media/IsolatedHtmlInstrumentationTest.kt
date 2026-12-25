@@ -93,7 +93,7 @@ class IsolatedHtmlInstrumentationTest {
           });
           if (document.getElementById('dot').complete) window.__probe.imageLoaded = true;
           try {
-            window.fetch('https://api.example.com/lesson-state').catch(function() {
+            heldFetch('https://api.example.com/lesson-state').catch(function() {
               window.__probe.fetchRejected = true;
             });
           } catch (e) { window.__probe.fetchRejected = true; }

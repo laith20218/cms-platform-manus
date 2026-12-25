@@ -177,9 +177,14 @@ class SecureMessageBridgeInstrumentationTest {
         return false
     }
 
-    /** Installs the probe (post-load) and polls one field until it leaves the unreported state. */
-    private fun awaitProbe(webView: WebView, field: String, timeoutSeconds: Long = 25): String? {
-        webView.post { webView.evaluateJavascript(probeInstaller) { } }
+    /** Installs the probe once per document and polls a field until it leaves the unreported state. */
+    private fun awaitProbe(
+        webView: WebView,
+        field: String,
+        timeoutSeconds: Long = 25,
+        installProbe: Boolean = true
+    ): String? {
+        if (installProbe) webView.post { webView.evaluateJavascript(probeInstaller) { } }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
             val latch = CountDownLatch(1)
@@ -289,19 +294,19 @@ class SecureMessageBridgeInstrumentationTest {
                 val secureType = awaitProbe(probe, "secure")
                 assertTrue("secure object expected on a supported provider: $secureType", secureType == "object" || secureType == "function")
                 // The native reply arrived end to end (shell.info answers platform "android").
-                assertEquals_or("reply", awaitProbe(probe, "reply"), "ok")
+                assertEquals_or("reply", awaitProbe(probe, "reply", installProbe = false), "ok")
                 // (2) the OLD injected interface is GONE.
-                assertEquals_or("legacy", awaitProbe(probe, "legacy"), "undefined")
+                assertEquals_or("legacy", awaitProbe(probe, "legacy", installProbe = false), "undefined")
                 // (3) malformed payload → fail-closed error envelope (a code came back).
-                val malformed = awaitProbe(probe, "malformed")
+                val malformed = awaitProbe(probe, "malformed", installProbe = false)
                 assertTrue("malformed must be a rejection code: $malformed",
                     malformed == "not_json" || malformed == "bad_version" || malformed == "not_object" || malformed == "bad_args")
                 // (4) oversized payload → the oversized code.
-                assertEquals_or("oversized", awaitProbe(probe, "oversized"), "ok")
+                assertEquals_or("oversized", awaitProbe(probe, "oversized", installProbe = false), "ok")
                 // The new training download is reachable through this channel, not a legacy JS interface.
-                assertEquals_or("practice", awaitProbe(probe, "practice"), "ok")
+                assertEquals_or("practice", awaitProbe(probe, "practice", installProbe = false), "ok")
                 // (5) the cross-origin iframe never received the object.
-                assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20), "undefined")
+                assertEquals_or("iframe", awaitProbe(probe, "iframe", timeoutSeconds = 20, installProbe = false), "undefined")
 
                 // (6) a page on a FOREIGN origin gets no object either.
                 scenario.onActivity { _ ->
@@ -317,7 +322,7 @@ class SecureMessageBridgeInstrumentationTest {
                 val foreignSecure = awaitProbe(probe, "secure", timeoutSeconds = 20)
                 assertTrue("no secure object may exist on a foreign origin: $foreignSecure",
                     foreignSecure == null || foreignSecure == "undefined")
-                val foreignLegacy = awaitProbe(probe, "legacy", timeoutSeconds = 15)
+                val foreignLegacy = awaitProbe(probe, "legacy", timeoutSeconds = 15, installProbe = false)
                 assertTrue("no legacy interface may exist anywhere: $foreignLegacy",
                     foreignLegacy == null || foreignLegacy == "undefined")
             } else {
@@ -326,7 +331,7 @@ class SecureMessageBridgeInstrumentationTest {
                 // JSON itself proves ordinary browsing continues).
                 val secureType = awaitProbe(probe, "secure")
                 assertTrue("secure object must be absent: $secureType", secureType == null || secureType == "undefined")
-                val legacyType = awaitProbe(probe, "legacy")
+                val legacyType = awaitProbe(probe, "legacy", installProbe = false)
                 assertTrue("no legacy interface may exist on any device: $legacyType", legacyType == null || legacyType == "undefined")
             }
 
