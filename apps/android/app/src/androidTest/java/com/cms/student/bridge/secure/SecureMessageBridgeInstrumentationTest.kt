@@ -208,7 +208,7 @@ class SecureMessageBridgeInstrumentationTest {
                     }
                     if (obj != null) {
                         val current = obj.optString(field)
-                        if (current.isNotEmpty()) return current
+                        if (current.isNotEmpty() && current != "unreported") return current
                     }
                 } catch (_: Exception) {
                 }
