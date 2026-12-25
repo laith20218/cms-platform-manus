@@ -162,7 +162,12 @@ class SecureMessageBridgeInstrumentationTest {
      * A loadUrl + shouldInterceptRequest navigation keeps the true https
      * document origin AND needs no network.
      */
-    private fun awaitPageLoaded(webView: WebView, baseUrl: String, timeoutSeconds: Long = 25): Boolean {
+    private fun awaitPageLoaded(
+        webView: WebView,
+        baseUrl: String,
+        expectedTitle: String = "secure-probe",
+        timeoutSeconds: Long = 25
+    ): Boolean {
         webView.post { webView.loadUrl(baseUrl) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
@@ -175,7 +180,7 @@ class SecureMessageBridgeInstrumentationTest {
                 }
             }
             latch.await(3, TimeUnit.SECONDS)
-            if (title.get()?.replace("\"", "") == "secure-probe") return true
+            if (title.get()?.replace("\"", "") == expectedTitle) return true
             Thread.sleep(250)
         }
         return false
@@ -270,10 +275,10 @@ class SecureMessageBridgeInstrumentationTest {
                 val foreignAssets = WebViewAssetLoader.Builder()
                     .setDomain("evil.example.com")
                     .addPathHandler("/assets/", WebViewAssetLoader.PathHandler { path ->
-                        val document = if (path == "iframe-probe.html") {
-                            "<html><body><script>parent.postMessage({type:'secure-iframe-probe',bridgeType:typeof window.cmsNativeSecure},'https://app.cms.example.com');</script></body></html>"
-                        } else {
-                            barePage
+                        val document = when (path) {
+                            "iframe-probe.html" -> "<html><body><script>parent.postMessage({type:'secure-iframe-probe',bridgeType:typeof window.cmsNativeSecure},'https://app.cms.example.com');</script></body></html>"
+                            "foreign-probe.html" -> "<html><head><title>foreign-probe</title></head><body>foreign probe</body></html>"
+                            else -> barePage
                         }
                         WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(document.toByteArray(Charsets.UTF_8)))
                     })
@@ -328,7 +333,11 @@ class SecureMessageBridgeInstrumentationTest {
                 }
                 assertTrue(
                     "the foreign-origin probe must load; origin-guard evidence is required, not skipped",
-                    awaitPageLoaded(probe, "https://evil.example.com/assets/foreign-probe.html")
+                    awaitPageLoaded(
+                        probe,
+                        "https://evil.example.com/assets/foreign-probe.html",
+                        expectedTitle = "foreign-probe"
+                    )
                 )
                 val foreignSecure = awaitProbe(probe, "secure", timeoutSeconds = 20)
                 assertTrue("no secure object may exist on a foreign origin: $foreignSecure",
